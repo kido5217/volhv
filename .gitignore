@@ -1,0 +1,16 @@
+# nix
+.direnv/
+
+# rust
+target/
+
+# node / nuxt
+node_modules/
+dist/
+.nuxt/
+.output/
+.cache/
+
+# local db + secrets
+dev.db*
+.env
