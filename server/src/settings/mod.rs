@@ -191,13 +191,18 @@ fn value_as_string(v: &toml::Value) -> Result<String, ()> {
     v.as_str().map(str::to_string).ok_or(())
 }
 
-/// Spec req: absolute URL with http/https scheme; empty fails.
-/// Returns the normalized URL so the *validated* string is what gets
-/// stored (the parser trims surrounding spaces and strips embedded
-/// tabs/newlines — storing the raw string would hand a future consumer
-/// a value whose reparse differs from what was checked).
+/// Spec req: absolute http(s) URL; empty fails; no userinfo; no
+/// whitespace or control characters, raw or escaped (settings-url-hardening:
+/// WHATWG parsing silently trims/strips them, which can change the host —
+/// gating before parsing keeps checked == stored).
 fn normalized_http_url(s: &str) -> Option<String> {
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
     let u = url::Url::parse(s).ok()?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return None;
+    }
     (matches!(u.scheme(), "http" | "https") && !u.host_str().unwrap_or_default().is_empty())
         .then(|| u.as_str().to_owned())
 }
@@ -382,10 +387,39 @@ mod tests {
     }
 
     #[test]
-    fn url_is_stored_in_normalized_form() {
-        // The parser trims/strip-whitespace; the stored string must be
-        // the validated value, not the raw file text (review F4).
-        let dir = with_config("urlnorm", "[llm]\nurl = \" https://x.test/v1 \"\n");
+    fn url_with_whitespace_or_control_chars_fails() {
+        // Silent trimming/stripping is gone (settings-url-hardening):
+        // padding, embedded tabs, and escaped control chars all fail.
+        for bad in [
+            " https://x.test/v1 ",
+            "https://a\\tb.test",
+            "https://a.test\\n@evil.test/x",
+        ] {
+            let dir = with_config(
+                &format!("ws-{}", bad.len()),
+                &format!("[llm]\nurl = \"{bad}\"\n"),
+            );
+            let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+            assert!(e.to_string().contains("llm.url"), "{bad:?}: {e}");
+            assert!(!e.to_string().contains("evil.test"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn url_with_credentials_fails_without_echoing_them() {
+        let dir = with_config(
+            "userinfo",
+            "[llm]\nurl = \"https://user:SENTINEL-UI@x.test\"\n",
+        );
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("llm.url"), "{msg}");
+        assert!(!msg.contains("SENTINEL-UI"), "{msg}");
+    }
+
+    #[test]
+    fn plain_url_stores_unchanged() {
+        let dir = with_config("plainurl", "[llm]\nurl = \"https://x.test/v1\"\n");
         let s = resolve_at(&dir, FileSelection::Default).unwrap();
         assert_eq!(s.llm.url, "https://x.test/v1");
     }
