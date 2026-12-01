@@ -358,16 +358,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    type HarnessHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
+
     #[test]
     fn panic_hook_logs_event_and_delegates_to_previous() {
         // 3.3 verify: buffer-layer dispatcher on the panicking thread;
         // a sentinel hook installed beneath the wrap must observe running.
+        // HAZARD NOTE (round-4): this swaps the PROCESS-GLOBAL panic hook.
+        // The sentinel DELEGATES to the captured harness hook so panics on
+        // other threads during the swap window still reach libtest's
+        // reporting; future hook tests must keep that property or take
+        // the hook under a module-wide Mutex.
         let buf = SharedBuffer::default();
         let sentinel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let s_flag = sentinel.clone();
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |_| {
+        let original: Arc<HarnessHook> = Arc::new(std::panic::take_hook());
+        let h = Arc::clone(&original);
+        std::panic::set_hook(Box::new(move |info| {
             s_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            h(info); // delegate: never swallow concurrent panics
         }));
         let wrapped = wrapped_panic_hook();
         std::panic::set_hook(wrapped);
@@ -382,7 +391,16 @@ mod tests {
                 panic!("LOGHOOK-panic-3v1");
             });
         });
-        std::panic::set_hook(previous);
+        // Restore the harness hook: dropping the installed chain releases
+        // its Arc clone, leaving exactly the reference we hold.
+        let installed = std::panic::take_hook();
+        drop(installed);
+        match Arc::try_unwrap(original) {
+            Ok(hook) => std::panic::set_hook(hook),
+            // Unreachable (the only other reference died with `installed`),
+            // but if hit, keep delegating rather than installing a silent hook.
+            Err(arc) => std::panic::set_hook(Box::new(move |i| (*arc)(i))),
+        }
         assert!(r.is_err(), "the panic must have happened");
         let out = buf.contents();
         assert!(out.contains("LOGHOOK-panic-3v1"), "{out}");
