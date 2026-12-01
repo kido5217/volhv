@@ -22,15 +22,15 @@ The server SHALL expose a WebSocket sync endpoint whose handshake requires the j
 - **THEN** the server closes the connection without sending any document update
 
 ### Requirement: Joining peers converge by version vector
-After a successful handshake, the server SHALL send exactly the document data the peer's declared version vector is missing, so that applying it leaves the peer with the full current document state — whether the peer starts empty or reconnects after a gap.
+After a successful handshake, the server SHALL send document data sufficient to converge the peer onto its current state — whether the peer starts empty or reconnects after a gap. Because Loro import is convergent, delivering data the peer already holds is permissible; delivering less than the gap is not.
 
 #### Scenario: Empty peer receives full state
 - **WHEN** a peer with an empty document completes the handshake
 - **THEN** the server sends updates that, applied, equal the server's current document state
 
-#### Scenario: Reconnecting peer receives only the gap
+#### Scenario: Reconnecting peer receives the gap
 - **WHEN** a peer declares a version vector missing only the most recent changes
-- **THEN** the server sends updates covering exactly the missing range, and the peer's state matches the server's
+- **THEN** the server sends updates covering the missing range (and no less), and the peer's state matches the server's
 
 ### Requirement: Replicas receive live updates and send none
 After catch-up, the server SHALL push every subsequent locally-produced document update to every connected, version-matched peer. The endpoint SHALL NOT accept document updates from peers: a frame carrying one SHALL be treated as a protocol violation and close that connection.
