@@ -210,13 +210,14 @@ async fn restart_replays_committed_blocks_to_identical_state() {
     let service = DocService::open(store.clone()).await.unwrap();
 
     let a = service
-        .commit_with(prompt(None, "first"), |doc| place(doc, "block-a", None))
+        .commit_with(prompt(None, "first"), |doc, _| place(doc, "block-a", None))
         .await
         .unwrap();
     service
-        .commit_with(prompt(Some(a.id.clone()), "second"), |doc| {
-            place(doc, "block-b", Some(&a.id))
-        })
+        .commit_with(
+            prompt(Some(a.id.clone()), "second"),
+            |doc, _id: &server::store::BlockId| place(doc, "block-b", Some(&a.id)),
+        )
         .await
         .unwrap();
     let before_frontiers = service.state_frontiers();
@@ -230,9 +231,10 @@ async fn restart_replays_committed_blocks_to_identical_state() {
 
     // And the new service can still commit on top of replayed state.
     let c = reopened
-        .commit_with(prompt(Some(a.id.clone()), "third"), |doc| {
-            place(doc, "block-c", Some(&a.id))
-        })
+        .commit_with(
+            prompt(Some(a.id.clone()), "third"),
+            |doc, _id: &server::store::BlockId| place(doc, "block-c", Some(&a.id)),
+        )
         .await
         .unwrap();
     assert_eq!(c.kind, BlockKind::Prompt);
@@ -246,7 +248,7 @@ async fn fanout_publishes_update_after_commit() {
     let mut rx = service.subscribe_frames();
 
     service
-        .commit_with(prompt(None, "live"), |doc| place(doc, "block-x", None))
+        .commit_with(prompt(None, "live"), |doc, _| place(doc, "block-x", None))
         .await
         .unwrap();
 
@@ -285,7 +287,7 @@ async fn failed_persist_rewinds_live_doc() {
     let mut peer = loro::LoroDoc::new();
 
     service
-        .commit_with(prompt(None, "kept"), |doc| place(doc, "block-a", None))
+        .commit_with(prompt(None, "kept"), |doc, _| place(doc, "block-a", None))
         .await
         .unwrap();
     assert!(drain_import(&mut rx, &mut peer));
@@ -299,7 +301,7 @@ async fn failed_persist_rewinds_live_doc() {
     let e = service
         .commit_with(
             prompt(Some("01NEVERCOMMITTED000000000".into()), "doomed"),
-            |doc| place(doc, "block-bad", None),
+            |doc, _| place(doc, "block-bad", None),
         )
         .await
         .unwrap_err();
@@ -315,7 +317,7 @@ async fn failed_persist_rewinds_live_doc() {
     // A subsequent good commit converges the peer with ONLY its own bytes:
     // anything leaked from the rewound attempt would divergence-fail here.
     service
-        .commit_with(prompt(None, "after"), |doc| place(doc, "block-c", None))
+        .commit_with(prompt(None, "after"), |doc, _| place(doc, "block-c", None))
         .await
         .unwrap();
     assert!(drain_import(&mut rx, &mut peer));
@@ -336,10 +338,13 @@ async fn replay_persists_every_update_row_and_order() {
     let service = DocService::open(store.clone()).await.unwrap();
     for i in 0..5 {
         service
-            .commit_with(prompt(None, &format!("n{i}")), |doc| {
-                doc.get_movable_list("order").push(format!("b{i}"))?;
-                Ok(())
-            })
+            .commit_with(
+                prompt(None, &format!("n{i}")),
+                |doc, _id: &server::store::BlockId| {
+                    doc.get_movable_list("order").push(format!("b{i}"))?;
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
     }

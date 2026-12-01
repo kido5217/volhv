@@ -13,7 +13,8 @@
 //! code` + UTF-8 reason, codes 1 version-mismatch / 2 protocol-violation /
 //! 3 turn-failure.
 
-use crate::doc::{DocService, SyncFrame};
+use crate::app::AppState;
+use crate::doc::SyncFrame;
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::Message as WsMessage;
@@ -94,20 +95,20 @@ pub fn parse_hello(payload: &[u8]) -> Option<(&str, &[u8])> {
 
 /// Router holding the sync surface. Group 6 mounts the HTTP endpoints and
 /// assets alongside this.
-pub fn router(service: Arc<DocService>) -> Router {
+pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/ws", get(ws_handler))
-        .with_state(service)
+        .with_state(state)
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(service): State<Arc<DocService>>) -> Response {
-    ws.on_upgrade(move |socket| run_peer(socket, service))
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
+    ws.on_upgrade(move |socket| run_peer(socket, state.service.clone()))
 }
 
 /// One peer's whole life: handshake, catch-up, then two cooperative tasks
 /// (a single writer owns the sink; a reader that sees any peer-authored
 /// frame severs through the writer, so err-before-close ordering holds).
-async fn run_peer(mut socket: WebSocket, service: Arc<DocService>) {
+async fn run_peer(mut socket: WebSocket, service: Arc<crate::doc::DocService>) {
     let first = match timeout(HELLO_TIMEOUT, socket.recv()).await {
         Ok(Some(Ok(WsMessage::Binary(bytes)))) => bytes,
         Ok(Some(Ok(_))) | Ok(Some(Err(_))) | Ok(None) => {
@@ -245,15 +246,16 @@ async fn run_peer(mut socket: WebSocket, service: Arc<DocService>) {
                         // One channel, one writer: doc-update vs ephemeral
                         // arrival order per peer equals server send order —
                         // D3's broadcast-before-clear needs nothing more.
-                        let (tag, bytes) = match frame {
-                            SyncFrame::Update(bytes) => (TAG_UPDATE, bytes),
-                            SyncFrame::Ephemeral(bytes) => (TAG_EPHEMERAL, bytes),
+                        let out = match frame {
+                            SyncFrame::Update(bytes) => frame_for(TAG_UPDATE, &bytes),
+                            SyncFrame::Ephemeral(bytes) => frame_for(TAG_EPHEMERAL, &bytes),
+                            // Code 3 is a survivor broadcast: peers learn
+                            // the turn died and keep their connection (D6).
+                            SyncFrame::TurnFailure { prompt_id } => {
+                                err_frame(ERR_TURN_FAILURE, &prompt_id)
+                            }
                         };
-                        if sink
-                            .send(WsMessage::Binary(frame_for(tag, &bytes).into()))
-                            .await
-                            .is_err()
-                        {
+                        if sink.send(WsMessage::Binary(out.into())).await.is_err() {
                             break; // socket dead
                         }
                     }

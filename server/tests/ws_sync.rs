@@ -49,10 +49,17 @@ async fn open_store(dir: &TempDir) -> Arc<BlockStore> {
 }
 
 async fn spawn_server(store: Arc<BlockStore>) -> (SocketAddr, Arc<DocService>, JoinHandle<()>) {
-    let service = Arc::new(DocService::open(store).await.unwrap());
+    let service = Arc::new(DocService::open(store.clone()).await.unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = server::sync::router(service.clone());
+    let state = Arc::new(server::app::AppState::new(
+        service.clone(),
+        store,
+        Arc::new(server::provider::ScriptedProvider::new(
+            "unused in relay tests",
+        )),
+    ));
+    let app = server::sync::router(state);
     let handle = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -112,7 +119,7 @@ fn place(doc: &loro::LoroDoc, id: &str) -> Result<(), loro::LoroError> {
 
 async fn commit(service: &DocService, text: &str) {
     service
-        .commit_with(prompt(text), |doc| place(doc, text))
+        .commit_with(prompt(text), |doc, _| place(doc, text))
         .await
         .unwrap();
 }
@@ -244,7 +251,7 @@ async fn mid_stream_join_recovers_partial_then_growth() {
     let dir = TempDir::new().unwrap();
     let (addr, service, server) = spawn_server(open_store(&dir).await).await;
     let prompt = service
-        .commit_with(prompt("q"), |doc| {
+        .commit_with(prompt("q"), |doc, _id: &server::store::BlockId| {
             doc.get_movable_list("order").push("q")?;
             Ok(())
         })
@@ -294,7 +301,7 @@ async fn mid_stream_join_recovers_partial_then_growth() {
                 kind: BlockKind::Response,
                 payload: r#"{"text": "Hello, world"}"#.into(),
             },
-            |doc| {
+            |doc, _id: &server::store::BlockId| {
                 doc.get_movable_list("order").push("a")?;
                 Ok(())
             },

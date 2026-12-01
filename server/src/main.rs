@@ -20,6 +20,8 @@ enum Command {
     /// Inspect resolved settings
     #[command(subcommand)]
     Settings(SettingsCommand),
+    /// Run the sync server (WS relay + block API)
+    Serve,
 }
 
 impl Command {
@@ -27,6 +29,7 @@ impl Command {
     fn name(&self) -> &'static str {
         match self {
             Command::Settings(_) => "settings",
+            Command::Serve => "serve",
         }
     }
 }
@@ -36,10 +39,10 @@ impl Command {
 /// until the store phase wires `BlockStore` in.
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    run(Cli::parse())
+    run(Cli::parse()).await
 }
 
-fn run(cli: Cli) {
+async fn run(cli: Cli) {
     let selection = match cli.config {
         Some(path) => FileSelection::Explicit(path),
         None => FileSelection::Default,
@@ -58,6 +61,12 @@ fn run(cli: Cli) {
                     match cli.command {
                         Command::Settings(command) => {
                             commands::settings_show::run(command, &settings)
+                        }
+                        Command::Serve => {
+                            if let Err(error) = commands::serve::run(&settings).await {
+                                eprintln!("{error}");
+                                std::process::exit(1);
+                            }
                         }
                     }
                 }

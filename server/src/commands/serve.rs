@@ -1,0 +1,67 @@
+//! `volhv serve` (walking-skeleton design D1/D6, task 6.6): boot the sync
+//! surface from resolved settings. Order is the contract — store → doc
+//! replay → bind: an unusable database aborts with no port bound, so a
+//! misconfigured server never half-listens on the configured address.
+
+use crate::app::AppState;
+use crate::provider::ScriptedProvider;
+use crate::settings::Settings;
+use crate::store::BlockStore;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+/// The skeleton has no LLM client yet (`llm.key` stays deferred): the demo
+/// provider recites this text with human-ish chunking so the browser slice
+/// has something to render. Change 3 replaces the provider, not the shape.
+pub const DEMO_TEXT: &str = concat!(
+    "volhv skeleton online. ",
+    "The prompt committed as a block, this answer streamed over the ",
+    "ephemeral channel, and now it is one immutable row in SQLite. ",
+    "Open another tab: both replicas will agree."
+);
+
+pub async fn run(settings: &Settings) -> Result<(), String> {
+    let store = Arc::new(
+        BlockStore::open(settings)
+            .await
+            .map_err(|e| format!("database unavailable: {e}"))?,
+    );
+    let provider = Arc::new(
+        ScriptedProvider::new(DEMO_TEXT)
+            .chunk_size(6)
+            .delay(std::time::Duration::from_millis(60)),
+    );
+    let state = Arc::new(
+        AppState::open(store, provider)
+            .await
+            .map_err(|e| format!("doc replay failed: {e}"))?,
+    );
+
+    // Bind last (see module docs). `resolve()` already validated this
+    // address; a parse failure here means that invariant broke, not a
+    // user typo — reported the same way either way.
+    let addr = settings
+        .server
+        .listen
+        .parse::<std::net::SocketAddr>()
+        .map_err(|e| format!("listen address {} rejected: {e}", settings.server.listen))?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("cannot bind {}: {e}", settings.server.listen))?;
+    let local = listener
+        .local_addr()
+        .map_err(|e| format!("bound address unreadable: {e}"))?;
+    tracing::info!(target: "volhv", addr = %local, "serving sync surface");
+
+    axum::serve(listener, state.router())
+        .with_graceful_shutdown(shutdown())
+        .await
+        .map_err(|e| format!("server error: {e}"))
+}
+
+async fn shutdown() {
+    // One Ctrl-C is a clean stop; the process owns no half-written state
+    // (every commit was a completed transaction).
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!(target: "volhv", "shutdown signal received");
+}

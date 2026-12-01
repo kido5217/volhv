@@ -103,22 +103,40 @@ impl BlockStore {
     /// integration tests can reach it (`pub(crate)` is invisible to them).
     #[doc(hidden)]
     pub async fn append_at(&self, draft: BlockDraft, created_ms: i64) -> Result<Block, StoreError> {
-        let block = self.prepare(draft, created_ms)?;
+        let block = self.prepare_at(draft, created_ms)?;
         let mut tx = self.pool.begin().await?;
         insert_block(&mut *tx, &block).await?;
         tx.commit().await?;
         Ok(block)
     }
 
-    /// Validate and mint, without touching the database.
-    fn prepare(&self, draft: BlockDraft, created_ms: i64) -> Result<Block, StoreError> {
+    /// Validate, mint, and stamp `created`, without touching the database.
+    fn prepare_at(&self, draft: BlockDraft, created_ms: i64) -> Result<Block, StoreError> {
+        self.prepare_id(draft, self.next_id(), created_ms)
+    }
+
+    /// Public mint-and-validate (walking-skeleton design D3): the doc
+    /// service needs the id BEFORE persisting — placement ops in Loro
+    /// reference it and must ship inside the same transaction's BLOB.
+    pub fn prepare(&self, draft: &BlockDraft) -> Result<Block, StoreError> {
+        // Cloning the draft's payload once here is the same copy the old
+        // by-value path made; nothing about validation changes.
+        self.prepare_id(draft.clone(), self.next_id(), unix_now_ms())
+    }
+
+    fn prepare_id(
+        &self,
+        draft: BlockDraft,
+        id: BlockId,
+        created_ms: i64,
+    ) -> Result<Block, StoreError> {
         // Well-formedness first (spec): a malformed payload is rejected
         // before anything touches the database. The text itself is stored
         // as-is — validated via Value, persisted as the caller's bytes.
         serde_json::from_str::<serde_json::Value>(&draft.payload)
             .map_err(|e| StoreError::MalformedPayload(e.to_string()))?;
         Ok(Block {
-            id: self.next_id(),
+            id,
             parent_id: draft.parent_id.clone(),
             kind: draft.kind,
             payload: draft.payload.clone(),
@@ -150,7 +168,7 @@ impl BlockStore {
         updates: &[Vec<u8>],
         created_ms: i64,
     ) -> Result<Block, StoreError> {
-        let block = self.prepare(draft, created_ms)?;
+        let block = self.prepare_at(draft, created_ms)?;
         let mut tx = self.pool.begin().await?;
         insert_block(&mut *tx, &block).await?;
         for update in updates {
@@ -161,6 +179,27 @@ impl BlockStore {
         }
         tx.commit().await?;
         Ok(block)
+    }
+
+    /// Persist a caller-prepared block plus its Loro update BLOBs in ONE
+    /// transaction, with no id minting (the id exists in the prepared
+    /// block). Payload validation already happened in `prepare`; the
+    /// triggers, not this method, are the persistence guarantee.
+    pub async fn commit_prepared(
+        &self,
+        block: &Block,
+        updates: &[Vec<u8>],
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        insert_block(&mut *tx, block).await?;
+        for update in updates {
+            sqlx::query("INSERT INTO loro_update (payload) VALUES (?)")
+                .bind(update)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Every persisted Loro update in sequence order — the boot-replay

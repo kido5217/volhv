@@ -46,7 +46,7 @@ fn prompt(text: &str) -> BlockDraft {
 
 async fn commit(service: &server::doc::DocService, text: &str) -> server::store::Block {
     service
-        .commit_with(prompt(text), |doc| {
+        .commit_with(prompt(text), |doc, _id: &server::store::BlockId| {
             doc.get_movable_list("order").push(text)?;
             Ok(())
         })
@@ -61,6 +61,7 @@ fn drained(rx: &mut tokio::sync::broadcast::Receiver<SyncFrame>) -> Vec<(&'stati
         out.push(match frame {
             SyncFrame::Update(b) => ("update", b.to_vec()),
             SyncFrame::Ephemeral(b) => ("ephemeral", b.to_vec()),
+            SyncFrame::TurnFailure { prompt_id } => ("failure", prompt_id.into_bytes()),
         });
     }
     out
@@ -187,7 +188,7 @@ async fn end_turn_clears_immediately_and_orders_after_the_update() {
                 kind: BlockKind::Response,
                 payload: r#"{"text": "partial answer"}"#.into(),
             },
-            |doc| {
+            |doc, _id: &server::store::BlockId| {
                 doc.get_movable_list("order").push("answer")?;
                 Ok(())
             },

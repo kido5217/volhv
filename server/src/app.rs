@@ -1,0 +1,328 @@
+//! Application state, turn lifecycle, and HTTP surface (walking-skeleton
+//! design D6). One state type feeds both halves of the server: the `/ws`
+//! sync relay and the JSON API (`POST /turn`, `GET /blocks`, `GET
+//! /blocks/:id`). Committed block *content* answers from SQLite here and
+//! never from the sync stream — the immutability boundary by architecture.
+
+use crate::doc::DocService;
+use crate::provider::{ProviderError, SharedProvider};
+use crate::store::{Block, BlockDraft, BlockId, BlockKind, BlockStore, StoreError};
+use crate::sync;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Turn-text batching cadence (design D3): a token chunk every ~100 ms on
+/// the wire, no matter how fast the provider streams.
+pub const BATCH_PERIOD: Duration = Duration::from_millis(100);
+
+pub struct AppState {
+    pub service: Arc<DocService>,
+    pub store: Arc<BlockStore>,
+    provider: SharedProvider,
+    /// D6 "one turn in flight": every submission path that starts a turn
+    /// must win this compare-exchange or commit nothing.
+    busy: AtomicBool,
+}
+
+impl AppState {
+    /// Explicit assembly (tests assemble a DocService with custom ephemeral
+    /// timing before wiring the surface).
+    pub fn new(service: Arc<DocService>, store: Arc<BlockStore>, provider: SharedProvider) -> Self {
+        Self {
+            service,
+            store,
+            provider,
+            busy: AtomicBool::new(false),
+        }
+    }
+
+    /// Boot the doc service over `store` and wire the provider.
+    pub async fn open(
+        store: Arc<BlockStore>,
+        provider: SharedProvider,
+    ) -> Result<Self, StoreError> {
+        let service = Arc::new(DocService::open(store.clone()).await?);
+        Ok(Self {
+            service,
+            store,
+            provider,
+            busy: AtomicBool::new(false),
+        })
+    }
+
+    /// The whole server surface: JSON API + WS relay (assets join in the
+    /// web-client group).
+    pub fn router(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route("/turn", post(post_turn))
+            .route("/blocks", get(get_blocks))
+            .route("/blocks/{id}", get(get_block))
+            .with_state(self.clone())
+            .merge(sync::router(self.clone()))
+    }
+
+    fn try_begin_turn(&self) -> bool {
+        self.busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn end_turn_slot(&self) {
+        self.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+type JsonRaw = RawValue;
+
+// ---------------------------------------------------------------- POST /turn
+
+#[derive(Deserialize)]
+struct TurnRequest {
+    #[serde(default)]
+    parent: Option<String>,
+    text: String,
+}
+
+async fn post_turn(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    // Manual parse: every rejection is a 400 with a reason, and the Json
+    // extractor's default rejects would hide which rule fired.
+    let req: TurnRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, &format!("malformed body: {e}")),
+    };
+    if req.text.trim().is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "text must not be empty");
+    }
+    let parent_id = match req.parent.as_deref() {
+        None => None,
+        // A syntactically bogus id is a malformed submission (400); a
+        // well-formed id that does not exist is unknown (404). Ids are
+        // ULID text (server-block-store D1), so ULID syntax is the shape
+        // check: a non-ULID can never name a block, malformed beats 404.
+        Some(raw) => match raw.parse::<ulid::Ulid>() {
+            Ok(_) => Some(raw.to_string()),
+            Err(_) => {
+                return api_error(StatusCode::BAD_REQUEST, "parent id is malformed");
+            }
+        },
+    };
+    if let Some(id) = &parent_id {
+        match state.store.get(&id.to_string()).await {
+            Ok(None) => return api_error(StatusCode::NOT_FOUND, "unknown parent block"),
+            Ok(Some(_)) => {}
+            // Store failure is never dressed up as "unknown".
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        }
+    }
+
+    // D6: busy commits NOTHING — checked before the prompt block is minted.
+    if !state.try_begin_turn() {
+        return api_error(StatusCode::CONFLICT, "a turn is already in flight");
+    }
+
+    let draft = BlockDraft {
+        parent_id,
+        kind: BlockKind::Prompt,
+        payload: json_text(&req.text),
+    };
+    let prompt = match state
+        .service
+        .commit_with(draft, |doc, id| place_block(doc, id, None))
+        .await
+    {
+        Ok(block) => block,
+        Err(e) => {
+            state.end_turn_slot();
+            return map_commit_error(e);
+        }
+    };
+
+    let prompt_id = prompt.id.to_string();
+    let held = state.clone();
+    tokio::spawn(run_turn(held, prompt_id, req.text));
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "id": prompt.id.to_string() })),
+    )
+        .into_response()
+}
+
+/// The provider stream's whole lifecycle (design D3 commit order): chunks
+/// batch into ephemeral text; at stream end flush, commit the response
+/// (block+placement+update atomically), then clear the turn key; a failed
+/// stream commits nothing, clears the key, and broadcasts code-3.
+async fn run_turn(state: Arc<AppState>, prompt_id: String, prompt_text: String) {
+    struct SlotRelease(Arc<AppState>);
+    impl Drop for SlotRelease {
+        fn drop(&mut self) {
+            self.0.end_turn_slot();
+        }
+    }
+    let _slot = SlotRelease(state.clone());
+
+    let mut stream = state.provider.generate(&prompt_text);
+    let mut cumulative = String::new();
+    let mut tick = tokio::time::interval(BATCH_PERIOD);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failure: Option<ProviderError> = None;
+    loop {
+        tokio::select! {
+            chunk = stream.next() => match chunk {
+                Some(Ok(delta)) => {
+                    cumulative.push_str(&delta);
+                    state.service.batch_turn_text(&prompt_id, &cumulative);
+                }
+                Some(Err(e)) => {
+                    failure = Some(e);
+                    break;
+                }
+                None => break,
+            },
+            _ = tick.tick() => state.service.flush_ephemeral(),
+        }
+    }
+
+    if let Some(e) = failure {
+        tracing::warn!(target: "volhv", prompt_id = %prompt_id, error = %e, "turn failed");
+        state.service.end_turn(&prompt_id);
+        state.service.broadcast_turn_failure(&prompt_id);
+        return;
+    }
+
+    // Last partial batch lands BEFORE the commit frame, so a peer that
+    // watched the stream saw the full text before the committed answer
+    // arrived (byte-for-byte equal; spec scenario "stream end").
+    state.service.flush_ephemeral();
+    let draft = BlockDraft {
+        parent_id: Some(prompt_id.parse().expect("prompt id round-trips")),
+        kind: BlockKind::Response,
+        payload: json_text(&cumulative),
+    };
+    match state
+        .service
+        .commit_with(draft, |doc, id| place_block(doc, id, Some(&prompt_id)))
+        .await
+    {
+        Ok(_) => state.service.end_turn(&prompt_id),
+        Err(e) => {
+            // The answer is lost even though generation succeeded; peers
+            // learn it exactly like an abort (no response row exists).
+            tracing::error!(target: "volhv", prompt_id = %prompt_id, error = %e, "response commit failed");
+            state.service.end_turn(&prompt_id);
+            state.service.broadcast_turn_failure(&prompt_id);
+        }
+    }
+}
+
+/// Placement opinions (design: Loro holds order + attachment, never text):
+/// the block id is appended to the trunk order, and its prompt parent — if
+/// any — is recorded for attachment. Root prompts get no parent entry.
+fn place_block(
+    doc: &loro::LoroDoc,
+    id: &BlockId,
+    parent_id: Option<&str>,
+) -> Result<(), loro::LoroError> {
+    doc.get_movable_list("order").push(id.to_string())?;
+    if let Some(parent) = parent_id {
+        doc.get_map("parents").insert(&id.to_string(), parent)?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ GET /blocks
+
+/// Exact-bytes guarantee (design D6): the stored JSON text is embedded via
+/// `RawValue`, so re-serialization cannot reorder keys or renormalize
+/// numbers — retrieved payload == appended payload.
+struct BlockJson {
+    id: String,
+    parent: Option<String>,
+    kind: &'static str,
+    payload: Box<JsonRaw>,
+    created: i64,
+}
+
+impl serde::Serialize for BlockJson {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = s.serialize_struct("block", 5)?;
+        out.serialize_field("id", &self.id)?;
+        out.serialize_field("parent", &self.parent)?;
+        out.serialize_field("kind", &self.kind)?;
+        out.serialize_field("payload", &*self.payload)?;
+        out.serialize_field("created", &self.created)?;
+        out.end()
+    }
+}
+
+fn block_json(block: &Block) -> Result<BlockJson, StoreError> {
+    Ok(BlockJson {
+        id: block.id.to_string(),
+        parent: block.parent_id.as_ref().map(|p| p.to_string()),
+        kind: block.kind.as_str(),
+        payload: JsonRaw::from_string(block.payload.clone())
+            .map_err(|e| StoreError::MalformedPayload(e.to_string()))?,
+        created: block.created,
+    })
+}
+
+async fn get_blocks(State(state): State<Arc<AppState>>) -> Response {
+    let blocks = match state.store.history().await {
+        Ok(blocks) => blocks,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let out: Vec<BlockJson> = match blocks
+        .iter()
+        .map(block_json)
+        .collect::<Result<Vec<_>, StoreError>>()
+    {
+        Ok(out) => out,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    Json(out).into_response()
+}
+
+async fn get_block(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    // Ids are ULID text; the lookup is keyed by it directly, so any other
+    // string simply finds no row -> 404 (spec: bogus id is "unknown block").
+    match state.store.get(&id).await {
+        Ok(Some(block)) => match block_json(&block) {
+            Ok(json) => Json(json).into_response(),
+            Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        },
+        Ok(None) => api_error(StatusCode::NOT_FOUND, "unknown block id"),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+/// The D6 `{"text": …}` envelope, constructed by serde so escaping is
+/// exactly the JSON that GET will hand back.
+fn json_text(text: &str) -> String {
+    serde_json::json!({ "text": text }).to_string()
+}
+
+fn api_error(status: StatusCode, reason: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": reason }))).into_response()
+}
+
+fn map_commit_error(e: StoreError) -> Response {
+    match e {
+        StoreError::MalformedPayload(m) => api_error(StatusCode::BAD_REQUEST, &m),
+        other => {
+            tracing::error!(target: "volhv", error = %other, "prompt commit failed");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, &other.to_string())
+        }
+    }
+}

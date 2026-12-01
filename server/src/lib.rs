@@ -9,9 +9,11 @@
 //! silently drop lib events out of any module-scoped operator directive
 //! (`volhv=debug`).
 
+pub mod app;
 pub mod commands;
 pub mod doc;
 pub mod logging;
+pub mod provider;
 pub mod settings;
 pub mod store;
 pub mod sync;

@@ -32,6 +32,12 @@ pub type FrameBytes = Arc<[u8]>;
 pub enum SyncFrame {
     Update(FrameBytes),
     Ephemeral(FrameBytes),
+    /// D6 code-3 signal: the turn for this prompt-block id failed. The WS
+    /// layer renders it as an `err` frame to every peer — unlike codes 1–2
+    /// it is a broadcast, not a close.
+    TurnFailure {
+        prompt_id: String,
+    },
 }
 
 /// Turn-text ephemeral keys live under this prefix (design D6): a turn's
@@ -183,16 +189,19 @@ impl DocService {
     pub async fn commit_with(
         &self,
         draft: BlockDraft,
-        place: impl FnOnce(&LoroDoc) -> Result<(), LoroError>,
+        place: impl FnOnce(&LoroDoc, &crate::store::BlockId) -> Result<(), LoroError>,
     ) -> Result<Block, StoreError> {
         let _guard = self.commits.lock().await;
+        // Mint + validate first: `place` must reference the id, and a bad
+        // payload fails here with the doc untouched (no rewind needed).
+        let block = self.store.prepare(&draft)?;
         // Take the subscription's current capture window: the doc handle is
         // shared, and anything else writing here would be a bug — the drain
         // makes that bug loud (bytes we did not author would be persisted
         // with this block, and the restart test would not converge).
         self.captured.lock().unwrap().clear();
         let doc = self.doc.lock().unwrap().clone();
-        if let Err(e) = place(&doc) {
+        if let Err(e) = place(&doc, &block.id) {
             // Nothing was written; rewind the doc to the log's state.
             self.reload_locked().await?;
             return Err(StoreError::Document(e.to_string()));
@@ -205,14 +214,11 @@ impl DocService {
         // load-bearing.
         doc.commit();
         let updates = std::mem::take(&mut *self.captured.lock().unwrap());
-        let block = match self.store.append_with_update(draft, &updates).await {
-            Ok(block) => block,
-            Err(e) => {
-                // Speculative mutation must not outlive its row.
-                self.reload_locked().await?;
-                return Err(e);
-            }
-        };
+        if let Err(e) = self.store.commit_prepared(&block, &updates).await {
+            // Speculative mutation must not outlive its row.
+            self.reload_locked().await?;
+            return Err(e);
+        }
         for bytes in updates {
             // Receiver count 0 is fine (nobody connected yet); the send
             // itself cannot fail for another reason.
@@ -290,6 +296,16 @@ impl DocService {
         // bytes into a later commit's capture.
         self.captured.lock().unwrap().clear();
         Ok(())
+    }
+
+    /// Broadcast the D6 code-3 turn-failure signal (reason = prompt block
+    /// id) to every connected peer. Ordering with the turn's ephemeral clear
+    /// is the caller's: clear first, then fail — peers must never see a
+    /// failure for a key that is still growing.
+    pub fn broadcast_turn_failure(&self, prompt_id: &str) {
+        let _ = self.fanout.send(SyncFrame::TurnFailure {
+            prompt_id: prompt_id.to_string(),
+        });
     }
 
     /// A receiver for live sync frames (per-peer registration happens at
