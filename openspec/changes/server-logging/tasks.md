@@ -2,7 +2,7 @@
 
 ## 1. Dependencies
 
-- [ ] 1.1 Add `tracing`, `tracing-subscriber` (features `env-filter`, `ansi`, `time`), `tracing-appender`, `tracing-log`, `tracing-panic` to `server`; pin exact versions from crates.io as of today and record the check date in the `Cargo.toml` comment (house pattern). Verify: `cargo build` succeeds.
+- [ ] 1.1 Add `tracing`, `tracing-subscriber` (features `env-filter`, `ansi`), `tracing-appender`, `tracing-log`, `tracing-panic` to `server`; pin exact versions from crates.io as of today and record the check date in the `Cargo.toml` comment (house pattern). Verify: `cargo build` succeeds.
 - [ ] 1.2 `cargo tree` sanity: exactly one `tracing-core` version resolved across the set. Verify: `cargo tree -d` prints no `tracing-core` duplicates.
 
 ## 2. Settings: `[log]` section
@@ -14,7 +14,7 @@
 
 ## 3. Logging module
 
-- [ ] 3.1 `logging::init(&Settings) -> Result<Option<WorkerGuard>, InitError>` (`None` when `path` unset — a guard exists only for a constructed non_blocking writer): LogTracer bridge (idempotent); filter = `EnvFilter::try_from_default_env()` (valid `RUST_LOG` overrides wholesale; invalid falls back to configured), else `EnvFilter::try_new(resolved directive)`; stderr layer `full` + ANSI iff terminal and `NO_COLOR` unset. Verify: compiles; a local-dispatcher test renders an event and asserts timestamp/level/target/message appear.
+- [ ] 3.1 `logging::init(&Settings) -> Result<Option<WorkerGuard>, InitError>` (`None` when `path` unset — a guard exists only for a constructed non_blocking writer): LogTracer bridge (idempotent); filter = `EnvFilter::try_from_default_env()` (valid `RUST_LOG` overrides wholesale; invalid falls back to configured), else `EnvFilter::try_new(resolved directive)`; stderr layer `full` + ANSI iff terminal and `NO_COLOR` unset (the crate's NO_COLOR handling only sets its own default and `with_ansi(bool)` overrides it, so this gate is fully ours). Verify: compiles; a local-dispatcher test renders an event and asserts timestamp/level/target/message appear.
 - [ ] 3.2 File layer when `path` set (directory already validated/created at resolution): `RollingFileAppender::builder().rotation(Rotation::DAILY).max_log_files(keep).latest_symlink("log.latest").build(dir)`, wrapped via `NonBlockingBuilder::default().lossy(false).finish(appender)` — explicit, the plain helper's default is lossy (D6); `with_ansi(false)`, `compact` format. Verify: tempdir probe test — a dated file and `log.latest` exist after a logged event and guard drop.
 - [ ] 3.2a Dev shell: add `pkgs.util-linux` (provides `script` for the 5.1(b) pty probes) to the flake's devShell packages. Verify: `nix develop --command script --version` runs.
 - [ ] 3.3 Install the panic hook in `init` via the `take_hook` wrap pattern: log through `tracing_panic::panic_hook`, then call the previously-taken hook (D5). Verify: thread-scoped test with a buffer-layer dispatcher panics and the captured output contains an error event with the panic message, AND a hook installed beneath the wrap is observed running.
@@ -22,7 +22,7 @@
 
 ## 4. Wiring
 
-- [ ] 4.1 `main`: `logging::init(&settings)` immediately after successful `resolve()`, before command dispatch; `Ok(guard)` binds the `Option` to a named `_guard` held to end of `main`, `Err` reports via the existing startup `eprintln!` path and exits 1. Immediately after init, `main` emits the command-start `info` witness event (command name as field; D6, spec scenario "Post-init diagnostics reach the file"). Verify: malformed-config run writes no log file and exits 1; `path` pointing into a read-only location exits 1 with a named-key error, no panic.
+- [ ] 4.1 `main`: `logging::init(&settings)` immediately after successful `resolve()`, before command dispatch; `Ok(guard)` binds the `Option` to a named `_guard` held to end of `main`, `Err` reports via a new `eprintln!` + `exit(1)` arm of the same pattern as the resolve arm (no main refactor). Immediately after init, `main` emits the command-start `info` witness event (command name as field; D6, spec scenario "Post-init diagnostics reach the file"). Verify: malformed-config run writes no log file and exits 1; `path` pointing into a read-only location exits 1 with a named-key error, no panic.
 - [ ] 4.2 `volhv.example.toml`: commented `[log]` section showing `directive`, `path`, `keep` with default values and a syntax example verified against the pinned crate. Verify: example file parses as valid config (test).
 
 ## 5. End-to-end probes and close-out
