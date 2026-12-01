@@ -34,7 +34,7 @@ Not yet built: HTTP server, block storage, CRDT sync, LLM client, frontend.
 
 | # | Change | Lands | Check that can fail alone |
 |---|--------|-------|---------------------------|
-| 1 | `server-block-store` | sqlx + migrations; `block` table (id, parent edge, payload, minimal provenance); append-only enforcement; ancestor-path query | Integration tests: append a chain, path query returns it in order; UPDATE/DELETE attempts rejected; no user-facing CLI |
+| 1 | `server-block-store` | sqlx + migrations; lib-target refactor (tests need a lib; main becomes a thin binary); `block` table (id, parent edge, payload, reserved provenance column — NULL in 1); append-only enforcement; ancestor-path query | Integration tests: append a chain, path query returns it in order; UPDATE/DELETE attempts rejected; no user-facing CLI |
 | 2 | `walking-skeleton` | Scripted provider streams fake tokens over ephemeral WS channel -> one row committed at stream end. Server hosts Loro doc (branch ordering + map entries), WS version-vector handshake with version stamp. Server serves the pinned `loro-crdt` WASM. Stub page (plain list, no canvas yet) shows a block appear live | Scripted prompt yields: new SQLite row AND live browser update; peer with mismatched version stamp is rejected at handshake |
 | 3 | `llm-turn` | Real provider client (wire format decided here); streaming over the ephemeral channel; usage/timing/full provenance columns; settings `key` enforced at first LLM call | CI: fake provider contract tests drive a full turn, row lands with usage+timing; live smoke test gated on key presence |
 | 4 | `web-canvas` | Nuxt + Vue Flow workspace replacing the stub page; viewport (camera + focus) in Loro with `merge_interval` for cursor churn | Block appended server-side renders as a node in the graph; two browsers share camera state |
@@ -60,8 +60,8 @@ parallel terminals, no coordination cost.
   (mechcrate.dev, local-first sync engines in practice)
 - **Relay shape is standardized** — per-doc room actor, snapshot-on-join,
   broadcast, persistence trait, checkpoint worker; copy it, don't invent it.
-  (truespar/scriptor; loro-websocket-server `simple-server` example;
-  y-sweet how-it-works)
+  (truespar/scriptor; `simple-server` example of the `loro-websocket-server`
+  crate; y-sweet how-it-works)
 - **FE and BE run side-by-side as separate processes behind a proxy** —
   the canvas never blocks on backend work.
   (Open WebUI run-from-source guide; scriptor playground+relay split)
@@ -77,9 +77,10 @@ parallel terminals, no coordination cost.
   pointers, viewport). The immutability boundary is the Loro/SQLite line.
 - Block tree lives in SQLite parent edges; every block has exactly one path
   to root. Never an LoroTree, never a Loro UndoManager (upstream tree
-  corruption: #1055 undo deletes pre-existing TreeIDs, #1182 concurrent moves
-  empty the tree, #1361 undo duplicates descendants and replicates corruption;
-  #1308 is a missing caller-supplied fractional-index feature, not corruption).
+  corruption in `loro-dev/loro`: #1055 undo deletes pre-existing TreeIDs,
+  #1182 concurrent moves empty the tree, #1361 undo duplicates descendants
+  and replicates corruption; loro-dev/loro#1308 is a missing caller-supplied
+  fractional-index feature, not corruption).
 - Server serves the pinned loro-crdt WASM itself (never a CDN); sync
   handshake is version-stamped and rejects mismatched peers; binary update
   format only.
@@ -89,12 +90,13 @@ parallel terminals, no coordination cost.
 - Browsers are disposable replicas: full-state handoff via version vectors,
   no custom resume protocol.
 - Frontend uses pnpm.
+- Change-1 schema stays thin (RESOLVED with server-block-store): provenance
+  is a reserved column, NULL in change 1; usage/timing land in the LLM-turn
+  change.
 
 ## Open decisions
 
 - Provider wire format for change 3 (OpenAI-compatible vs native Anthropic
   vs other) — must be settled before change 3 starts.
-- How thin the change-1 schema stays vs change-3 columns (proposed: minimal
-  provenance in 1, usage/timing land in 3).
 - Repo layout when the frontend arrives at change 2: `server/` crate +
   `web/` pnpm workspace at root, dev proxy — confirm at change 2 kickoff.

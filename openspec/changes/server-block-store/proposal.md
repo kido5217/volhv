@@ -24,7 +24,9 @@ Every capability after this one — LLM turns, Loro sync, the canvas — commits
 
 ## Impact
 
-- New module `server/src/store/` (schema, migrations, store API) in the `server` crate.
+- `server` gains a public lib target (`src/lib.rs` exposing `settings`, `logging`, `commands`, `store`; `main.rs` becomes a thin binary) — integration tests can only link a lib, and the current crate is bin-only.
+- `tokio` (current-thread runtime) enters the binary; command flow stays sync-style.
+- New module `server/src/store/` (schema, migrations, store API) in the `server` crate; migrations at crate-root `server/migrations/`.
 - `server/src/settings/` gains the `[database]` section in the resolver; `volhv.example.toml` gains the section.
 - `server/Cargo.toml` gains sqlx (runtime, no macros requiring a live DB at build time), `serde_json`, `tokio` (async runtime for sqlx), and the id crate — versions pinned against crates.io during implementation tasks.
 - Database file defaults to `./dev.db` beside the current cwd; no changes to logging or LLM settings.

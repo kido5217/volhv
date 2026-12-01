@@ -22,15 +22,19 @@ The store SHALL accept blocks through an append operation as its only write; onc
 - **THEN** the attempt fails with an error and the block remains retrievable
 
 ### Requirement: Block content and kind validation
-Every block SHALL carry an id, an optional parent, a kind, a JSON payload, and a commit time, and SHALL reserve a provenance slot that stays unset in this change. The initial kinds are `prompt` and `response`; an append with any other kind SHALL be rejected. The payload SHALL round-trip exactly as given.
+Every block SHALL carry an id, an optional parent, a kind, a JSON payload, and a commit time, and SHALL reserve a provenance slot that stays unset in this change. The initial kinds are `prompt` and `response`; an append with any other kind SHALL be rejected. A non-JSON or malformed payload SHALL be rejected at append. The store SHALL persist the payload's exact text and return it unchanged.
 
 #### Scenario: Unknown kind rejected
 - **WHEN** a block is appended with a kind outside the defined set
 - **THEN** the append fails with an error naming the offending kind and nothing is committed
 
-#### Scenario: Payload round-trips
-- **WHEN** a block is appended with a JSON payload and read back
-- **THEN** the retrieved payload is identical to what was appended
+#### Scenario: Malformed payload rejected
+- **WHEN** a block is appended with a payload that is not well-formed JSON
+- **THEN** the append fails with an error and nothing is committed
+
+#### Scenario: Payload text round-trips
+- **WHEN** a block is appended with a well-formed JSON payload and read back
+- **THEN** the retrieved text is byte-identical to what was appended, regardless of key order or number formatting
 
 ### Requirement: Parent edges form a forest
 A block's parent SHALL be either another existing block or absent, and a block without a parent is a root. An append naming a parent that does not exist SHALL be rejected. The store SHALL allow any number of roots, and every block SHALL have exactly one parent chain to its root.
@@ -66,11 +70,11 @@ The truth of commit sequence SHALL be the order in which appends were recorded, 
 - **THEN** history read in commit-sequence order still reflects the true append order
 
 ### Requirement: Unique sortable ids
-Each append SHALL assign a fresh id that is unique in the store and never reused, and ids assigned within one continuous run of the process SHALL sort in the order the appends happened.
+Each append SHALL assign a fresh id that is unique in the store and never reused. Ids SHALL sort lexicographically by assignment order within one continuous run of the process. The order commits happened is defined solely by the store's history order; id order equals commit order only when appends do not overlap, and no requirement of this system depends on them agreeing.
 
-#### Scenario: Ids sort by append order within a run
+#### Scenario: Ids sort by assignment order within a run
 - **WHEN** several blocks are appended in sequence in one run
-- **THEN** sorting their ids yields exactly the append order
+- **THEN** sorting their ids yields exactly the assignment order
 
 ### Requirement: Store bootstrap and durability
 Opening the store for the first time at a location SHALL create the database and its schema there; reopening an existing location SHALL preserve every committed block and require no manual migration step. Committed blocks SHALL survive process restart.
