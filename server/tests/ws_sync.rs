@@ -10,7 +10,8 @@ use server::settings::{
 };
 use server::store::{BlockDraft, BlockKind, BlockStore};
 use server::sync::{
-    ERR_PROTOCOL, ERR_VERSION_MISMATCH, TAG_ERR, TAG_HELLO, TAG_UPDATE, frame, hello_payload,
+    ERR_PROTOCOL, ERR_VERSION_MISMATCH, TAG_EPHEMERAL, TAG_ERR, TAG_HELLO, TAG_UPDATE, frame,
+    hello_payload,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -232,6 +233,98 @@ async fn peer_sent_update_severs_only_that_peer() {
     let (tag, bytes) = next_frame(&mut good).await.expect("live frame");
     assert_eq!(tag, TAG_UPDATE);
     replica.import(&bytes).unwrap();
+    assert_eq!(replica.get_deep_value(), service.doc().get_deep_value());
+    server.abort();
+}
+
+/// A turn in flight; a peer that connects now must recover the partial text
+/// from the ephemeral snapshot and keep growing (spec: mid-stream joiners).
+#[tokio::test]
+async fn mid_stream_join_recovers_partial_then_growth() {
+    let dir = TempDir::new().unwrap();
+    let (addr, service, server) = spawn_server(open_store(&dir).await).await;
+    let prompt = service
+        .commit_with(prompt("q"), |doc| {
+            doc.get_movable_list("order").push("q")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let turn_key = prompt.id.to_string();
+    let wire_key = format!("turn:{turn_key}"); // the server's ephemeral key
+
+    service.batch_turn_text(&turn_key, "Hello, ");
+    service.flush_ephemeral();
+
+    // Joining mid-stream: ephemeral snapshot first, then doc catch-up.
+    let mut ws = connect(addr).await;
+    let replica = loro::LoroDoc::new();
+    let client = loro::awareness::EphemeralStore::new(60_000);
+    send_hello(&mut ws, loro::LORO_VERSION, &replica).await;
+
+    let (tag, bytes) = next_frame(&mut ws).await.expect("join frames");
+    assert_eq!(tag, TAG_EPHEMERAL, "in-flight text arrives before catch-up");
+    client.apply(&bytes).unwrap();
+    let got = client.get(&wire_key).and_then(|v| match v {
+        loro::LoroValue::String(s) => Some(s.to_string()),
+        _ => None,
+    });
+    assert_eq!(got.as_deref(), Some("Hello, "));
+    let (tag, bytes) = next_frame(&mut ws).await.expect("catch-up");
+    assert_eq!(tag, TAG_UPDATE);
+    replica.import(&bytes).unwrap();
+
+    // The turn keeps streaming: growth reaches the mid-stream joiner.
+    service.batch_turn_text(&turn_key, "Hello, world");
+    service.flush_ephemeral();
+    let (tag, bytes) = next_frame(&mut ws).await.expect("growth frame");
+    assert_eq!(tag, TAG_EPHEMERAL);
+    client.apply(&bytes).unwrap();
+    let got = client.get(&wire_key).and_then(|v| match v {
+        loro::LoroValue::String(s) => Some(s.to_string()),
+        _ => None,
+    });
+    assert_eq!(got.as_deref(), Some("Hello, world"));
+
+    // Stream end: commit the response, then clear the turn key (D3 order).
+    service
+        .commit_with(
+            BlockDraft {
+                parent_id: Some(prompt.id),
+                kind: BlockKind::Response,
+                payload: r#"{"text": "Hello, world"}"#.into(),
+            },
+            |doc| {
+                doc.get_movable_list("order").push("a")?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    service.end_turn(&turn_key);
+
+    // On the wire the committed update must arrive BEFORE the clear.
+    let mut saw_update = false;
+    for _ in 0..8 {
+        let (tag, bytes) = next_frame(&mut ws).await.expect("closing frames");
+        match tag {
+            TAG_UPDATE => {
+                replica.import(&bytes).unwrap();
+                saw_update = true;
+            }
+            TAG_EPHEMERAL => {
+                assert!(saw_update, "clear must not overtake the commit");
+                client.apply(&bytes).unwrap();
+                break;
+            }
+            other => panic!("unexpected tag {other:#04x}"),
+        }
+    }
+    assert_eq!(
+        client.get(&wire_key),
+        None,
+        "peers stop seeing the finished turn"
+    );
     assert_eq!(replica.get_deep_value(), service.doc().get_deep_value());
     server.abort();
 }

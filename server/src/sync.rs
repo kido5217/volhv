@@ -13,7 +13,7 @@
 //! code` + UTF-8 reason, codes 1 version-mismatch / 2 protocol-violation /
 //! 3 turn-failure.
 
-use crate::doc::DocService;
+use crate::doc::{DocService, SyncFrame};
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::Message as WsMessage;
@@ -44,6 +44,10 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One tagged wire frame (D6): tag byte then payload, nothing between.
 pub fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    frame_for(tag, payload)
+}
+
+fn frame_for(tag: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + payload.len());
     out.push(tag);
     out.extend_from_slice(payload);
@@ -180,6 +184,20 @@ async fn run_peer(mut socket: WebSocket, service: Arc<DocService>) {
         return;
     };
 
+    // Mid-stream join recovery (design D6): a peer that arrives while a turn
+    // is in flight receives the cumulative-so-far as an `ephemeral` frame.
+    // No keys → no frame (idle joins pay nothing). Sent BEFORE the live
+    // subscription registers, so it cannot interleave with deltas: the
+    // snapshot plus subsequent deltas converge by LWW — overlap is a no-op.
+    if let Some(snapshot) = service.ephemeral_snapshot()
+        && socket
+            .send(WsMessage::Binary(frame(TAG_EPHEMERAL, &snapshot).into()))
+            .await
+            .is_err()
+    {
+        return;
+    }
+
     // Catch-up: everything the peer's declared vv does not cover, as ONE
     // update frame (spec: joining peers converge by version vector).
     let doc = service.doc();
@@ -202,16 +220,13 @@ async fn run_peer(mut socket: WebSocket, service: Arc<DocService>) {
     {
         return;
     }
-    // GROUP 5 HOOK: ephemeral `encode_all` frame goes here (still pre-split,
-    // before any live frames can race it).
-
     // D3 ordering: register the live subscription AFTER composing the
     // catch-up export but BEFORE the writer task can emit anything — the two
     // legs then overlap in a provably safe direction: every commit either
     // is inside the export, or lands after registration, or both. `both` is
     // fine (idempotent-convergent import); the opposite ordering (register
     // after split) had a window in which a commit could be MISSED.
-    let mut live = service.subscribe_updates();
+    let mut live = service.subscribe_frames();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut control) = mpsc::channel::<PeerControl>(4);
 
@@ -226,9 +241,16 @@ async fn run_peer(mut socket: WebSocket, service: Arc<DocService>) {
                     Some(PeerControl::Bye) | None => break,
                 },
                 live_frame = live.recv() => match live_frame {
-                    Ok(update) => {
+                    Ok(frame) => {
+                        // One channel, one writer: doc-update vs ephemeral
+                        // arrival order per peer equals server send order —
+                        // D3's broadcast-before-clear needs nothing more.
+                        let (tag, bytes) = match frame {
+                            SyncFrame::Update(bytes) => (TAG_UPDATE, bytes),
+                            SyncFrame::Ephemeral(bytes) => (TAG_EPHEMERAL, bytes),
+                        };
                         if sink
-                            .send(WsMessage::Binary(frame(TAG_UPDATE, &update).into()))
+                            .send(WsMessage::Binary(frame_for(tag, &bytes).into()))
                             .await
                             .is_err()
                         {

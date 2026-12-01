@@ -56,15 +56,18 @@ fn place(doc: &loro::LoroDoc, id: &str, parent: Option<&str>) -> Result<(), loro
     Ok(())
 }
 
-/// Drain any queued frames into `peer`, returning whether any arrived.
+/// Drain any queued frames into `peer` (doc frames import; ephemeral frames
+/// are not the doc's business), returning whether any DOC frame arrived.
 fn drain_import(
-    rx: &mut tokio::sync::broadcast::Receiver<server::doc::UpdateFrame>,
+    rx: &mut tokio::sync::broadcast::Receiver<server::doc::SyncFrame>,
     peer: &mut loro::LoroDoc,
 ) -> bool {
     let mut any = false;
     while let Ok(frame) = rx.try_recv() {
-        peer.import(&frame[..]).unwrap();
-        any = true;
+        if let server::doc::SyncFrame::Update(bytes) = frame {
+            peer.import(&bytes[..]).unwrap();
+            any = true;
+        }
     }
     any
 }
@@ -240,7 +243,7 @@ async fn fanout_publishes_update_after_commit() {
     let dir = TempDir::new().unwrap();
     let store = open_store(&dir).await;
     let service = DocService::open(store.clone()).await.unwrap();
-    let mut rx = service.subscribe_updates();
+    let mut rx = service.subscribe_frames();
 
     service
         .commit_with(prompt(None, "live"), |doc| place(doc, "block-x", None))
@@ -250,10 +253,17 @@ async fn fanout_publishes_update_after_commit() {
     // Post-commit the frames are queued (nonblocking receive: the publish
     // happened during commit_with, which already returned). One commit can
     // span several containers, so it can capture several updates; drain all.
-    let mut frames = Vec::new();
+    let mut frames: Vec<_> = Vec::new();
     while let Ok(frame) = rx.try_recv() {
         frames.push(frame);
     }
+    let frames: Vec<_> = frames
+        .iter()
+        .filter_map(|f| match f {
+            server::doc::SyncFrame::Update(b) => Some(b.clone()),
+            _ => None,
+        })
+        .collect();
     assert!(!frames.is_empty(), "commit must publish the update bytes");
     // The frames import into a foreign doc to the committed state — what
     // group 4's relay will forward verbatim.
@@ -271,7 +281,7 @@ async fn failed_persist_rewinds_live_doc() {
     let dir = TempDir::new().unwrap();
     let store = open_store(&dir).await;
     let service = DocService::open(store.clone()).await.unwrap();
-    let mut rx = service.subscribe_updates();
+    let mut rx = service.subscribe_frames();
     let mut peer = loro::LoroDoc::new();
 
     service
