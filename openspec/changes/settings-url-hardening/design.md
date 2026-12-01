@@ -23,4 +23,4 @@ None — no state, no stored configs with trimmed URLs on this operator's box (d
 
 ## Open Questions
 
-- Whether to also reject non-ASCII hosts (IDNA normalization is a similar silent rewrite) — deferred; no evidence of need, and the `url` crate's IDNA handling is standards-conformant.
+- Whether to also reject non-ASCII hosts (IDNA normalization is a similar silent rewrite) — deferred; no evidence of need, and the `url` crate's IDNA handling is standards-conformant. Same family, named by review: invisible format characters (Unicode Cf, e.g. zero-width space — neither whitespace nor control, so the raw-char gate passes them) that the parser strips from hosts, and percent-encoded host bytes the parser percent-decodes before IDNA; both are pre-existing WHATWG behavior, credential-free, and identical at this change's base — a future security pass may choose host-comparison normalization or a non-portable-host reject.
