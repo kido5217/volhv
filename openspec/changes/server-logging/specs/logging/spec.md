@@ -24,16 +24,23 @@ Diagnostics SHALL render as human-readable lines carrying timestamp, level, sour
 - **WHEN** stderr is redirected to a file or pipe, or `NO_COLOR` is set
 - **THEN** log lines contain no escape sequences
 
-### Requirement: Opt-in file log without escapes, rotating daily with bounded retention
-When the resolved log path is set, the process SHALL write the same diagnostics into a file in that directory, without terminal escape codes, in a dated file that rolls over at day boundaries. At most `keep` dated files SHALL be retained, oldest removed on rollover, and a stable `log.latest` link SHALL always point at the newest file. Log writes SHALL not block command progress, and on normal process exit already-queued lines SHALL be flushed.
+### Requirement: Opt-in file log without escapes, rotating daily
+When the resolved log path is set, the process SHALL write the same diagnostics into a file in that directory, without terminal escape codes, in a dated file that rolls over at day boundaries. Log writes SHALL not block command progress, except that a write MAY wait rather than drop a line when the write queue is saturated. On normal process exit, already-queued lines SHALL be flushed.
 
 #### Scenario: File sink follows configuration
 - **WHEN** the server starts with `path` set, runs, and exits normally
-- **THEN** a dated log file exists in the directory, `log.latest` resolves to it, and its content matches the stderr lines apart from escape codes
+- **THEN** a dated log file exists in the directory, and the file contains the same events that went to stderr (their messages, levels, and fields) with no escape sequences; line layouts between the two streams MAY differ
+
+### Requirement: File logs have bounded retention and a stable latest link
+At most `keep` dated log files SHALL be retained, oldest removed on rollover, and a stable `log.latest` link in the same directory SHALL always point at the newest file.
 
 #### Scenario: Retention prunes oldest
 - **WHEN** rollover occurs while more than `keep` dated files exist
 - **THEN** the oldest dated file is deleted and no more than `keep` remain
+
+#### Scenario: Latest link follows the rollover
+- **WHEN** a new dated file becomes active
+- **THEN** `log.latest` resolves to it
 
 #### Scenario: Sink stays off when unset
 - **WHEN** the resolved log path is unset

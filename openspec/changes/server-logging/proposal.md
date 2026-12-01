@@ -28,4 +28,4 @@ Deliberately out of scope (arrives with the server change): request spans / `tow
 - `server/src/settings`: `[log]` section types, defaults, validation.
 - New `server/src/logging.rs`.
 - `volhv.example.toml`: `[log]` section with defaults commented.
-- No database, no CLI surface changes (`--config` unchanged); stdout of `settings show` must stay clean — diagnostics go to stderr/file, never stdout.
+- No database, no CLI surface changes (`--config` unchanged); stdout of `settings show` must stay clean — diagnostics go to stderr/file, never stdout, and `[log]` values gain no display surface (show output unchanged for every config).

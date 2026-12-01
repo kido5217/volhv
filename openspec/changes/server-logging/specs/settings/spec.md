@@ -11,10 +11,10 @@ The settings schema SHALL define a `[log]` section with keys `directive` (level-
 
 #### Scenario: Section values reach the application
 - **WHEN** the config file sets `directive`, `path`, and `keep` under `[log]`
-- **THEN** resolution succeeds and reports exactly those values
+- **THEN** resolution succeeds and yields exactly those values to the application (this change introduces no display surface for them)
 
 ### Requirement: Log section validation fails fast with key-named errors
-An invalid `log.directive` (not parseable as a level-filter directive), an invalid `log.keep` (less than 1), or a `log.path` that cannot be created as or used as a directory SHALL abort startup, naming the offending setting key and stating the rule violated, without printing file contents or secret values.
+An invalid `log.directive` (not parseable as a level-filter directive string, comma-separated multi-directive form included), an invalid `log.keep` (less than 1), or a `log.path` that cannot be created as or used as a directory SHALL abort startup, naming the offending setting key and stating the rule violated, without printing file contents, configured values, or secret values. Directory creation happens during this validation, so path errors join the same violation batch as the other rules.
 
 #### Scenario: Unparseable directive names the key
 - **WHEN** the config file sets `log.directive = "volhv=verbose"`
@@ -25,5 +25,9 @@ An invalid `log.directive` (not parseable as a level-filter directive), an inval
 - **THEN** startup fails with an error naming `log.keep`
 
 #### Scenario: Unusable path names the key
-- **WHEN** the config file sets `log.path` to a location that exists as a regular file
+- **WHEN** the config file sets `log.path` to a location that exists as a regular file or cannot be created (e.g. under `/proc`)
 - **THEN** startup fails with an error naming `log.path`
+
+#### Scenario: Unknown key inside the section names the dotted key
+- **WHEN** the config file contains a `[log]` key the schema does not define (e.g. `kepp`)
+- **THEN** startup fails with an error naming `log.kepp`

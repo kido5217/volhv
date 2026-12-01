@@ -14,13 +14,13 @@ Rejected: JSON layer (explicit non-goal for this change — no pipeline to consu
 
 ## D3 — Directive sourcing: settings as base, `RUST_LOG` as hatch
 
-The base directive string comes from `resolve()` (defaults `"info"` < `[log].directive`), keeping the single-resolver rule intact. At init, the filter is built with EnvFilter's builder: `with_default_directive` seeded from the resolved string via `parse()`, `from_env_lossy()` for the override — the env read happens inside the filter builder, not in our code, so no scattered `env::var`. Validation: the directive is parsed at resolution time; a parse failure is a settings error naming `log.directive` through the existing error-template discipline.
+The base directive string comes from `resolve()` (defaults `"info"` < `[log].directive`), keeping the single-resolver rule intact. The directive is a full comma-separated **multi-directive** string, handled by `EnvFilter::try_new(resolved)`; the builder's `with_default_directive` takes a single `Directive` only and cannot express it. At init the filter is chosen: `EnvFilter::try_from_default_env()` first — a present, valid `RUST_LOG` replaces the configured directive wholesale (documented override semantics) — falling back to `try_new(resolved)`. The env read happens through the filter's own machinery, not in our code, so no scattered `env::var`. Validation: the same `try_new` must succeed at resolution time; a failure is a settings error naming `log.directive` through the existing error-template discipline — key and rule only, never the configured value.
 
-Rejected: config-only with no env hatch (loses the ecosystem-standard `RUST_LOG=volhv=trace` reflex); env-only (violates the settings contract and would be invisible to `settings` visibility later).
+Rejected: `with_default_directive` seeding (single-directive only — review round 1 caught the mismatch); config-only with no env hatch (loses the ecosystem-standard `RUST_LOG=volhv=trace` reflex); env-only (violates the settings contract).
 
 ## D4 — Rotation and retention are explicit, never implicit
 
-`rolling::daily` under the appender builder with `max_log_files(keep)` and `latest_symlink("log.latest")`. Docs fact: default retention keeps files **forever** — keep-N only prunes when set, which is why `keep` is a real setting (default 14) rather than a policy footnote. The directory is created at init; an unusable `path` fails at resolution, not mid-run.
+`RollingFileAppender::builder()` with `.rotation(Rotation::DAILY)`, `.max_log_files(keep)` and `.latest_symlink("log.latest")`, built against the target directory — the `rolling::daily` helper function does not expose retention or symlink controls. Docs fact: default retention keeps files **forever** — keep-N only prunes when set, which is why `keep` is a real setting (default 14) rather than a policy footnote. The directory is created **at resolution** (`create_dir_all`; failure maps to a `log.path` violation naming the key — this is what catches e.g. `/proc/...` paths), which puts path errors in the same fail-fast violation batch as everything else instead of surfacing mid-run. `logging::init` accordingly returns a `Result`; residual I/O failures at subscriber construction are reported through the same startup `eprintln!` path, never a panic.
 
 ## D5 — Panics: `tracing-panic`, not `color-eyre`
 
