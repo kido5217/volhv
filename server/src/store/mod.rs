@@ -147,26 +147,31 @@ impl BlockStore {
 
     /// The full chain from the block up to and including its root,
     /// nearest-first. Unknown id → empty vec (not an error); a DB failure
-    /// mid-walk is an error, not an empty.
-    ///
-    /// `UNION ALL` is required (SQLite rejects recursive CTEs with
-    /// aggregates); the depth counter orders the walk.
+    /// mid-walk is an error, not an empty; a hand-planted ancestry cycle is
+    /// `AncestryCycle`, never a hang or a silent truncation.
     pub async fn ancestors(&self, id: &str) -> Result<Vec<Block>, StoreError> {
-        let rows = sqlx::query(
-            "WITH RECURSIVE chain AS (
-                 SELECT id, parent_id, kind, payload, provenance, created, 0 AS depth
-                     FROM block WHERE id = ?
-                 UNION ALL
-                 SELECT b.id, b.parent_id, b.kind, b.payload, b.provenance, b.created, c.depth + 1
-                     FROM block b JOIN chain c ON b.id = c.parent_id
-             )
-             SELECT id, parent_id, kind, payload, provenance, created
-                 FROM chain ORDER BY depth",
-        )
-        .bind(id)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(row_to_block).collect()
+        // Iterative walk, not a UNION ALL recursive CTE: SQLite documents
+        // that a CTE over a cyclic table with UNION ALL never terminates
+        // (no duplicate detection), and immediate FK checks do admit
+        // cycle-bearing raw inserts (multi-row mutual pairs pass the
+        // end-of-statement check; bare shells run with foreign_keys off).
+        // A visited set turns any such cycle into AncestryCycle. Cost is
+        // one hop per depth — block trees are shallow by construction.
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut current = self.get(id).await?;
+        while let Some(block) = current {
+            if !seen.insert(block.id.clone()) {
+                return Err(StoreError::AncestryCycle(block.id));
+            }
+            let parent = block.parent_id.clone();
+            out.push(block);
+            current = match parent {
+                Some(p) => self.get(&p).await?,
+                None => None,
+            };
+        }
+        Ok(out)
     }
 
     /// Every block in commit order. `rowid` is the sequence truth (design

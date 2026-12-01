@@ -7,7 +7,7 @@ Every capability after this one — LLM turns, Loro sync, the canvas — commits
 ## What Changes
 
 - New `block-store` capability: an append-only block store in SQLite — blocks carry an opaque id, an optional parent edge, a kind, a JSON payload, and a creation time; commits can never be modified or deleted, enforced at both the Rust API surface and the database layer.
-- Ancestor-path query over parent edges (recursive CTE), forest roots, append-sequence ordering independent of wall-clock time.
+- Ancestor-path query over parent edges (iterative parent walk), forest roots, append-sequence ordering independent of wall-clock time.
 - Modified `settings` capability: a new `[database]` section with one `url` setting (default `sqlite://./dev.db`), validated fail-fast like every other setting.
 - New runtime dependencies: sqlx (SQLite), `serde_json`, `tokio`, and an id-generation crate (pinned at task time); migrations run automatically when the store opens.
 - No HTTP surface, no user-facing CLI subcommand, no Loro table — this change is proven by integration tests only (scope decisions below).

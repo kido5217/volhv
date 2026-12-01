@@ -440,6 +440,63 @@ async fn insert_or_replace_with_explicit_rowid_cannot_evict_a_block() {
     assert_eq!(ids, vec![first.id.as_str(), second.id.as_str()], "history intact");
 }
 
+#[tokio::test]
+async fn self_parent_insert_is_refused_by_the_schema() {
+    // The immediate FK check passes a row that supplies its own parent key
+    // even with foreign_keys=ON (it runs at end of statement), which would
+    // hand ancestry walks a cycle; block_no_self_parent closes that door.
+    let tmp = TempDir::new().unwrap();
+    let store = open_store(&tmp).await;
+
+    let err = sqlx::query(
+        "INSERT INTO block (id, parent_id, kind, payload, created)
+         VALUES ('SELF', 'SELF', 'prompt', '{}', 0)",
+    )
+    .execute(store.pool())
+    .await
+    .expect_err("a self-parent row must be refused");
+    assert!(err.to_string().contains("own parent"), "{err}");
+    assert!(store.get("SELF").await.unwrap().is_none(), "nothing committed");
+}
+
+#[tokio::test]
+async fn ancestors_reports_a_planted_cycle_instead_of_hanging() {
+    // One multi-row statement passes the end-of-statement FK check with a
+    // mutual pair (both rows exist by check time), and a hand-run shell
+    // runs with foreign_keys off to begin with: whatever the door, the
+    // read path must Err, never loop forever. Simulate the out-of-band
+    // door by dropping FK on one pooled connection for the insert.
+    let tmp = TempDir::new().unwrap();
+    let store = open_store(&tmp).await;
+
+    let mut conn = store.pool().acquire().await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO block (id, parent_id, kind, payload, created)
+         VALUES ('CYCA', 'CYCB', 'prompt', '{}', 0), ('CYCB', 'CYCA', 'prompt', '{}', 1)",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("cycle planting simulates the out-of-band door");
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let err = store
+        .ancestors("CYCA")
+        .await
+        .expect_err("a planted cycle must surface as an error, not a hang");
+    assert!(
+        matches!(&err, StoreError::AncestryCycle(id) if id == "CYCA"),
+        "cycle variant naming the repeat expected: {err}"
+    );
+}
+
 // ---------- 4.2 restart durability ----------
 
 #[tokio::test]

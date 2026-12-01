@@ -78,6 +78,11 @@ pub enum StoreError {
     MalformedPayload(String),
     /// A kind string outside the defined set, naming the offending value.
     UnknownKind(String),
+    /// The stored parent chain revisits a block: an out-of-band edit (the
+    /// store's own `append` cannot) planted an ancestry cycle. Names the
+    /// first repeated id. `ancestors` refuses rather than loop forever or
+    /// truncate silently.
+    AncestryCycle(BlockId),
     /// A store (SQLite/sqlx) failure on the migration path of `open`.
     Migration(sqlx::migrate::MigrateError),
     /// Any store (SQLite/sqlx) failure. Read paths return `Result` so a
@@ -99,6 +104,10 @@ impl fmt::Display for StoreError {
             StoreError::UnknownKind(kind) => {
                 write!(f, "unknown block kind `{kind}`: expected \"prompt\" or \"response\"")
             }
+            StoreError::AncestryCycle(id) => write!(
+                f,
+                "ancestry cycle at block `{id}`: the parent chain revisits a block (out-of-band edit?)"
+            ),
             StoreError::Migration(e) => write!(f, "block store migration failure: {e}"),
             StoreError::Database(e) => write!(f, "block store failure: {e}"),
         }
