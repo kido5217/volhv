@@ -9,7 +9,11 @@ node_modules/
 dist/
 .nuxt/
 .output/
-.cache/
+node_modules/.cache/
+
+# nix build results
+result
+result-*
 
 # local db + secrets
 dev.db*

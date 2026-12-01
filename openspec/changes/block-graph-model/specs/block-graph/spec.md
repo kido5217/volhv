@@ -7,19 +7,19 @@ Defines project state as a graph of immutable query/response blocks organized in
 ## ADDED Requirements
 
 ### Requirement: Block is the unit of record
-Every query and its complete response SHALL be persisted as one block identified by a stable id, carrying the prompt, the full response, and provenance (model, timestamp, usage). Once its response stream completes, a block's stored content SHALL never change.
+Every query and its response SHALL be persisted as one block identified by a stable id, carrying the prompt, the response, and provenance (model, timestamp, usage). A response stream ends in a terminal state — completed or cancelled; at that instant the block becomes committed, and a committed block's stored content SHALL never change.
 
 #### Scenario: Block survives reload
-- **WHEN** a query completes and the operator later reopens the project from any device
-- **THEN** the block appears with its full response and provenance
+- **WHEN** a query's stream reaches its terminal state and the operator later reopens the project from any device
+- **THEN** the block appears with its stored response and provenance
 
-#### Scenario: Content is immutable after completion
-- **WHEN** any operation attempts to alter the stored prompt or response text of a completed block
-- **THEN** no such operation exists or is accepted; block content from before and after differ never
+#### Scenario: Content is immutable after commitment
+- **WHEN** any operation attempts to alter the stored prompt or response text of a committed block
+- **THEN** no such operation exists or is accepted
 
 #### Scenario: Interrupted stream commits once
-- **WHEN** a response stream ends (completed or cancelled)
-- **THEN** exactly one block row is committed containing the partial-or-full response and its terminal state
+- **WHEN** a response stream reaches a terminal state (completed or cancelled)
+- **THEN** exactly one block is committed, containing the partial-or-full response and its terminal state
 
 ### Requirement: Blocks accumulate forms
 A block MAY have additional forms, each an immutable alternative response created by re-querying the same block. Exactly one form SHALL be active; the active form is what every downstream reader (display, context assembly, export) sees as that block's content.
@@ -40,7 +40,7 @@ Each project SHALL have exactly one main dialog: an ordered list of blocks. New 
 - **THEN** the resulting block is appended after the current last block of the main dialog
 
 ### Requirement: Branches fork from blocks
-Any committed block SHALL be able to seed a new branch, which is an ordered list of blocks beginning with that block. A branch MAY in turn seed further branches. The seed block is shared, not duplicated: it keeps one identity everywhere it is visible.
+Any committed block SHALL be able to seed a new branch, which is an ordered list of blocks beginning with the seed block itself — referenced, never copied. A branch MAY in turn seed further branches. The seed keeps one identity everywhere it is visible; only grafting creates new blocks.
 
 #### Scenario: Fork a branch
 - **WHEN** the operator branches from a block
@@ -62,7 +62,7 @@ A committed block in any branch SHALL be promotable ("grafted") into the main di
 - **THEN** the operation is rejected until the block is committed
 
 ### Requirement: Context is the ancestor path at active forms
-A query associated with a block SHALL receive as its conversation context exactly the blocks on the unique path from the project root to that block, each rendered as its active form, in order. Blocks in sibling or unselected branches SHALL NOT contribute.
+A query associated with a block SHALL receive as its conversation context exactly the committed blocks on the unique path from the project root to that block, each rendered as its active form, in order. Blocks in sibling or unselected branches SHALL NOT contribute.
 
 #### Scenario: Deep branch inherits the spine
 - **WHEN** a query runs in a branch that forked from the main dialog at block B
@@ -71,3 +71,7 @@ A query associated with a block SHALL receive as its conversation context exactl
 #### Scenario: Non-active forms stay out
 - **WHEN** a block on the path has three forms and the second is active
 - **THEN** only the second form's response appears in the assembled context
+
+#### Scenario: Cancelled block participates as committed
+- **WHEN** context is assembled through a block whose stream was cancelled mid-response
+- **THEN** that block's committed partial response is included like any other block's

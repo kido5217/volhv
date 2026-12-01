@@ -20,6 +20,7 @@ Greenfield repo; see `proposal.md` for motivation. The behavioral requirements l
 
 ### D1 — Storage split at the immutability boundary
 Blocks (prompt, response, model, usage, timing, provenance) are immutable once their stream completes → SQLite rows, an append-only event log. Mutables — branch order, block refs, fork edges, active-form pointers, viewport — are opinions, and opinions must merge → one Loro doc **per project**. Blocks are referenced by UUID.
+*Commit ordering:* the block row lands in SQLite first, then the Loro insert. On restart the server reconciles any committed block rows missing from the doc projection (SQLite is the authority), so a crash between the two durable writes cannot silently drop a block.
 *Rejected:* everything-in-Loro (token-level op churn, weak aggregate queries for echarts) · everything-in-SQL (reinvent sync/merge; no mid-edit convergence).
 *Why per-project docs:* sync and handoff are per-project; the browser subscribes to exactly the doc it renders; project enumeration is trivial SQL rows.
 
@@ -30,7 +31,8 @@ Branching: any block may gain child branches (fork edge). Grafting work from a b
 
 ### D3 — Context = ancestor path, active forms only
 An LLM query at block X sees: blocks on the unique path root→X, each rendered as its active form, in order. Sibling branches and unselected alternatives contribute nothing (Finder's rule: unopened folders don't ride along).
-*Rejected:* hermetic-per-branch (model forgets why you drilled); full-project dump (token cost, relevance decay).
+*Rejected:* hermetic-per-branch (model forgets why you drilled); full-project dump into the prompt (token cost, relevance decay).
+*Scope of the rule:* ancestor-path governs **conversational model context only**; analytics and export projections (echarts aggregates over every recorded call) read the full event log by design.
 Explicit cross-branch citation is additive later — ids already exist, no schema support needed now.
 
 ### D4 — Streaming rides an ephemeral channel; commit is atomic
@@ -40,9 +42,10 @@ Mid-stream handoff: the server keeps the in-flight buffer, so a browser arriving
 
 ### D5 — Server is the only replica with authority; browsers are caches
 The server holds the canonical Loro replica per project plus encoded checkpoints (`LoroDoc::encode`) + trailing changes for durability. Browser replicas sync via Loro's native version-vector protocol over WebSocket; a fresh browser announces the zero vector and receives the full doc. Disconnect/reconnect = gap diff, no bespoke resume protocol.
+*Checkpoint policy:* encode a checkpoint when pending uncheckpointed changes exceed a configurable threshold (default 512) or on stream-idle, whichever comes first; recovery = newest checkpoint + replay of trailing changes, so replay cost is bounded by the threshold.
 
 ### D6 — Forms: new row + mutable pointer
-A regeneration creates a new immutable block-form (new row) and moves the active-form pointer in the Loro doc. "B3" means its active form. Pinning from one browser while another streams is a normal CRDT merge.
+A regeneration creates a new immutable **form** (a form row in the append-only store; the block keeps its id and lineage) and moves the active-form pointer in the Loro doc. "B3" means its active form. Pinning from one browser while another streams is a normal CRDT merge. Distinct from the other identity rules: forms belong to the same block; a branch seed is shared by reference (D2); only grafting mints a new block.
 *Rejected:* mutating the block row (breaks D1 and the event-log semantics echarts reads).
 
 ### D7 — Viewport is a first-class mutable record
@@ -57,6 +60,7 @@ One namespace; no user table; doc ids are project ids. If exposed beyond localho
 
 ## Risks / Trade-offs
 
+- [Two durable stores (SQLite rows + Loro checkpoints) commit one logical block] → write order and restart reconciliation per D1: SQLite first, doc projection repaired from the log; SQLite is authority, so the doc is a repairable projection, never a second truth.
 - [Graft attempted while source block is still streaming] → graft is only legal on committed blocks; the commit of D4 is the atomic moment after which promotion is defined.
 - [Deep ancestor chains overflow context windows] → truncation policy is an open question (below); the path rule itself stays stable, only the windowing will gain policy.
 - [SQLite single writer vs. concurrent streams] → WAL mode; block inserts are end-of-stream single writes, well under any realistic contention.
@@ -66,6 +70,7 @@ One namespace; no user table; doc ids are project ids. If exposed beyond localho
 ## Migration Plan
 
 Greenfield: `sqlx migrate` baselines the block/branch/provenance tables; Loro docs are created per project on first write. No legacy state; rollback = drop `dev.db` + doc checkpoints.
+Exposure change (only if the server ever leaves localhost/LAN, D8): one static bearer token from env/config, constant-time compare at the HTTP **and** WebSocket edges, 401/upgrade-refusal without it; documented as a shared secret, not identity.
 
 ## Open Questions
 

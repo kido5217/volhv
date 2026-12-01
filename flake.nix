@@ -62,7 +62,7 @@
               }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
               # sqlx-cli convention; override per shell or via a real .env later
-              export DATABASE_URL="''${DATABASE_URL:-sqlite://./dev.db}"
+              export DATABASE_URL="''${DATABASE_URL:-sqlite://''${PWD}/dev.db}"
 
               # let direnv caches work without an interactive prompt
               if [ -n "''${DIRENV_FILE:-}" ]; then
