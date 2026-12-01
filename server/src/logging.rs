@@ -37,13 +37,13 @@ pub(crate) fn all_segments_blank(s: &str) -> bool {
 }
 
 /// Whether `RUST_LOG` should take the override arm. A present-but-blank
-/// value (empty or comma-only) is treated as ABSENT: `EnvFilter` parses
-/// exactly-empty forms into a valid accept-nothing filter, and
-/// "variable set to nothing" must not mean "the server goes dark" — the
-/// same rule round 1 established for the config side (review round 3
-/// F1/F2). Whitespace-only forms would instead FAIL to parse (their
-/// segments scan to the parse's Err arm); either way, blank is caught
-/// here before the parser is consulted.
+/// value (empty, whitespace-only, or separators only) is treated as
+/// ABSENT: exactly-empty and separator-only forms would `EnvFilter`-parse
+/// into a valid accept-nothing filter, and "variable set to nothing"
+/// must not mean "the server goes dark" — the same rule round 1
+/// established for the config side (review round 3 F1/F2).
+/// Whitespace-only forms would instead FAIL to parse (their segments
+/// scan to the parse's Err arm); the blank check here precedes both.
 fn should_use_env(raw: Option<&std::ffi::OsStr>) -> bool {
     raw.is_some_and(|v| !all_segments_blank(&v.to_string_lossy()))
 }
@@ -68,16 +68,22 @@ fn select_filter<E>(from_env: Option<Result<EnvFilter, E>>, directive: &str) -> 
 /// Without this, the crate's `Directive::parse` iterates trimmed
 /// segments but slices the UNTRIMMED string, and `"info "` silently
 /// parses as a target filter matching nothing — total darkness that
-/// validation cannot see. Empty segments drop; a fully-blank input
-/// yields `""`. Bracketed segments (field/span syntax, where whitespace
-/// inside quotes is legitimate data) pass through untouched.
+/// validation cannot see. Every inter-token whitespace position is
+/// normalized: segment edges, both sides of `=`, the text before `[`.
+/// Bracket-inclusive text passes through (quoted field values are data);
+/// whitespace after `]` FAILS the parse loudly. Empty segments drop; a
+/// fully-blank input yields `""`.
 pub(crate) fn canonical_directive(s: &str) -> String {
     s.split(',')
         .map(str::trim)
         .filter(|seg| !seg.is_empty())
         .map(|seg| {
-            if seg.contains('[') {
-                seg.to_string()
+            if let Some(pos) = seg.find('[') {
+                // Text before the bracket is a target token — trim it;
+                // bracket-inclusive text may hold legitimate whitespace
+                // (quoted field values) and passes through.
+                let (before, bracketed) = seg.split_at(pos);
+                format!("{}{}", before.trim(), bracketed)
             } else if let Some((target, level)) = seg.split_once('=') {
                 format!("{}={}", target.trim(), level.trim())
             } else {
@@ -385,6 +391,79 @@ mod tests {
         // whitespace inside quotes — untouched beyond edge trim.
         let bracketed = "svc[mod{file=\"a b\"}]=trace";
         assert_eq!(canonical_directive(bracketed), bracketed);
+        // Round-8 F1: the text before `[` is a target token — padding
+        // there parsed Ok into a dead "volhv " target (dark).
+        assert_eq!(canonical_directive("volhv [x]=trace"), "volhv[x]=trace");
+        assert_eq!(canonical_directive("volhv\t[x]=trace"), "volhv[x]=trace");
+    }
+
+    #[test]
+    fn inter_token_whitespace_positions_are_exhaustive() {
+        // Class-closure table (round-8 recommendation): every position
+        // where whitespace can sit BETWEEN tokens is either normalized,
+        // or fails the crate parse loudly, or is content. If a future
+        // grammar/normalization change opens a new silent-Ok-dark slot,
+        // this table is where to check first.
+        use tracing_subscriber::filter::EnvFilter;
+        // 1. Segment edges: normalized.
+        assert_eq!(canonical_directive(" info "), "info");
+        // 2. Both sides of `=`: normalized, valid.
+        let eq = canonical_directive("volhv = debug");
+        assert_eq!(eq, "volhv=debug");
+        assert!(EnvFilter::try_new(&eq).is_ok());
+        // 3. Before `[`: normalized, valid.
+        let br = canonical_directive("volhv [server]=debug");
+        assert_eq!(br, "volhv[server]=debug");
+        assert!(EnvFilter::try_new(&br).is_ok());
+        // 4. After `]`: cannot be normalized without touching bracketed
+        //    content — and needs no normalization: FAILS the parse loudly.
+        let after = canonical_directive("volhv[server] =debug");
+        assert_eq!(after, "volhv[server] =debug");
+        assert!(
+            EnvFilter::try_new(&after).is_err(),
+            "post-bracket padding must be a visible violation, never dark"
+        );
+        // 5. Inside brackets: content, preserved (quoted field value).
+        let content = "svc[mod{file=\"a b\"}]=trace";
+        assert_eq!(canonical_directive(content), content);
+        assert!(EnvFilter::try_new(content).is_ok());
+        // 6. Inside a token (e.g. "vol hv=debug"): as-written darkness
+        //    like any nonexistent target — the parse is faithful, no
+        //    normalization may rewrite token interiors. Pinned loud-or-
+        //    as-written, not part of the padding contract.
+        assert!(EnvFilter::try_new("volhv=verbose").is_err());
+    }
+
+    #[test]
+    fn bracket_padded_env_override_governs_with_unpadded_meaning() {
+        // Round-8 F1: "volhv [server]=debug" parsed Ok with target
+        // "volhv " — dead prefix match, dark. Full entrance with the
+        // worse-for-trust mixed form (info alive, tuning override
+        // padded). Falsifiers: removing the `[`-prefix trim makes the
+        // span-scoped debug invisible (dead target); env-arm removal
+        // lets configured "warn" mute both.
+        let buf = SharedBuffer::default();
+        let dispatcher = Registry::default()
+            .with(select_filter(
+                build_env_override(Some(std::ffi::OsString::from(
+                    " info , volhv [server]=debug ",
+                ))),
+                "warn",
+            ))
+            .with({
+                let b = buf.clone();
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || b.clone())
+            });
+        tracing::subscriber::with_default(dispatcher, || {
+            tracing::info!(target: "volhv", "bracket-info-visible");
+            let span = tracing::info_span!("server");
+            let _entered = span.enter();
+            tracing::debug!(target: "volhv", "bracket-padding-visible");
+        });
+        assert!(buf.contents().contains("bracket-info-visible"));
+        assert!(buf.contents().contains("bracket-padding-visible"));
     }
 
     #[test]

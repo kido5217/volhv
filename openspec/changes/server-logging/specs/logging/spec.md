@@ -77,15 +77,19 @@ When the environment variable `RUST_LOG` is present, non-blank, and valid it SHA
 - **THEN** the configured directive governs and startup succeeds
 
 ### Requirement: Whitespace padding never changes directive meaning
-Directive input from either entrance — the resolved config value and `RUST_LOG` — SHALL be normalized before parsing: each comma-separated segment and each side of its `=` is trimmed (bracketed field/span segments pass through untouched) and empty segments dropped; the normalized form is what is stored and what the filter is built from. A padded directive SHALL behave exactly like the same directive unpadded — padding SHALL never produce an accept-nothing filter that silences all diagnostics.
+Directive input from either entrance — resolved config value and `RUST_LOG` — SHALL be normalized before parsing: each comma segment edge-trimmed, text before `=` or `[` and after `=` trimmed (bracketed interior untouched), empty segments dropped; the normalized form is stored and built from. A padded directive SHALL behave exactly like the same directive unpadded — padding SHALL never produce an accept-nothing filter that silences all diagnostics.
 
-#### Scenario: Padded config directive behaves like the unpadded one
+#### Scenario: Padded segment start behaves like the unpadded one
 - **WHEN** the config file sets `log.directive = "info "`
 - **THEN** resolution stores `info`, startup succeeds, and info-level diagnostics are audible
 
 #### Scenario: Padded separator behaves like the unpadded one
 - **WHEN** the config file sets `log.directive = "volhv =debug"`
 - **THEN** resolution stores `volhv=debug` and debug events for `volhv` are audible (never a dark target filter matching `"volhv "`)
+
+#### Scenario: Padded bracket prefix behaves like the unpadded one
+- **WHEN** the config file sets `log.directive = "info, volhv [server]=debug"`
+- **THEN** the span-scoped override takes effect exactly like `"volhv[server]=debug"`, and padding after `]` remains a loud parse failure rather than a silently dead directive
 
 #### Scenario: Padded multi-directive form works as written
 - **WHEN** the config file sets `log.directive = "info , volhv=debug"`
