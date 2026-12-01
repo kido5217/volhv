@@ -310,10 +310,33 @@ fn value_as_string(v: &toml::Value) -> Result<String, ()> {
 /// rest, instead of surfacing at init with a path- but not key-named
 /// error. The sentinel is deleted immediately and never matches the
 /// appender's `volhv.` retention prefix.
+/// O_EXCL semantics (round-2 F1): `create_new` never FOLLOWS a symlink,
+/// so a planted `.volhv-write-probe` link is unlinked and replaced, not
+/// truncated through. A leftover from a run killed mid-probe is removed
+/// and the exclusive create retried once; a second collision (racing
+/// attacker, unremovable entry) fails the validation.
 fn write_probe(dir: &Path) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
     let sentinel = dir.join(".volhv-write-probe");
-    std::fs::File::create(&sentinel)?;
-    std::fs::remove_file(&sentinel)
+    let exclusive = || {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&sentinel)
+    };
+    match exclusive() {
+        Ok(f) => {
+            drop(f);
+            std::fs::remove_file(&sentinel)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&sentinel)?;
+            let f = exclusive()?;
+            drop(f);
+            std::fs::remove_file(&sentinel)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Spec req: absolute http(s) URL; empty fails; no userinfo; no
@@ -429,6 +452,20 @@ mod tests {
         let dir = fixture_dir(name);
         std::fs::write(dir.join("volhv.toml"), contents).unwrap();
         dir
+    }
+
+    /// The chmod-000 and /proc probes below assume non-root (root
+    /// bypasses mode bits). Detected via /proc/self/status (no libc);
+    /// the flake's dev shell never runs as root.
+    fn running_as_root() -> bool {
+        std::fs::read_to_string("/proc/self/status")
+            .map(|s| {
+                s.lines()
+                    .find_map(|l| l.trim_start().strip_prefix("Uid:"))
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .is_some_and(|uid| uid == "0")
+            })
+            .unwrap_or(false)
     }
 
     #[test]
@@ -658,6 +695,10 @@ mod tests {
 
     #[test]
     fn unusable_log_paths_are_named_violations() {
+        if running_as_root() {
+            eprintln!("skipping as root: /proc may permit mkdir for uid 0");
+            return;
+        }
         // existing regular file, and a path that cannot be created.
         let dir = fixture_dir("log-path");
         std::fs::write(dir.join("afile"), "").unwrap();
@@ -708,6 +749,10 @@ mod tests {
 
     #[test]
     fn unwritable_existing_log_dir_named_at_validation() {
+        if running_as_root() {
+            eprintln!("skipping as root: mode 000 is not enforced for uid 0");
+            return;
+        }
         // create_dir_all says Ok for any existing dir (review F2); the
         // write probe must catch this at resolution, in the batch.
         let dir = fixture_dir("log-unwritable");
@@ -720,10 +765,39 @@ mod tests {
             format!("[log]\npath = \"{}\"\n", logs.display()),
         )
         .unwrap();
-        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let outcome = resolve_at(&dir, FileSelection::Default);
+        // Cleanup before asserting: a failing assert must not leave a
+        // locked directory behind (review round-2 test hygiene).
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = outcome.unwrap_err();
         let msg = e.to_string();
         assert!(msg.contains("log.path"), "{msg}");
-        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_probe_does_not_follow_planted_symlink() {
+        // Round-2 F1: the sentinel is opened with create_new (O_EXCL
+        // never follows links); the recovery path must UNLINK a planted
+        // link, not truncate its target.
+        let dir = fixture_dir("probe-symlink");
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, logs.join(".volhv-write-probe")).unwrap();
+        std::fs::write(
+            dir.join("volhv.toml"),
+            format!("[log]\npath = \"{}\"\n", logs.display()),
+        )
+        .unwrap();
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.log.path, Some(logs.clone()));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(
+            !logs.join(".volhv-write-probe").exists(),
+            "sentinel must be cleaned up"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
