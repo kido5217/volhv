@@ -43,7 +43,10 @@ loro = "1.19.1"
 axum = { version = "0.8.9", features = ["ws"] }
 # v3 Generator API (MonotonicUlid is the removed 1.x type)
 ulid = "3.0.0"
+# split/sink combinators for the /ws relay (axum 0.8 sinks are futures-based)
+futures-util = "0.3.34"
 serde_json = "1.0.154"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake", "connect"] }

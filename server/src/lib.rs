@@ -14,3 +14,4 @@ pub mod doc;
 pub mod logging;
 pub mod settings;
 pub mod store;
+pub mod sync;

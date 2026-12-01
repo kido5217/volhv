@@ -1,0 +1,297 @@
+//! WebSocket sync relay (walking-skeleton design D1 + D6).
+//!
+//! Hand-rolled version-vector exchange in Axum — `loro-websocket-server`'s
+//! interval-persistence model conflicts with the same-transaction BLOB
+//! persistence (memory #302), so the relay borrows only the standard shape:
+//! hello → catch-up export → live fan-out. Browsers are read-only replicas:
+//! a peer that sends anything after its hello is severed, never absorbed.
+//!
+//! Frame contract (D6, byte-level, binary WS messages): 1-byte tag +
+//! payload. `0x01 hello` = `u8 ver_len` + UTF-8 version + `u32be vv_len` +
+//! state-vector bytes; `0x02 update` = raw Loro update export bytes; `0x03
+//! ephemeral` = raw EphemeralStore encode bytes (group 5); `0x04 err` = `u8
+//! code` + UTF-8 reason, codes 1 version-mismatch / 2 protocol-violation /
+//! 3 turn-failure.
+
+use crate::doc::DocService;
+use axum::Router;
+use axum::extract::State;
+use axum::extract::ws::Message as WsMessage;
+use axum::extract::ws::WebSocket;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::response::Response;
+use axum::routing::get;
+use futures_util::{SinkExt, StreamExt};
+use loro::{ExportMode, VersionVector};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::time::{Duration, timeout};
+
+pub const TAG_HELLO: u8 = 0x01;
+pub const TAG_UPDATE: u8 = 0x02;
+pub const TAG_EPHEMERAL: u8 = 0x03;
+pub const TAG_ERR: u8 = 0x04;
+
+/// `err` codes (D6): 1–2 sever, 3 is a broadcast survivors receive.
+pub const ERR_VERSION_MISMATCH: u8 = 1;
+pub const ERR_PROTOCOL: u8 = 2;
+pub const ERR_TURN_FAILURE: u8 = 3;
+
+/// How long a socket may take to produce its hello frame. "Missing hello"
+/// is only observable as a timeout; the value is generous because the
+/// client's WASM first load races this clock.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One tagged wire frame (D6): tag byte then payload, nothing between.
+pub fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + payload.len());
+    out.push(tag);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// `err` frame: code byte + UTF-8 reason.
+pub fn err_frame(code: u8, reason: &str) -> Vec<u8> {
+    let mut p = Vec::with_capacity(1 + reason.len());
+    p.push(code);
+    p.extend_from_slice(reason.as_bytes());
+    frame(TAG_ERR, &p)
+}
+
+/// `hello` payload: `u8 ver_len` + version + `u32be vv_len` + vv bytes.
+pub fn hello_payload(version: &str, vv: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + version.len() + 4 + vv.len());
+    out.push(version.len() as u8);
+    out.extend_from_slice(version.as_bytes());
+    out.extend_from_slice(&(vv.len() as u32).to_be_bytes());
+    out.extend_from_slice(vv);
+    out
+}
+
+/// Split a `hello` payload back into (version, vv bytes); `None` on any
+/// framing violation (declared lengths that do not match the body).
+pub fn parse_hello(payload: &[u8]) -> Option<(&str, &[u8])> {
+    let (&ver_len, rest) = payload.split_first()?;
+    if rest.len() < ver_len as usize {
+        return None;
+    }
+    let (version, rest) = rest.split_at(ver_len as usize);
+    let version = std::str::from_utf8(version).ok()?;
+    if rest.len() < 4 {
+        return None;
+    }
+    let vv_len = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
+    let vv = rest.get(4..4 + vv_len)?;
+    if vv.len() != vv_len {
+        return None;
+    }
+    Some((version, vv))
+}
+
+/// Router holding the sync surface. Group 6 mounts the HTTP endpoints and
+/// assets alongside this.
+pub fn router(service: Arc<DocService>) -> Router {
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .with_state(service)
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(service): State<Arc<DocService>>) -> Response {
+    ws.on_upgrade(move |socket| run_peer(socket, service))
+}
+
+/// One peer's whole life: handshake, catch-up, then two cooperative tasks
+/// (a single writer owns the sink; a reader that sees any peer-authored
+/// frame severs through the writer, so err-before-close ordering holds).
+async fn run_peer(mut socket: WebSocket, service: Arc<DocService>) {
+    let first = match timeout(HELLO_TIMEOUT, socket.recv()).await {
+        Ok(Some(Ok(WsMessage::Binary(bytes)))) => bytes,
+        Ok(Some(Ok(_))) | Ok(Some(Err(_))) | Ok(None) => {
+            // Text/invalid/closed first frame: hello never arrived as binary.
+            let _ = socket
+                .send(WsMessage::Binary(
+                    err_frame(ERR_PROTOCOL, "hello required").into(),
+                ))
+                .await;
+            let _ = socket.close().await;
+            return;
+        }
+        Err(_) => {
+            let _ = socket
+                .send(WsMessage::Binary(
+                    err_frame(ERR_PROTOCOL, "hello timeout").into(),
+                ))
+                .await;
+            let _ = socket.close().await;
+            return;
+        }
+    };
+
+    let (tag, payload) = match first.split_first() {
+        Some((t, p)) => (*t, p),
+        None => {
+            let _ = socket
+                .send(WsMessage::Binary(
+                    err_frame(ERR_PROTOCOL, "empty frame").into(),
+                ))
+                .await;
+            let _ = socket.close().await;
+            return;
+        }
+    };
+    if tag != TAG_HELLO {
+        let _ = socket
+            .send(WsMessage::Binary(
+                err_frame(ERR_PROTOCOL, "hello must be first").into(),
+            ))
+            .await;
+        let _ = socket.close().await;
+        return;
+    }
+    let Some((version, vv_bytes)) = parse_hello(payload) else {
+        let _ = socket
+            .send(WsMessage::Binary(
+                err_frame(ERR_PROTOCOL, "malformed hello").into(),
+            ))
+            .await;
+        let _ = socket.close().await;
+        return;
+    };
+    // D5 version gate: identical release strings only, exact equality. An
+    // empty version is the versionless-client case — also refused here,
+    // before any decode work or doc data can leak.
+    if version != loro::LORO_VERSION {
+        let reason = format!("server loro is {}", loro::LORO_VERSION);
+        let _ = socket
+            .send(WsMessage::Binary(
+                err_frame(ERR_VERSION_MISMATCH, &reason).into(),
+            ))
+            .await;
+        let _ = socket.close().await;
+        return;
+    }
+    let Ok(peer_vv) = VersionVector::decode(vv_bytes) else {
+        let _ = socket
+            .send(WsMessage::Binary(
+                err_frame(ERR_PROTOCOL, "undecodable state vector").into(),
+            ))
+            .await;
+        let _ = socket.close().await;
+        return;
+    };
+
+    // Catch-up: everything the peer's declared vv does not cover, as ONE
+    // update frame (spec: joining peers converge by version vector).
+    let doc = service.doc();
+    let catch_up = match doc.export(ExportMode::updates(&peer_vv)) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let _ = socket
+                .send(WsMessage::Binary(
+                    err_frame(ERR_PROTOCOL, "catch-up export failed").into(),
+                ))
+                .await;
+            let _ = socket.close().await;
+            return;
+        }
+    };
+    if socket
+        .send(WsMessage::Binary(frame(TAG_UPDATE, &catch_up).into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    // GROUP 5 HOOK: ephemeral `encode_all` frame goes here (still pre-split,
+    // before any live frames can race it).
+
+    // D3 ordering: register the live subscription AFTER composing the
+    // catch-up export but BEFORE the writer task can emit anything — the two
+    // legs then overlap in a provably safe direction: every commit either
+    // is inside the export, or lands after registration, or both. `both` is
+    // fine (idempotent-convergent import); the opposite ordering (register
+    // after split) had a window in which a commit could be MISSED.
+    let mut live = service.subscribe_updates();
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut control) = mpsc::channel::<PeerControl>(4);
+
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                msg = control.recv() => match msg {
+                    Some(PeerControl::Sever { code, reason }) => {
+                        let _ = sink.send(WsMessage::Binary(err_frame(code, &reason).into())).await;
+                        break;
+                    }
+                    Some(PeerControl::Bye) | None => break,
+                },
+                live_frame = live.recv() => match live_frame {
+                    Ok(update) => {
+                        if sink
+                            .send(WsMessage::Binary(frame(TAG_UPDATE, &update).into()))
+                            .await
+                            .is_err()
+                        {
+                            break; // socket dead
+                        }
+                    }
+                    // A lagged consumer is a dead consumer: disconnect it
+                    // rather than let one slow replica back-pressure the
+                    // fan-out (spec: replicas are disposable).
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+            }
+        }
+        let _ = sink.close().await;
+    });
+
+    let reader = tokio::spawn(async move {
+        while let Some(msg) = stream.next().await {
+            let violation = match msg {
+                Ok(WsMessage::Binary(bytes)) => match bytes.first() {
+                    // Browsers send nothing post-handshake (D1): an update
+                    // frame — the dangerous case — and every other payload
+                    // sever exactly this connection, never the doc.
+                    Some(&TAG_UPDATE) => "peers must not send updates".to_string(),
+                    Some(_) => "peers must not send frames".to_string(),
+                    None => "empty frame".to_string(),
+                },
+                Ok(WsMessage::Text(_)) => "text frames not accepted".to_string(),
+                Ok(_) => continue, // ping/pong close: axum answers pings; close ends the stream
+                Err(_) => break,   // transport death: no frame to send
+            };
+            // Ordering: the writer emits the err frame then closes; after
+            // sending, no further peer frames are processed.
+            let _ = tx
+                .send(PeerControl::Sever {
+                    code: ERR_PROTOCOL,
+                    reason: violation,
+                })
+                .await;
+            break;
+        }
+        // Peer closed or died: let the writer drain and exit.
+        let _ = tx.send(PeerControl::Bye).await;
+    });
+
+    // Either side ending ends the peer — but NOT symmetrically: when the
+    // reader exits it may have queued a Sever the writer must still deliver
+    // (err-before-close), so the reader arm DRAINS the writer (it exits via
+    // control-channel close) instead of aborting it; only the writer arm
+    // aborts, because a finished writer has nothing left to hand off.
+    let mut writer = writer;
+    let mut reader = reader;
+    tokio::select! {
+        _ = &mut writer => { reader.abort(); }
+        _ = &mut reader => { let _ = writer.await; }
+    }
+}
+
+/// Internal reader→writer signaling. Not a wire type.
+enum PeerControl {
+    /// Send the typed err frame, then sever — err-before-close per D6.
+    Sever { code: u8, reason: String },
+    /// Peer-initiated end: close quietly.
+    Bye,
+}
