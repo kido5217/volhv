@@ -1,7 +1,9 @@
 # volhv
 
 LLM harness with server-held project state and rich visualisation.
-Domain model: `openspec/changes/block-graph-model/`.
+Live capability specs: `openspec/specs/` (currently: settings). The block-graph
+domain model is under re-examination after Loro fit-verification findings; its
+first draft was removed (see git history at 40e43eb).
 
 ## Development
 
