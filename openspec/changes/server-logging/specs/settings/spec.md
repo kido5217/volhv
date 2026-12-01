@@ -14,7 +14,7 @@ The settings schema SHALL define a `[log]` section with keys `directive` (level-
 - **THEN** resolution succeeds and yields exactly those values to the application (this change introduces no display surface for them)
 
 ### Requirement: Log section validation fails fast with key-named errors
-An invalid `log.directive` (unparsable as a directive string, empty or whitespace-only, multi-directive form accepted), an invalid `log.keep` (less than 1, regardless of `path`), or a `log.path` that cannot be created or used as a directory SHALL abort startup, naming the key and stating the rule violated, without printing file contents, configured values, or secret values. Path directory creation and a write probe happen during validation, joining the same violation batch.
+An invalid `log.directive` (unparsable; or blank — empty, whitespace, separators only; multi-directive form accepted), an invalid `log.keep` (< 1, regardless of `path`), or a `log.path` that cannot be created or used as a directory SHALL abort startup, naming the key and the rule violated, never printing file contents, configured values, or secret values. Directory creation and a write probe happen during validation, joining the same violation batch.
 
 #### Scenario: Unparseable directive names the key
 - **WHEN** the config file sets `log.directive = "volhv=verbose"`

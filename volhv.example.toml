@@ -12,7 +12,7 @@ key = "sk-placeholder"
 # Logging (all optional — this section may be deleted entirely).
 # Defaults shown; resolution fails fast on an invalid directive or keep.
 [log]
-# Level filter directive; RUST_LOG overrides it when set and valid.
+# Level filter directive; RUST_LOG overrides it when set non-empty and valid.
 # Comma form supported, e.g. "info,volhv=debug". Default: "info"
 #directive = "info"
 # Log directory for the dated daily file sink; unset = file sink off.

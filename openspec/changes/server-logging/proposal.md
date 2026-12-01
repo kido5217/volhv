@@ -6,7 +6,7 @@ The server has no logging substrate — one `eprintln!` is the entire output sto
 
 ## What Changes
 
-- Adopt the `tracing` facade + `tracing-subscriber` (human-readable fmt layers) + `tracing-appender` (non-blocking rolling file) + `tracing-log` bridge + `tracing-panic` (panics recorded as log events). No JSON logging; no log pipeline.
+- Adopt the `tracing` facade + `tracing-subscriber` (human-readable fmt layers, whose default `tracing-log` feature carries the log bridge) + `tracing-appender` (non-blocking rolling file) + `tracing-panic` (panics recorded as log events). No JSON logging; no log pipeline.
 - New `logging` capability: one init point, layered human sinks (stderr with color; optional file without ANSI), level filtering driven by a directive string with `RUST_LOG` as a one-off override hatch, daily file rotation with keep-N pruning and a `log.latest` symlink, panics written into the same stream.
 - Modified `settings` capability: a `[log]` section (`directive`, `path`, `keep`) resolved through the existing `resolve()` ladder with fail-fast validation consistent with the established error discipline; the existing fail-fast requirement is modified to pin dotted-path naming (`log.kepp`) for unknown keys inside nested sections.
 - `main` calls `logging::init` once after settings resolution; startup-failure reporting stays on `eprintln!` by design (logging is not yet up when resolution fails).
@@ -23,7 +23,7 @@ Deliberately out of scope (arrives with the server change): request spans / `tow
 
 ## Impact
 
-- New dependencies in `server`: `tracing`, `tracing-subscriber` (env-filter, ansi), `tracing-appender`, `tracing-log`, `tracing-panic` — versions pinned from crates.io at implementation time.
+- New dependencies in `server`: `tracing`, `tracing-subscriber` (env-filter, ansi; the `tracing-log` bridge rides its default features), `tracing-appender`, `tracing-panic` — versions pinned from crates.io at implementation time.
 - `server/src/main.rs`: init call after `resolve()`; existing `eprintln!` error path retained.
 - `server/src/settings`: `[log]` section types, defaults, validation.
 - New `server/src/logging.rs`.

@@ -28,23 +28,42 @@ impl std::fmt::Display for InitError {
 
 impl std::error::Error for InitError {}
 
+/// A directive string carries no information when every comma-separated
+/// segment is blank (covers `""`, `"  "`, `","`, `",,"`). One definition
+/// for "blank" at both entrances — config validation and the env hatch
+/// (review round 3).
+pub(crate) fn all_segments_blank(s: &str) -> bool {
+    s.split(',').all(|seg| seg.trim().is_empty())
+}
+
+/// Whether `RUST_LOG` should take the override arm. A present-but-blank
+/// value (empty or comma-only) is treated as ABSENT: `EnvFilter` parses
+/// it to a valid accept-nothing filter, and "variable set to nothing"
+/// must not mean "the server goes dark" — the same rule round 1
+/// established for the config side (review round 3 F1/F2).
+fn should_use_env(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.is_some_and(|v| !all_segments_blank(&v.to_string_lossy()))
+}
+
 /// Filter selection per design D3, split so the fallback arm under test
-/// IS the production arm (review F3): `try_from_default_env` errors on
-/// both unset and present-but-invalid `RUST_LOG`, which is exactly the
-/// fallback condition. The configured directive was validated at
+/// IS the production arm (review F3): `None` (no usable `RUST_LOG`) and
+/// `Err` (invalid) both fall back; `Some(Ok)` (present, non-blank,
+/// valid) overrides wholesale. The configured directive was validated at
 /// resolution with the same constructor, so it cannot fail here.
-fn select_filter<E: std::fmt::Display>(
-    from_env: Result<EnvFilter, E>,
-    directive: &str,
-) -> EnvFilter {
-    from_env.unwrap_or_else(|_| {
-        EnvFilter::try_new(directive)
-            .expect("log.directive validated at resolution by the same parser")
-    })
+fn select_filter<E>(from_env: Option<Result<EnvFilter, E>>, directive: &str) -> EnvFilter {
+    match from_env {
+        Some(Ok(filter)) => filter,
+        Some(Err(_)) | None => EnvFilter::try_new(directive)
+            .expect("log.directive validated at resolution by the same parser"),
+    }
 }
 
 fn build_filter(settings: &Settings) -> EnvFilter {
-    select_filter(EnvFilter::try_from_default_env(), &settings.log.directive)
+    select_filter(
+        should_use_env(std::env::var_os("RUST_LOG").as_deref())
+            .then(EnvFilter::try_from_default_env),
+        &settings.log.directive,
+    )
 }
 
 /// ANSI iff stderr is a terminal and no non-empty `NO_COLOR` is set
@@ -211,8 +230,9 @@ mod tests {
         let buf = SharedBuffer::default();
         let settings = settings_with_path(None);
         let dispatcher = Registry::default()
-            .with(select_filter(
-                Err::<EnvFilter, _>("RUST_LOG unset or invalid"),
+            .with(select_filter::<std::convert::Infallible>(
+                // None: no usable RUST_LOG (unset, empty, or comma-only)
+                None,
                 &settings.log.directive,
             ))
             .with({
@@ -239,7 +259,7 @@ mod tests {
         let buf = SharedBuffer::default();
         let dispatcher = Registry::default()
             .with(select_filter::<std::convert::Infallible>(
-                Ok(EnvFilter::new("volhv=debug")),
+                Some(Ok(EnvFilter::new("volhv=debug"))),
                 "warn", // configured: would drop debug if it governed
             ))
             .with({
@@ -252,6 +272,53 @@ mod tests {
             tracing::debug!(target: "volhv", "env-override-visible");
         });
         assert!(buf.contents().contains("env-override-visible"));
+    }
+
+    #[test]
+    fn invalid_env_arm_falls_back_to_configured() {
+        // The Err arm (RUST_LOG present, non-blank, invalid): fall back
+        // to the configured directive, don't panic, don't go dark.
+        let buf = SharedBuffer::default();
+        let dispatcher = Registry::default()
+            .with(select_filter(
+                Some(Err::<EnvFilter, &str>("would-not-parse")),
+                "warn",
+            ))
+            .with({
+                let b = buf.clone();
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || b.clone())
+            });
+        tracing::subscriber::with_default(dispatcher, || {
+            tracing::info!("info-under-warn");
+            tracing::warn!("warn-under-warn");
+        });
+        let out = buf.contents();
+        assert!(!out.contains("info-under-warn"), "{out}");
+        assert!(out.contains("warn-under-warn"), "{out}");
+    }
+
+    #[test]
+    fn blank_directives_are_recognized() {
+        for blank in ["", "  ", ",", ",,", " , "] {
+            assert!(all_segments_blank(blank), "{blank:?} must be blank");
+        }
+        for real in ["info", "info,", "volhv=debug,", " info "] {
+            assert!(!all_segments_blank(real), "{real:?} must not be blank");
+        }
+    }
+
+    #[test]
+    fn present_but_blank_rust_log_counts_as_absent() {
+        use std::ffi::OsStr;
+        assert!(!should_use_env(None));
+        for blank in ["", ",", " , "] {
+            assert!(!should_use_env(Some(OsStr::new(blank))), "{blank:?}");
+        }
+        for real in ["info", "volhv=debug", "info,"] {
+            assert!(should_use_env(Some(OsStr::new(real))), "{real:?}");
+        }
     }
 
     #[test]

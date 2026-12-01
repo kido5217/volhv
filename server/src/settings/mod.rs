@@ -221,9 +221,10 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
         Some(Ok(s)) => {
             // Multi-directive form required (design D3); construction now
             // means construction at init cannot fail for this value.
-            // Blank fails although EnvFilter::try_new("") parses to an
-            // accept-nothing filter: "left blank" must not mean "go dark".
-            if s.trim().is_empty() {
+            // Blank (empty or comma-only) fails although EnvFilter parses
+            // it to an accept-nothing filter: "left blank" must not mean
+            // "go dark" — same rule the env hatch applies to RUST_LOG.
+            if crate::logging::all_segments_blank(&s) {
                 violations.push(format!("{display}: log.directive: must not be empty"));
             } else if tracing_subscriber::filter::EnvFilter::try_new(&s).is_err() {
                 violations.push(format!(
@@ -308,34 +309,79 @@ fn value_as_string(v: &toml::Value) -> Result<String, ()> {
 /// anything about it (review F2): the write probe makes "cannot be used
 /// as a directory" (settings delta) true at validation, batched with the
 /// rest, instead of surfacing at init with a path- but not key-named
-/// error. The sentinel is deleted immediately and never matches the
-/// appender's `volhv.` retention prefix.
-/// O_EXCL semantics (round-2 F1): `create_new` never FOLLOWS a symlink,
-/// so a planted `.volhv-write-probe` link is unlinked and replaced, not
-/// truncated through. A leftover from a run killed mid-probe is removed
-/// and the exclusive create retried once; a second collision (racing
-/// attacker, unremovable entry) fails the validation.
+/// error.
+/// Design notes (review rounds 2–3):
+/// - Sentinel name is PID+thread-unique: no concurrent probe — thread
+///   or process — can occupy the name our create needs, so no
+///   create-side collision with honest peers (a shared name livelocks
+///   symmetric concurrent resolvers — the round-3 race test proved it).
+/// - `create_new` (O_EXCL) never FOLLOWS a symlink: a planted sentinel
+///   name is unlinked and replaced, never truncated through. The unlink
+///   retry stays bounded for the persistent-adversary case.
+/// - The successful create is the proof; cleanup only sweeps. A peer
+///   may unlink our file mid-flight — benign (NotFound swallowed).
+/// - Stale `.volhv-write-probe*` leftovers (killed runs) are swept best
+///   effort; none of them ever matches the appender's `volhv.`
+///   retention prefix.
 fn write_probe(dir: &Path) -> std::io::Result<()> {
     use std::fs::OpenOptions;
-    let sentinel = dir.join(".volhv-write-probe");
+    let tid = format!("{:?}", std::thread::current().id());
+    let sentinel = dir.join(format!(
+        ".volhv-write-probe-{}-{}",
+        std::process::id(),
+        tid.chars().filter(char::is_ascii_digit).collect::<String>()
+    ));
     let exclusive = || {
         OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&sentinel)
     };
-    match exclusive() {
-        Ok(f) => {
-            drop(f);
-            std::fs::remove_file(&sentinel)
+    let mut last_err = None;
+    for _ in 0..16 {
+        match exclusive() {
+            Ok(f) => {
+                drop(f);
+                swallow_not_found(std::fs::remove_file(&sentinel))?;
+                sweep_stale_probes(dir);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Only an adversary (or a recycled PID+TID collision)
+                // can occupy our unique name: unlink and retry.
+                swallow_not_found(std::fs::remove_file(&sentinel))?;
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::remove_file(&sentinel)?;
-            let f = exclusive()?;
-            drop(f);
-            std::fs::remove_file(&sentinel)
+    }
+    Err(last_err.expect("loop ran at least once on AlreadyExists"))
+}
+
+fn sweep_stale_probes(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".volhv-write-probe")
+        {
+            let _ = std::fs::remove_file(entry.path());
         }
-        Err(e) => Err(e),
+    }
+}
+
+/// Cleanup is not the proof — the successful exclusive create is. Two
+/// concurrent resolves can cross unlink paths on the shared sentinel
+/// name; a missing file at cleanup is benign, not a writability failure
+/// (review round 3 F3). Persistent foreign entries still fail the probe
+/// through the retry loop's final error.
+fn swallow_not_found(r: std::io::Result<()>) -> std::io::Result<()> {
+    match r {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
@@ -719,6 +765,10 @@ mod tests {
 
     #[test]
     fn log_violations_batch_with_the_rest() {
+        if running_as_root() {
+            eprintln!("skipping as root: /proc/x may be creatable for uid 0");
+            return;
+        }
         let dir = with_config(
             "log-batch",
             "[llm]\nurl = \"nope\"\n[log]\ndirective = \"volhv=verbose\"\nkeep = 0\npath = \"/proc/x/y\"\n",
@@ -735,7 +785,7 @@ mod tests {
     fn empty_or_whitespace_directive_fails() {
         // EnvFilter::try_new("") is Ok(accept-nothing) — "left blank"
         // must not mean "go dark" (review F1).
-        for blank in ["", "   "] {
+        for blank in ["", "   ", ",", " , "] {
             let dir = with_config(
                 &format!("dir-blank-{:?}", blank),
                 &format!("[log]\ndirective = \"{blank}\"\n"),
@@ -776,16 +826,58 @@ mod tests {
     }
 
     #[test]
+    fn write_probe_survives_leftovers_and_concurrent_resolves() {
+        // Round-3 F3: cleanup races between concurrent resolves must not
+        // produce spurious violations; a leftover from a killed run must
+        // be absorbed. Before the NotFound-swallowing fix this test could
+        // intermittently fail.
+        let dir = fixture_dir("probe-race");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Stale leftover from a run killed mid-probe (old fixed name and
+        // a fake-foreign pid name): the sweep must clear both.
+        std::fs::write(dir.join(".volhv-write-probe"), b"x").unwrap();
+        std::fs::write(dir.join(".volhv-write-probe-999998"), b"x").unwrap();
+        write_probe(&dir).unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".volhv-write-probe")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "sweep missed: {leftovers:?}");
+        let hammer = |d: PathBuf| {
+            std::thread::spawn(move || (0..50).map(|_| write_probe(&d)).collect::<Vec<_>>())
+        };
+        let a = hammer(dir.clone());
+        let b = hammer(dir.clone());
+        for r in a.join().unwrap().into_iter().chain(b.join().unwrap()) {
+            assert!(r.is_ok(), "{r:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn write_probe_does_not_follow_planted_symlink() {
         // Round-2 F1: the sentinel is opened with create_new (O_EXCL
         // never follows links); the recovery path must UNLINK a planted
-        // link, not truncate its target.
+        // link, not truncate its target. Plant at the exact name this
+        // thread's probe will use, plus a stale fixed-name leftover.
         let dir = fixture_dir("probe-symlink");
         let logs = dir.join("logs");
         std::fs::create_dir_all(&logs).unwrap();
         let victim = dir.join("victim");
         std::fs::write(&victim, "keep me").unwrap();
-        std::os::unix::fs::symlink(&victim, logs.join(".volhv-write-probe")).unwrap();
+        let tid = format!("{:?}", std::thread::current().id());
+        let mine = format!(
+            ".volhv-write-probe-{}-{}",
+            std::process::id(),
+            tid.chars().filter(char::is_ascii_digit).collect::<String>()
+        );
+        std::os::unix::fs::symlink(&victim, logs.join(&mine)).unwrap();
+        std::os::unix::fs::symlink(&victim, logs.join(".volhv-write-probe-999997")).unwrap();
         std::fs::write(
             dir.join("volhv.toml"),
             format!("[log]\npath = \"{}\"\n", logs.display()),
@@ -794,9 +886,10 @@ mod tests {
         let s = resolve_at(&dir, FileSelection::Default).unwrap();
         assert_eq!(s.log.path, Some(logs.clone()));
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(!logs.join(&mine).exists(), "sentinel must be cleaned up");
         assert!(
-            !logs.join(".volhv-write-probe").exists(),
-            "sentinel must be cleaned up"
+            !logs.join(".volhv-write-probe-999997").exists(),
+            "sweep must clear stale probe names too"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

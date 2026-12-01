@@ -62,7 +62,7 @@ The audible levels SHALL be determined by the resolved directive, with per-targe
 - **THEN** that target's debug lines appear while everything else keeps its default level
 
 ### Requirement: Environment escape hatch with defined fallback
-When the environment variable `RUST_LOG` is present and valid it SHALL override the configured directive wholesale as a temporary debugging hatch; when present but invalid it SHALL leave the configured directive in effect.
+When the environment variable `RUST_LOG` is present, non-blank, and valid it SHALL override the configured directive wholesale as a temporary debugging hatch; when present but invalid it SHALL leave the configured directive in effect; when present but blank (empty, whitespace-only, or containing only separators) it SHALL behave exactly as if absent — a set-to-nothing variable must not silence the server.
 
 #### Scenario: Environment overrides configuration
 - **WHEN** the config file sets a quiet directive and `RUST_LOG` sets a verbose one
@@ -70,6 +70,10 @@ When the environment variable `RUST_LOG` is present and valid it SHALL override 
 
 #### Scenario: Invalid environment value falls back to configuration
 - **WHEN** `RUST_LOG` contains an unparsable value and the config sets a valid directive
+- **THEN** the configured directive governs and startup succeeds
+
+#### Scenario: Blank environment value behaves as absent
+- **WHEN** `RUST_LOG` is set to an empty string and the config sets a valid directive
 - **THEN** the configured directive governs and startup succeeds
 
 ### Requirement: Crashes are recorded in the same diagnostics stream
