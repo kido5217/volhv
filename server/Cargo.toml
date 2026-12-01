@@ -17,5 +17,4 @@ url = "2.5.9"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "ansi"] }
 tracing-appender = "0.2.5"
-tracing-log = "0.2.0"
 tracing-panic = "0.1.4"

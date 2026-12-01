@@ -2,7 +2,7 @@
 
 ## D1 — Facade: `tracing`, not `log`
 
-The chosen stack emits `tracing` natively at every layer we are committed to: axum logs rejections as tracing events (0.8.x, default-on feature), `tower-http` `TraceLayer` is tracing-only (0.7.x), and sqlx 0.9 logs statements as tracing events with target `sqlx::query` (fields `db.statement`, `elapsed`; sources: docs.rs pages for these versions, read 2026-12-01). A `log`-facade subscriber would be deaf to all of them. Residual `log`-only dependencies are bridged via `tracing-log`'s `LogTracer::init`.
+The chosen stack emits `tracing` natively at every layer we are committed to: axum logs rejections as tracing events (0.8.x, default-on feature), `tower-http` `TraceLayer` is tracing-only (0.7.x), and sqlx 0.9 logs statements as tracing events with target `sqlx::query` (fields `db.statement`, `elapsed`; sources: docs.rs pages for these versions, read 2026-12-01). A `log`-facade subscriber would be deaf to all of them. Residual `log`-only dependencies are bridged via `tracing-log`: the subscriber-composition `init` call installs the `LogTracer` itself (tracing-subscriber default feature `tracing-log`) — a manual `LogTracer::init()` beforehand is NOT benign: the built-in install then receives `SetLoggerError` and `init()` panics (caught live at implementation).
 
 Rejected: `log` + `env_logger`/`fern`/`flexi_logger` (wrong side of the 2026 divide); `dispatch` (mcer12) — repository is 404, never published to crates.io; vapor.
 

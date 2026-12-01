@@ -462,7 +462,6 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-appender",
- "tracing-log",
  "tracing-panic",
  "tracing-subscriber",
  "url",

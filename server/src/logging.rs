@@ -91,14 +91,19 @@ fn wrapped_panic_hook() -> Box<dyn Fn(&std::panic::PanicHookInfo) + Send + Sync 
 /// `main` holds the guard in a named binding to end of `main` (task 3.4).
 pub fn init(settings: &Settings) -> Result<Option<WorkerGuard>, InitError> {
     std::panic::set_hook(wrapped_panic_hook());
-    // A global logger installs exactly once; Err on a repeat call is
-    // benign and deliberately not propagated.
-    let _ = tracing_log::LogTracer::init();
+    // The log->tracing bridge is installed by `SubscriberInitExt::init`
+    // itself (tracing-subscriber default feature `tracing-log`); a manual
+    // LogTracer::init() here would make that built-in install fail with
+    // SetLoggerError, which init() panics on (design D1 note).
 
     let filter = build_filter(settings);
-    let base = Registry::default()
-        .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_ansi(ansi_enabled()));
+    let base = Registry::default().with(filter).with(
+        // with_writer is mandatory: fmt::layer()'s default writer is
+        // stdout, and diagnostics must never reach command output.
+        tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_ansi(ansi_enabled()),
+    );
 
     match &settings.log.path {
         None => {
