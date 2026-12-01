@@ -1,6 +1,8 @@
 # volhv configuration — copy to `volhv.toml` (gitignored) and adjust.
 # PLACEHOLDER keys only in this file. Real API keys belong in volhv.toml,
 # never here, never in CLI arguments.
+# Config errors echo key NAMES (never values): put secrets only in values
+# (e.g. `key`), never inside key names.
 
 [llm]
 url = "https://ai.kido.ws/v1"
