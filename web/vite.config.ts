@@ -22,12 +22,29 @@ function scrubWasmSourceMaps(distDir: string): Plugin {
         if (!f.endsWith(".wasm")) continue;
         const path = `${assets}/${f}`;
         const buf = readFileSync(path);
-        const needle = Buffer.from("unpkg.com");
-        const at = buf.indexOf(needle);
-        if (at >= 0) {
-          buf.fill(0x2d, at, at + needle.length); // dashes: same length
-          writeFileSync(path, buf);
+        // Dash out every embedded http(s) URL in place (length-preserving):
+        // the wasm custom section carries a sourceMappingURL pointing at
+        // unpkg. The scan is generic so any embedded URL is scrubbed, and
+        // the CI CDN scan stays fail-closed on any https?:// bytes.
+        let scrubbed = 0;
+        for (let i = 0; i + 6 < buf.length; i++) {
+          const isHttp =
+            buf[i] === 0x68 /* h */ &&
+            buf[i + 1] === 0x74 /* t */ &&
+            buf[i + 2] === 0x74 /* t */ &&
+            buf[i + 3] === 0x70 /* p */ &&
+            ((buf[i + 4] === 0x73 /* s */ &&
+              buf[i + 5] === 0x3a /* : */ &&
+              buf[i + 6] === 0x2f /* / */) ||
+              (buf[i + 4] === 0x3a /* : */ && buf[i + 5] === 0x2f /* / */));
+          if (!isHttp) continue;
+          let end = i;
+          while (end < buf.length && buf[end] >= 0x21 && buf[end] <= 0x7e) end++;
+          buf.fill(0x2d, i, end);
+          scrubbed++;
+          i = end - 1; // loop i++ lands past the run
         }
+        if (scrubbed > 0) writeFileSync(path, buf);
       }
     },
   };
