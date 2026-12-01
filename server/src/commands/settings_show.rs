@@ -38,6 +38,7 @@ mod tests {
                 model_id: "Qwen3.8-Flash-Next".into(),
                 key: Some(Secret::new(key.into())),
             },
+            log: crate::settings::LogSettings::default(),
         }
     }
 
@@ -78,7 +79,35 @@ mod tests {
                 model_id: "m".into(),
                 key: None,
             },
+            log: crate::settings::LogSettings::default(),
         };
         assert!(render(&s).contains("absent"));
+    }
+
+    /// Golden of the pre-server-logging display surface: `settings show`
+    /// must stay byte-identical with and without a `[log]` section —
+    /// the change adds no display surface (spec: settings resolution
+    /// unchanged; tasks 2.4).
+    const GOLDEN_SHOW: &str = "llm.url = https://ai.kido.ws/v1\n\
+                               llm.model_id = Qwen3.8-Flash-Next\n\
+                               llm.key = absent\n";
+
+    #[test]
+    fn golden_output_unchanged_with_and_without_log_section() {
+        let dir = std::env::temp_dir().join(format!("volhv-golden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let s = crate::settings::resolve_at(&dir, crate::settings::FileSelection::Default).unwrap();
+        assert_eq!(render(&s), GOLDEN_SHOW, "defaults-only drift");
+
+        std::fs::write(
+            dir.join("volhv.toml"),
+            "[log]\ndirective = \"debug\"\nkeep = 3\npath = \"logs\"\n",
+        )
+        .unwrap();
+        let s = crate::settings::resolve_at(&dir, crate::settings::FileSelection::Default).unwrap();
+        assert_eq!(render(&s), GOLDEN_SHOW, "[log] must not surface in show");
+        assert!(!format!("{s:?}").contains("SENTINEL"));
     }
 }

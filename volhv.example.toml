@@ -8,3 +8,18 @@
 url = "https://ai.kido.ws/v1"
 model_id = "Qwen3.8-Flash-Next"
 key = "sk-placeholder"
+
+# Logging (all optional — this section may be deleted entirely).
+# Defaults shown; resolution fails fast on an invalid directive or keep.
+[log]
+# Level filter directive; RUST_LOG overrides it when set and valid.
+# Comma form supported, e.g. "info,volhv=debug". Default: "info"
+#directive = "info"
+# Log directory for the dated daily file sink; unset = file sink off.
+# Keep it OUT of the repo working tree — dated files (volhv.YYYY-MM-DD)
+# and the log.latest symlink match no .gitignore pattern.
+# Suggested: "/var/log/volhv" or "~/.local/state/volhv/logs" expanded.
+# Default: unset
+#path = "/var/log/volhv"
+# Dated files retained per directory (oldest pruned on rollover). Default: 14
+#keep = 14

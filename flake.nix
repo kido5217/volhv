@@ -50,6 +50,7 @@
               pkgs.just
               pkgs.git
               pkgs.nixfmt
+              pkgs.util-linux # `script` for the pty probes (server-logging 5.1b)
             ];
 
             shellHook = ''

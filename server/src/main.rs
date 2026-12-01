@@ -1,4 +1,5 @@
 mod commands;
+mod logging;
 mod settings;
 
 use clap::{Parser, Subcommand};
@@ -24,6 +25,15 @@ enum Command {
     Settings(SettingsCommand),
 }
 
+impl Command {
+    /// Static label for the command-start witness event (design D6).
+    fn name(&self) -> &'static str {
+        match self {
+            Command::Settings(_) => "settings",
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let selection = match cli.config {
@@ -31,9 +41,28 @@ fn main() {
         None => FileSelection::Default,
     };
     match resolve(selection) {
-        Ok(settings) => match cli.command {
-            Command::Settings(command) => commands::settings_show::run(command, &settings),
-        },
+        Ok(settings) => {
+            // Diagnostics initialize only after settings resolve cleanly:
+            // a malformed config writes no log file (spec). The guard is
+            // held to end of main — dropping it kills the file worker
+            // (design D6, task 3.4); a bare `_` binding would drop
+            // immediately, `_guard` is a real binding.
+            match logging::init(&settings) {
+                Ok(guard) => {
+                    let _guard = guard;
+                    tracing::info!(command = cli.command.name(), "volhv start");
+                    match cli.command {
+                        Command::Settings(command) => {
+                            commands::settings_show::run(command, &settings)
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(1);

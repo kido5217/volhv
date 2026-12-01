@@ -38,9 +38,31 @@ pub struct LlmSettings {
     pub key: Option<Secret>,
 }
 
+/// Compiled defaults for `[log]` — server-logging design D4/D3.
+pub const DEFAULT_LOG_DIRECTIVE: &str = "info";
+pub const DEFAULT_LOG_KEEP: usize = 14;
+
+#[derive(Debug)]
+pub struct LogSettings {
+    pub directive: String,
+    pub path: Option<PathBuf>,
+    pub keep: usize,
+}
+
+impl Default for LogSettings {
+    fn default() -> Self {
+        Self {
+            directive: DEFAULT_LOG_DIRECTIVE.to_string(),
+            path: None,
+            keep: DEFAULT_LOG_KEEP,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Settings {
     pub llm: LlmSettings,
+    pub log: LogSettings,
 }
 
 /// All violations found in one resolution pass. Messages are fully
@@ -137,6 +159,17 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
             })
             .unwrap_or_default(),
     );
+    unknown.extend(
+        raw.log
+            .as_ref()
+            .map(|l| {
+                l.rest
+                    .keys()
+                    .map(|k| format!("unrecognized settings key: log.{k}"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
     unknown.sort();
     violations.append(&mut unknown);
 
@@ -178,12 +211,80 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
         None => None,
     };
 
+    let rawlog = raw.log.unwrap_or_default();
+
+    let directive = match rawlog.directive.as_ref().map(value_as_string) {
+        Some(Err(_)) => {
+            violations.push(format!("{display}: log.directive: expected a string"));
+            DEFAULT_LOG_DIRECTIVE.to_string()
+        }
+        Some(Ok(s)) => {
+            // Multi-directive form required (design D3); construction now
+            // means construction at init cannot fail for this value.
+            if tracing_subscriber::filter::EnvFilter::try_new(&s).is_err() {
+                violations.push(format!(
+                    "{display}: log.directive: not a valid level filter directive \
+                     (expected e.g. \"info,volhv=debug\")"
+                ));
+            }
+            s
+        }
+        None => DEFAULT_LOG_DIRECTIVE.to_string(),
+    };
+
+    let keep = match rawlog.keep.as_ref() {
+        None => DEFAULT_LOG_KEEP,
+        Some(v) => match v.as_integer() {
+            None => {
+                violations.push(format!("{display}: log.keep: expected an integer"));
+                DEFAULT_LOG_KEEP
+            }
+            Some(n) if n < 1 => {
+                violations.push(format!("{display}: log.keep: must be at least 1"));
+                DEFAULT_LOG_KEEP
+            }
+            Some(n) => n as usize,
+        },
+    };
+
+    // Directory created here (design D4): path problems join the fail-fast
+    // violation batch instead of surfacing mid-run. Residual I/O at init is
+    // the subscriber-construction path, reported via stderr, never a panic.
+    let path = match rawlog.path.as_ref().map(value_as_string) {
+        Some(Err(_)) => {
+            violations.push(format!("{display}: log.path: expected a string"));
+            None
+        }
+        Some(Ok(s)) => {
+            let p = if Path::new(&s).is_absolute() {
+                PathBuf::from(&s)
+            } else {
+                cwd.join(&s)
+            };
+            match std::fs::create_dir_all(&p) {
+                Ok(()) => Some(p),
+                Err(e) => {
+                    violations.push(format!(
+                        "{display}: log.path: cannot create log directory: {e}"
+                    ));
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
     if !violations.is_empty() {
         return Err(SettingsError { violations });
     }
 
     Ok(Settings {
         llm: LlmSettings { url, model_id, key },
+        log: LogSettings {
+            directive,
+            path,
+            keep,
+        },
     })
 }
 
@@ -218,6 +319,18 @@ fn normalized_http_url(s: &str) -> Option<String> {
 #[serde(default)]
 struct RawFile {
     llm: Option<RawLlm>,
+    log: Option<RawLog>,
+    #[serde(flatten)]
+    rest: HashMap<String, toml::Value>,
+}
+
+/// Deliberately NOT `Debug` (same reason as `RawLlm`).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawLog {
+    directive: Option<toml::Value>,
+    path: Option<toml::Value>,
+    keep: Option<toml::Value>,
     #[serde(flatten)]
     rest: HashMap<String, toml::Value>,
 }
@@ -308,6 +421,7 @@ mod tests {
                 model_id: "m".into(),
                 key: Some(Secret::new("SENTINEL-B-value".into())),
             },
+            log: LogSettings::default(),
         };
         let dbg = format!("{settings:?}");
         assert!(!dbg.contains("SENTINEL-B-value"));
@@ -444,5 +558,126 @@ mod tests {
             let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
             assert!(e.to_string().contains("llm.url"), "{bad:?}: {e}");
         }
+    }
+
+    #[test]
+    fn log_section_defaults_when_absent() {
+        let dir = fixture_dir("log-absent");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.log.directive, "info");
+        assert_eq!(s.log.keep, 14);
+        assert_eq!(s.log.path, None, "file sink off by default");
+    }
+
+    #[test]
+    fn log_section_values_pass_through() {
+        let dir = fixture_dir("log-pass");
+        let logs = dir.join("mylogs");
+        let cfg = format!(
+            "[log]\ndirective = \"warn,volhv=trace\"\nkeep = 5\npath = \"{}\"\n",
+            logs.display()
+        );
+        std::fs::write(dir.join("volhv.toml"), cfg).unwrap();
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.log.directive, "warn,volhv=trace");
+        assert_eq!(s.log.keep, 5);
+        assert_eq!(s.log.path, Some(logs), "directory created at resolution");
+    }
+
+    #[test]
+    fn relative_log_path_anchors_at_cwd() {
+        let dir = with_config("log-rel", "[log]\npath = \"logs\"\n");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.log.path, Some(dir.join("logs")));
+    }
+
+    #[test]
+    fn unknown_key_in_log_names_the_dotted_path() {
+        // The MODIFIED settings scenario: nested-section unknown keys are
+        // named by their dotted path, value never echoed.
+        let dir = with_config("log-typo", "[log]\nkepp = \"SENTINEL-K\"\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("unrecognized settings key: log.kepp"), "{msg}");
+        assert!(!msg.contains("SENTINEL-K"), "{msg}");
+    }
+
+    #[test]
+    fn invalid_directive_names_key_never_the_value() {
+        let dir = with_config("log-baddir", "[log]\ndirective = \"volhv=verbose\"\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("log.directive"), "{msg}");
+        assert!(!msg.contains("verbose"), "{msg}");
+    }
+
+    #[test]
+    fn multi_directive_form_accepted() {
+        let dir = with_config(
+            "log-multidir",
+            "[log]\ndirective = \"volhv=debug,tower_http=debug\"\n",
+        );
+        assert!(resolve_at(&dir, FileSelection::Default).is_ok());
+    }
+
+    #[test]
+    fn keep_below_one_or_wrong_type_fails() {
+        for bad in ["0", "-3", "\"many\""] {
+            let dir = with_config(
+                &format!("log-keep-{bad}"),
+                &format!("[log]\nkeep = {bad}\n"),
+            );
+            let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+            assert!(e.to_string().contains("log.keep"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn unusable_log_paths_are_named_violations() {
+        // existing regular file, and a path that cannot be created.
+        let dir = fixture_dir("log-path");
+        std::fs::write(dir.join("afile"), "").unwrap();
+        for bad in [dir.join("afile"), PathBuf::from("/proc/volhv-nope/logs")] {
+            let dir2 = fixture_dir(&format!(
+                "log-path-{}",
+                bad.file_name().unwrap().to_string_lossy()
+            ));
+            std::fs::write(
+                dir2.join("volhv.toml"),
+                format!("[log]\npath = \"{}\"\n", bad.display()),
+            )
+            .unwrap();
+            let e = resolve_at(&dir2, FileSelection::Default).unwrap_err();
+            assert!(e.to_string().contains("log.path"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn log_violations_batch_with_the_rest() {
+        let dir = with_config(
+            "log-batch",
+            "[llm]\nurl = \"nope\"\n[log]\ndirective = \"volhv=verbose\"\nkeep = 0\npath = \"/proc/x/y\"\n",
+        );
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        for key in ["llm.url", "log.directive", "log.keep", "log.path"] {
+            assert!(msg.contains(key), "{key} missing from: {msg}");
+        }
+        assert_eq!(e.violations.len(), 4);
+    }
+
+    #[test]
+    fn example_config_resolves() {
+        // Task 4.2: the committed example must stay parseable — including
+        // its empty-but-present [log] section (all keys commented).
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("volhv.example.toml");
+        let s = resolve_at(Path::new("/"), FileSelection::Explicit(repo)).unwrap();
+        assert_eq!(s.llm.url, DEFAULT_URL);
+        assert_eq!(s.log.directive, DEFAULT_LOG_DIRECTIVE);
+        assert_eq!(s.log.keep, DEFAULT_LOG_KEEP);
+        assert!(s.llm.key.is_some(), "placeholder key present");
     }
 }

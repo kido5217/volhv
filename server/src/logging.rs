@@ -1,0 +1,287 @@
+//! Diagnostics substrate (openspec/changes/server-logging).
+//!
+//! One registry, one filter, per-layer writers (design D2): stderr always,
+//! opt-in dated daily file behind a lossless non-blocking worker (D4/D6).
+//! Nothing else in the codebase constructs subscribers; modules use the
+//! `tracing` macros. `init` runs once from `main`; tests must not call it
+//! (global subscriber, one install per process) — they compose local
+//! dispatchers from the same layer builders.
+
+use crate::settings::Settings;
+use std::io::IsTerminal;
+use std::path::Path;
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_subscriber::filter::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::Registry;
+use tracing_subscriber::util::SubscriberInitExt;
+
+#[derive(Debug)]
+pub struct InitError(String);
+
+impl std::fmt::Display for InitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "logging init failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for InitError {}
+
+/// Filter per design D3: a present-and-valid `RUST_LOG` overrides the
+/// configured directive wholesale; an invalid `RUST_LOG` (or none) falls
+/// back to it. `try_from_default_env` errors on both unset and invalid,
+/// which is exactly the fallback condition. The configured directive was
+/// validated at resolution with the same constructor, so it cannot fail here.
+fn build_filter(settings: &Settings) -> EnvFilter {
+    match EnvFilter::try_from_default_env() {
+        Ok(f) => f,
+        Err(_) => EnvFilter::try_new(&settings.log.directive)
+            .expect("log.directive validated at resolution by the same parser"),
+    }
+}
+
+/// ANSI iff stderr is a terminal and no non-empty `NO_COLOR` is set
+/// (design D2; NO_COLOR.org: empty does not suppress). The crate's own
+/// NO_COLOR handling only feeds the layer default that `with_ansi`
+/// overrides, so this gate is entirely ours.
+fn ansi_enabled() -> bool {
+    std::io::stderr().is_terminal() && !std::env::var("NO_COLOR").is_ok_and(|v| !v.is_empty())
+}
+
+/// The file sink's writer (D4/D6): daily rolling, keep-N pruning,
+/// `log.latest` symlink, lossless non-blocking worker (`lossy(false)` is
+/// explicit — the bare helper's default drops lines). Returns the
+/// `NonBlocking` writer plus its `WorkerGuard`; the caller wraps the writer
+/// in its layer and owns the guard's lifetime (D6, task 3.4). Returning the
+/// writer, not a pre-typed layer, keeps the layer's subscriber type
+/// parameter free at each composition site.
+fn build_file_writer(
+    dir: &Path,
+    keep: usize,
+) -> Result<(tracing_appender::non_blocking::NonBlocking, WorkerGuard), InitError> {
+    let appender = RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix("volhv")
+        .max_log_files(keep)
+        .latest_symlink("log.latest")
+        .build(dir)
+        .map_err(|e| InitError(format!("cannot open log directory {}: {e}", dir.display())))?;
+    Ok(
+        tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .lossy(false)
+            .finish(appender),
+    )
+}
+
+/// `take_hook` wrap (D5): `tracing_panic::panic_hook` replaces the default
+/// panic output entirely and never delegates, so stderr message and
+/// `RUST_BACKTRACE` survive only because we call the previous hook.
+fn wrapped_panic_hook() -> Box<dyn Fn(&std::panic::PanicHookInfo) + Send + Sync + 'static> {
+    let previous = std::panic::take_hook();
+    Box::new(move |info| {
+        tracing_panic::panic_hook(info);
+        previous(info);
+    })
+}
+
+/// Install the subscriber (global default) and the panic hook. Returns the
+/// file worker's `WorkerGuard` when the file sink is on — `None` when it is
+/// off, since a guard exists only for a constructed `non_blocking` writer.
+/// `main` holds the guard in a named binding to end of `main` (task 3.4).
+pub fn init(settings: &Settings) -> Result<Option<WorkerGuard>, InitError> {
+    std::panic::set_hook(wrapped_panic_hook());
+    // A global logger installs exactly once; Err on a repeat call is
+    // benign and deliberately not propagated.
+    let _ = tracing_log::LogTracer::init();
+
+    let filter = build_filter(settings);
+    let base = Registry::default()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_ansi(ansi_enabled()));
+
+    match &settings.log.path {
+        None => {
+            base.init();
+            Ok(None)
+        }
+        Some(dir) => {
+            let (writer, guard) = build_file_writer(dir, settings.log.keep)?;
+            base.with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(writer)
+                    .with_ansi(false)
+                    .compact(),
+            )
+            .init();
+            Ok(Some(guard))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SharedBuffer {
+        fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+        }
+    }
+
+    fn settings_with_path(path: Option<&Path>) -> Settings {
+        Settings {
+            llm: crate::settings::LlmSettings {
+                url: "https://x.test".into(),
+                model_id: "m".into(),
+                key: None,
+            },
+            log: crate::settings::LogSettings {
+                directive: "info".into(),
+                path: path.map(Path::to_path_buf),
+                keep: 14,
+            },
+        }
+    }
+
+    #[test]
+    fn stderr_layer_renders_timestamp_level_target_message() {
+        // 3.1 verify: local dispatcher, buffer writer — the full format
+        // puts all four parts on the line.
+        let buf = SharedBuffer::default();
+        let dispatcher = Registry::default().with(EnvFilter::new("info")).with({
+            let b = buf.clone();
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || b.clone())
+        });
+        tracing::subscriber::with_default(dispatcher, || {
+            tracing::info!(target: "volhv::probe", "fielded {n}", n = 7);
+        });
+        let out = buf.contents();
+        assert!(out.contains("INFO"), "{out}");
+        assert!(out.contains("volhv::probe"), "{out}");
+        assert!(out.contains("fielded 7"), "{out}");
+        // Default timer: ISO-8601 UTC at line start, no feature gate.
+        assert!(
+            out.chars().next().is_some_and(char::is_numeric)
+                && out.contains('T')
+                && out.ends_with('\n'),
+            "expected leading UTC timestamp in: {out}"
+        );
+    }
+
+    #[test]
+    fn configured_filter_mutes_debug_keeps_info() {
+        let buf = SharedBuffer::default();
+        let settings = settings_with_path(None);
+        let dispatcher = Registry::default()
+            .with(build_filter_without_env(&settings))
+            .with({
+                let b = buf.clone();
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || b.clone())
+            });
+        tracing::subscriber::with_default(dispatcher, || {
+            tracing::debug!("debug-chatter");
+            tracing::warn!("warning-line");
+        });
+        let out = buf.contents();
+        assert!(!out.contains("debug-chatter"), "{out}");
+        assert!(out.contains("warning-line"), "{out}");
+    }
+
+    // RUST_LOG manipulation is process-global; the env-override and
+    // invalid-env-fallback arms are proven by CLI probe 5.1(d).
+    fn build_filter_without_env(settings: &Settings) -> EnvFilter {
+        EnvFilter::try_new(&settings.log.directive).unwrap()
+    }
+
+    #[test]
+    fn file_layer_lands_events_and_symlink() {
+        // 3.2 verify: local dispatcher, real tempdir, guard dropped in-test.
+        let dir = std::env::temp_dir().join(format!("volhv-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (writer, guard) = build_file_writer(&dir, 14).unwrap();
+        let dispatcher = Registry::default().with(EnvFilter::new("info")).with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(writer)
+                .with_ansi(false)
+                .compact(),
+        );
+        tracing::subscriber::with_default(dispatcher, || {
+            tracing::info!(target: "volhv::probe", "file-probe-9k2");
+        });
+        drop(guard); // flush; the only flush guarantee the worker has
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let dated = entries
+            .iter()
+            .find(|n| n.starts_with("volhv.") && *n != "log.latest")
+            .unwrap_or_else(|| panic!("no dated file in {entries:?}"));
+        assert!(entries.contains(&"log.latest".to_string()), "{entries:?}");
+        let content = std::fs::read_to_string(dir.join(dated)).unwrap();
+        assert!(content.contains("file-probe-9k2"), "{content}");
+        assert_eq!(
+            std::fs::read_link(dir.join("log.latest"))
+                .unwrap()
+                .file_name(),
+            Some(std::ffi::OsStr::new(dated))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panic_hook_logs_event_and_delegates_to_previous() {
+        // 3.3 verify: buffer-layer dispatcher on the panicking thread;
+        // a sentinel hook installed beneath the wrap must observe running.
+        let buf = SharedBuffer::default();
+        let sentinel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s_flag = sentinel.clone();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |_| {
+            s_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let wrapped = wrapped_panic_hook();
+        std::panic::set_hook(wrapped);
+        let dispatcher_buf = buf.clone();
+        let r = std::panic::catch_unwind(move || {
+            let dispatcher = Registry::default().with(EnvFilter::new("info")).with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || dispatcher_buf.clone()),
+            );
+            tracing::subscriber::with_default(dispatcher, || {
+                panic!("LOGHOOK-panic-3v1");
+            });
+        });
+        std::panic::set_hook(previous);
+        assert!(r.is_err(), "the panic must have happened");
+        let out = buf.contents();
+        assert!(out.contains("LOGHOOK-panic-3v1"), "{out}");
+        assert!(out.contains("ERROR"), "{out}");
+        assert!(
+            sentinel.load(std::sync::atomic::Ordering::SeqCst),
+            "previous hook must run"
+        );
+    }
+}
