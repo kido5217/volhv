@@ -82,8 +82,9 @@ function render(): void {
     if (client.failedTurns.has(id)) blocksEl.append(failedCard(id));
     // In-flight turn answering this prompt: transient. Presence of the
     // ephemeral key IS the in-flight signal; the server clears the key
-    // right after the response commits, so the live card and the
-    // committed response never coexist (spec: no duplicate at stream end).
+    // right after broadcasting the committed response (D3 order), so a
+    // live card can shadow the response card for one event-loop tick at
+    // stream end and then disappears — the settled state has no duplicate.
     const partial = client.turnText(id);
     if (partial !== undefined) blocksEl.append(liveCard(id, partial));
   }

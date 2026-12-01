@@ -37,17 +37,10 @@ pub async fn run(settings: &Settings, web_dist: Option<std::path::PathBuf>) -> R
             .map_err(|e| format!("doc replay failed: {e}"))?,
     );
 
-    // Bind last (see module docs). `resolve()` already validated this
-    // address; a parse failure here means that invariant broke, not a
-    // user typo — reported the same way either way.
-    let addr = settings
-        .server
-        .listen
-        .parse::<std::net::SocketAddr>()
-        .map_err(|e| format!("listen address {} rejected: {e}", settings.server.listen))?;
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("cannot bind {}: {e}", settings.server.listen))?;
+    // Bind last (see module docs). `resolve()` validated the host-port
+    // SHAPE; named hosts resolve here, at bind time, exactly as the
+    // settings module docs promise.
+    let listener = bind_listen(&settings.server.listen).await?;
     let local = listener
         .local_addr()
         .map_err(|e| format!("bound address unreadable: {e}"))?;
@@ -65,9 +58,46 @@ pub async fn run(settings: &Settings, web_dist: Option<std::path::PathBuf>) -> R
         .map_err(|e| format!("server error: {e}"))
 }
 
+/// Graceful drain window: after Ctrl-C, open requests get this long to
+/// finish; WS peers are then cut (they reconnect elsewhere — replicas are
+/// disposable by design, and an open tab would otherwise hold shutdown
+/// forever).
+const DRAIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Resolve a listen string to a bound listener, honoring the settings
+/// grammar: numeric addresses resolve directly, named hosts (e.g.
+/// `localhost:8765`, "named hosts accepted") resolve via DNS at bind
+/// time; every resolved address is tried in order (v6 before v4 is the
+/// resolver's order) and the first success wins.
+pub async fn bind_listen(listen: &str) -> Result<TcpListener, String> {
+    use std::net::ToSocketAddrs as _;
+    let addrs: Vec<std::net::SocketAddr> = listen
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve listen address {listen}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("listen address {listen} resolves to nothing"));
+    }
+    let mut bound = None;
+    for addr in addrs {
+        match TcpListener::bind(addr).await {
+            Ok(l) => {
+                bound = Some(l);
+                break;
+            }
+            Err(e) => {
+                tracing::debug!(target: "volhv", addr = %addr, error = %e, "bind attempt failed");
+            }
+        }
+    }
+    bound.ok_or_else(|| format!("cannot bind any address for {listen}"))
+}
+
 async fn shutdown() {
-    // One Ctrl-C is a clean stop; the process owns no half-written state
+    // One Ctrl-C starts the stop; the process owns no half-written state
     // (every commit was a completed transaction).
     let _ = tokio::signal::ctrl_c().await;
-    tracing::info!(target: "volhv", "shutdown signal received");
+    tracing::info!(target: "volhv", "shutdown signal received; draining");
+    tokio::time::sleep(DRAIN_WINDOW).await;
+    tracing::info!(target: "volhv", "drain window elapsed; closing");
 }

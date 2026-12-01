@@ -20,10 +20,13 @@ use axum::extract::State;
 use axum::extract::ws::Message as WsMessage;
 use axum::extract::ws::WebSocket;
 use axum::extract::ws::WebSocketUpgrade;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::response::IntoResponse as _;
 use axum::response::Response;
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
-use loro::{ExportMode, VersionVector};
+use loro::VersionVector;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
@@ -101,8 +104,80 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    // Origin gate. WebSocket upgrades bypass CORS, so without this a page
+    // on any origin could open ws://<this server>/ws from the user's own
+    // browser and read every token and placement (the zero-auth policy is
+    // scoped to the LAN, not to arbitrary web origins). A present Origin
+    // must name the request Host exactly; an ABSENT Origin is allowed —
+    // non-browser clients (native tools, tests) send none, and a browser
+    // always sends one, so nothing web-reachable slips through.
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
+        let host_matches = headers
+            .get(axum::http::header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|host| origin_matches_host(origin.as_bytes(), host.as_bytes()));
+        if !host_matches {
+            return (
+                StatusCode::FORBIDDEN,
+                "websocket origin does not match host",
+            )
+                .into_response();
+        }
+    }
     ws.on_upgrade(move |socket| run_peer(socket, state.service.clone()))
+}
+
+/// `scheme://authority` Origin vs the request Host authority, with default
+/// ports normalized (`http:` implies 80, `https:` implies 443) so an
+/// implicit-port origin still names its host.
+fn origin_matches_host(origin: &[u8], host: &[u8]) -> bool {
+    let scheme = match origin {
+        o if o.starts_with(b"http://") => &b"http"[..],
+        o if o.starts_with(b"https://") => &b"https"[..],
+        _ => return false,
+    };
+    let authority = &origin[scheme.len() + 3..];
+    let authority = match authority.iter().position(|&c| c == b'/') {
+        Some(i) => &authority[..i],
+        None => authority,
+    };
+    let default_port: u16 = match scheme {
+        b"http" => 80,
+        b"https" => 443,
+        _ => return false,
+    };
+    split_authority(authority, default_port) == split_authority(host, default_port)
+}
+
+/// `host[:port]` → `(host, port)`, with an absent port taking `default`
+/// (bracketed IPv6 literals keep their closing bracket before the port).
+fn split_authority(authority: &[u8], default: u16) -> (&[u8], u16) {
+    let colon = if authority.starts_with(b"[") {
+        // IPv6: find the colon after the closing bracket, if any.
+        authority.iter().position(|&c| c == b']').and_then(|close| {
+            authority[close..]
+                .iter()
+                .position(|&c| c == b':')
+                .map(|p| close + p)
+        })
+    } else {
+        authority.iter().position(|&c| c == b':')
+    };
+    match colon {
+        Some(i) => (
+            &authority[..i],
+            std::str::from_utf8(&authority[i + 1..])
+                .ok()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(default),
+        ),
+        None => (authority, default),
+    }
 }
 
 /// One peer's whole life: handshake, catch-up, then two cooperative tasks
@@ -185,25 +260,15 @@ async fn run_peer(mut socket: WebSocket, service: Arc<crate::doc::DocService>) {
         return;
     };
 
-    // Mid-stream join recovery (design D6): a peer that arrives while a turn
-    // is in flight receives the cumulative-so-far as an `ephemeral` frame.
-    // No keys → no frame (idle joins pay nothing). Sent BEFORE the live
-    // subscription registers, so it cannot interleave with deltas: the
-    // snapshot plus subsequent deltas converge by LWW — overlap is a no-op.
-    if let Some(snapshot) = service.ephemeral_snapshot()
-        && socket
-            .send(WsMessage::Binary(frame(TAG_EPHEMERAL, &snapshot).into()))
-            .await
-            .is_err()
-    {
-        return;
-    }
-
-    // Catch-up: everything the peer's declared vv does not cover, as ONE
-    // update frame (spec: joining peers converge by version vector).
-    let doc = service.doc();
-    let catch_up = match doc.export(ExportMode::updates(&peer_vv)) {
-        Ok(bytes) => bytes,
+    // Mid-stream join recovery (design D6) + catch-up (D1), composed
+    // atomically: the live subscription registers BEFORE the catch-up
+    // export, and the export is composed under the commits guard — so a
+    // commit can neither slip into a gap between export and registration,
+    // nor leak from a transaction still able to roll back. Frames the
+    // receiver already buffers may overlap the snapshot/export; import is
+    // idempotent and ephemeral entries are LWW, so overlap converges.
+    let (mut live, ephemeral, catch_up) = match service.join_snapshot(&peer_vv).await {
+        Ok(join) => join,
         Err(_) => {
             let _ = socket
                 .send(WsMessage::Binary(
@@ -214,6 +279,17 @@ async fn run_peer(mut socket: WebSocket, service: Arc<crate::doc::DocService>) {
             return;
         }
     };
+    // The ephemeral snapshot goes first (None when idle: no frame, no
+    // apply cost for the common idle join), then everything the peer's
+    // declared vv does not cover as ONE update frame.
+    if let Some(snapshot) = ephemeral
+        && socket
+            .send(WsMessage::Binary(frame(TAG_EPHEMERAL, &snapshot).into()))
+            .await
+            .is_err()
+    {
+        return;
+    }
     if socket
         .send(WsMessage::Binary(frame(TAG_UPDATE, &catch_up).into()))
         .await
@@ -221,13 +297,6 @@ async fn run_peer(mut socket: WebSocket, service: Arc<crate::doc::DocService>) {
     {
         return;
     }
-    // D3 ordering: register the live subscription AFTER composing the
-    // catch-up export but BEFORE the writer task can emit anything — the two
-    // legs then overlap in a provably safe direction: every commit either
-    // is inside the export, or lands after registration, or both. `both` is
-    // fine (idempotent-convergent import); the opposite ordering (register
-    // after split) had a window in which a commit could be MISSED.
-    let mut live = service.subscribe_frames();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut control) = mpsc::channel::<PeerControl>(4);
 

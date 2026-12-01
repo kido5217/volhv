@@ -308,10 +308,31 @@ impl DocService {
         });
     }
 
-    /// A receiver for live sync frames (per-peer registration happens at
-    /// WS-join time, design D3: register before composing catch-up).
+    /// A receiver for live sync frames. Prefer [`Self::join_snapshot`] for
+    /// peers (design D1: the subscription must register BEFORE the catch-up
+    /// export is composed — this raw form exists for tests and the writer
+    /// task that already holds a registered receiver).
     pub fn subscribe_frames(&self) -> broadcast::Receiver<SyncFrame> {
         self.fanout.subscribe()
+    }
+
+    /// Atomic WS join (design D1 + D3): registers the live subscription
+    /// FIRST, then composes the ephemeral snapshot and the catch-up export
+    /// while holding the commits guard — commits fan out only under that
+    /// guard, so the export can neither MISS a commit the subscription
+    /// already carries, nor expose a placement from a transaction that can
+    /// still roll back. The receiver may already buffer frames newer than
+    /// the export; import is idempotent-convergent and ephemeral entries
+    /// are re-emitted LWW, so overlap is a no-op in both directions.
+    pub async fn join_snapshot(
+        &self,
+        peer_vv: &loro::VersionVector,
+    ) -> Result<(broadcast::Receiver<SyncFrame>, Option<Vec<u8>>, Vec<u8>), loro::LoroError> {
+        let live = self.subscribe_frames();
+        let _guard = self.commits.lock().await;
+        let ephemeral = self.ephemeral_snapshot();
+        let catch_up = self.doc().export(loro::ExportMode::updates(peer_vv))?;
+        Ok((live, ephemeral, catch_up))
     }
 
     /// Live doc handle for read-only inspection (tests, status surfaces).

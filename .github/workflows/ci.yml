@@ -34,7 +34,9 @@ jobs:
         working-directory: web
         run: |
           nix develop --command pnpm install --frozen-lockfile
-          nix develop --command pnpm test
+          # Guard first: its failure message ("the pair is broken") must be
+          # the first thing a human sees. pnpm test -- <files> pins the order.
+          nix develop --command pnpm test run test/guard.test.ts test/sync.test.ts
 
       - name: Web build
         working-directory: web
@@ -43,6 +45,10 @@ jobs:
       - name: Served assets carry no third-party CDN URLs
         working-directory: web
         run: |
+          set -o pipefail
+          # Fail closed: an empty scan set must not pass the guard vacuously.
+          test "$(find dist -name '*.wasm' | wc -l)" -ge 1 || { echo "no wasm in dist"; exit 1; }
+          test "$(find dist -name '*.js' | wc -l)" -ge 1 || { echo "no js in dist"; exit 1; }
           if grep -Er "unpkg|jsdelivr|cdn\." dist --include="*.js" --include="*.css" --include="*.html"; then
             echo "CDN reference in text assets"; exit 1
           fi

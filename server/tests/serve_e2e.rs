@@ -134,10 +134,15 @@ async fn two_servers_share_one_database() {
 
 /// Raw HTTP/1.1 (close-term) client: no library in the e2e path.
 async fn crud(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+    let ctype = if body.is_empty() {
+        ""
+    } else {
+        "Content-Type: application/json\r\n"
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n{ctype}\r\n{body}",
         body.len()
     );
     sock.write_all(req.as_bytes()).await.unwrap();

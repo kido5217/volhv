@@ -61,6 +61,7 @@ async fn post(state: &Arc<AppState>, body: String) -> Response {
             Request::builder()
                 .method("POST")
                 .uri("/turn")
+                .header("content-type", "application/json")
                 .body(Body::from(body))
                 .unwrap(),
         )
@@ -350,11 +351,33 @@ async fn aborted_turn_no_response_err3_to_peers_prompt_remains() {
 #[tokio::test]
 async fn unusable_database_aborts_serve_before_binding() {
     let mut settings = db_settings(std::path::Path::new("/nonexistent-dir-xyz/volhv.db"));
-    settings.server.listen = "127.0.0.1:45999".into();
+    // Ephemeral port picked by the OS, then released — no fixed-port race.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let free_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    settings.server.listen = format!("127.0.0.1:{free_port}");
     let err = serve::run(&settings, None).await.unwrap_err();
     assert!(err.contains("database"), "got: {err}");
     // The configured port was never bound: binding it still succeeds.
-    assert!(TcpListener::bind("127.0.0.1:45999").await.is_ok());
+    assert!(
+        TcpListener::bind(format!("127.0.0.1:{free_port}"))
+            .await
+            .is_ok(),
+        "port was bound despite the failed boot"
+    );
+}
+
+#[tokio::test]
+async fn named_host_listen_resolves_and_binds() {
+    // The settings contract admits named hosts (bind-time DNS); the bind
+    // ladder must resolve them, not refuse them outright.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let listener = serve::bind_listen(&format!("localhost:{port}"))
+        .await
+        .expect("named host must resolve and bind");
+    assert_eq!(listener.local_addr().unwrap().port(), port);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -417,6 +440,69 @@ async fn connect(
 }
 
 /// Minimal HTTP/1.1 client for the no-library legs: fixed body, close-term.
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_requires_json_content_type() {
+    // Cross-site form posts (text/plain simple requests) must not reach
+    // the commit path.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let state = Arc::new(
+        AppState::open(store, Arc::new(ScriptedProvider::new(serve::DEMO_TEXT)))
+            .await
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, state.router()).await.unwrap();
+    });
+    let (status, body) = reqwestish_headers(
+        addr,
+        "POST",
+        "/turn",
+        r#"{"text": "x"}"#,
+        "Content-Type: text/plain;charset=UTF-8\r\n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        String::from_utf8_lossy(&body).contains("application/json"),
+        "unhelpful rejection: {body:?}"
+    );
+    // The honest client still works.
+    let (status, _) = reqwestish(addr, "POST", "/turn", r#"{"text": "x"}"#).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    server.abort();
+}
+
+async fn reqwestish_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    extra: &str,
+) -> (StatusCode, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}",
+        body.len()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http head");
+    let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
+    let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (
+        StatusCode::from_u16(status).unwrap(),
+        raw[split + 4..].to_vec(),
+    )
+}
+
 async fn reqwestish(
     addr: SocketAddr,
     method: &str,
@@ -425,8 +511,13 @@ async fn reqwestish(
 ) -> (StatusCode, Vec<u8>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let ctype = if body.is_empty() {
+        ""
+    } else {
+        "Content-Type: application/json\r\n"
+    };
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n{ctype}\r\n{body}",
         body.len()
     );
     sock.write_all(req.as_bytes()).await.unwrap();

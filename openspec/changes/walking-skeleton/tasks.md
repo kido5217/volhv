@@ -17,7 +17,7 @@
 - [x] 3.1 Add a `loro_update` table migration (append-only BLOB + integer sequence) with no-update/no-delete DB triggers mirroring the block table's belt-and-braces standard, and verify with a test that migration applies on a fresh database and direct UPDATE/DELETE attempts against the table are rejected
 - [x] 3.2 Extend the store API so one SQL transaction can write a block row and its `loro_update` row together, and verify with a rollback test: aborted transaction leaves neither row; committed transaction leaves both
 - [x] 3.3 Implement the doc service: boot a `LoroDoc`, replay all stored `loro_update` rows in sequence order at startup, expose commit-point integration (block + update written, then applied to the live doc) and a broadcast channel of binary update frames, and verify with a restart test: committed blocks replay to a document state equal to the pre-restart `state_frontiers`/`get_deep_value`
-- [ ] 3.4 Document the update-replay debt (no compaction) in a doc comment on the replay function and verify it names the shallow-snapshot hazard from the design's Risks section
+- [x] 3.4 Document the update-replay debt (no compaction) in a doc comment on the replay function and verify it names the shallow-snapshot hazard from the design's Risks section
 
 ## 4. WebSocket sync endpoint
 

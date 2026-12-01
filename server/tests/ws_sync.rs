@@ -66,6 +66,61 @@ async fn spawn_server(store: Arc<BlockStore>) -> (SocketAddr, Arc<DocService>, J
     (addr, service, handle)
 }
 
+/// Raw upgrade handshake with an explicit extra header (origin gate tests).
+async fn raw_upgrade(addr: SocketAddr, extra: &str) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n"
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    // Read until head terminator (up to a bounded window).
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), sock.read(&mut buf))
+            .await
+            .expect("server responsive")
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    raw
+}
+
+#[tokio::test]
+async fn cross_origin_upgrade_is_forbidden() {
+    // Zero-auth is LAN-scoped, not web-origin-scoped: a page on another
+    // origin must not be able to open /ws from the user's browser.
+    let dir = TempDir::new().unwrap();
+    let (addr, _service, server) = spawn_server(open_store(&dir).await).await;
+    let evil = "Origin: http://evil.example\r\n";
+    let raw = raw_upgrade(addr, evil).await;
+    let head = String::from_utf8_lossy(&raw).to_lowercase();
+    assert!(head.starts_with("http/1.1 403"), "got: {head}");
+    // Same-origin (origin names the Host) still upgrades.
+    let ok = format!("Origin: http://{addr}\r\n");
+    let raw = raw_upgrade(addr, &ok).await;
+    assert!(
+        String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 101"),
+        "same-origin upgrade broke: {:?}",
+        &raw[..raw.len().min(64)]
+    );
+    // Absent Origin (non-browser client) is the contract above: allowed.
+    let raw = raw_upgrade(addr, "").await;
+    assert!(
+        String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 101"),
+        "originless upgrade broke"
+    );
+    server.abort();
+}
+
 async fn connect(addr: SocketAddr) -> WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>> {
     let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
     ws
@@ -374,5 +429,69 @@ async fn gap_reconnect_covers_exactly_the_missing_range() {
         service.doc().state_frontiers().encode(),
         "frontiers equal: nothing missing, nothing more needed"
     );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_joins_never_miss_a_commit() {
+    // Design D1 race regression: the live subscription must register
+    // BEFORE the catch-up export is composed. Join peers while commits
+    // fan out; every peer must converge on the FULL final state — a
+    // peer stuck short means a commit fell into an export/subscribe gap.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let (addr, service, server) = spawn_server(store.clone()).await;
+
+    let commits = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            for i in 0..30u32 {
+                commit(&service, &format!("racer-{i:02}")).await;
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+    };
+
+    let mut joiners = Vec::new();
+    for j in 0..12 {
+        joiners.push(tokio::spawn(async move {
+            // Stagger inside the commit window so joins land at every
+            // phase relative to fan-outs.
+            tokio::time::sleep(std::time::Duration::from_millis(30 + 20 * j)).await;
+            let mut ws = connect(addr).await;
+            let replica = loro::LoroDoc::new();
+            send_hello(&mut ws, loro::LORO_VERSION, &replica).await;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let count = (0..)
+                    .map_while(|i| replica.get_movable_list("order").get(i))
+                    .count();
+                if count >= 30 {
+                    return true;
+                }
+                if tokio::time::Instant::now() > deadline {
+                    return false;
+                }
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(200),
+                    next_frame(&mut ws),
+                )
+                .await
+                {
+                    Ok(Some((TAG_UPDATE, bytes))) => {
+                        replica.import(&bytes).unwrap();
+                    }
+                    Ok(Some((_tag, _))) => {}
+                    Ok(None) | Err(_) => {}
+                }
+            }
+        }));
+    }
+
+    commits.await.unwrap();
+    // Drain window: give every joiner room to reach 30.
+    for (i, j) in joiners.into_iter().enumerate() {
+        assert!(j.await.unwrap(), "joiner {i} missed a commit forever");
+    }
     server.abort();
 }

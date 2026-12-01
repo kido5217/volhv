@@ -10,7 +10,7 @@ use crate::store::{Block, BlockDraft, BlockId, BlockKind, BlockStore, StoreError
 use crate::sync;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{self, StatusCode};
+use axum::http::{self, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -119,7 +119,28 @@ struct TurnRequest {
     text: String,
 }
 
-async fn post_turn(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn post_turn(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Content-Type gate: a cross-site form post (text/plain, the "simple
+    // request" that skips preflight) must not reach the commit path. The
+    // browser client always sends application/json; anything else is 400.
+    if !headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+        })
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Content-Type must be application/json",
+        );
+    }
     // Manual parse: every rejection is a 400 with a reason, and the Json
     // extractor's default rejects would hide which rule fired.
     let req: TurnRequest = match serde_json::from_slice(&body) {

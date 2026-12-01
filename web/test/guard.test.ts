@@ -18,10 +18,15 @@ const ORDER_EXPECTED = ["01JBLOCKPROMPT0000000000G", "01JBLOCKRESPONSE0000000000
 const TURN_KEY = "turn:01JBPROMPT00000000000000";
 
 // apply() re-checks each entry's timestamp against the RECEIVER's timeout
-// (stale entries are silently dropped), and these fixtures are older than
-// any live 60 s turn would be — so the guard store carries a day's TTL.
-// Live peers use 60 s; LWW semantics under test are identical.
-const FIXTURE_TTL = 86_400_000;
+// (stale entries are silently dropped), and committed fixtures age past any
+// finite TTL eventually — so the guard store carries ~100 years. The guard
+// verifies BYTE DECODING, not TTL expiry (loro_spike covers expiry); the
+// fixtures must decode on CI tomorrow as surely as today. A day's TTL here
+// was a silent 24 h time bomb. Live peers use 60 s; semantics under test
+// are TTL-independent. (loro-crdt logs a benign setTimeout-overflow warning
+// for the internal sweep timer; expiry itself is timestamp-gated — verified
+// on 1.19.1: entries survive past the clamped 1 ms timer.)
+const FIXTURE_TTL = 3_153_600_000_000;
 
 describe("Rust -> wasm doc updates decode with the pinned loro-crdt", () => {
   test("doc_update fixture imports into a fresh doc with the exact shape", () => {
