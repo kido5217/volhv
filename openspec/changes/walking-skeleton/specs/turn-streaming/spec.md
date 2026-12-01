@@ -7,7 +7,7 @@ Defines the lifecycle of a generation turn: prompt submission, ephemeral streami
 ## ADDED Requirements
 
 ### Requirement: Prompt submission starts a turn
-The server SHALL accept a prompt submission carrying text and an optional parent block reference; a submission without a parent SHALL commit the prompt as a root block. The prompt SHALL be committed as a block immediately and the configured scripted response begin. Committed prompt blocks SHALL appear to replicas like any other block commit.
+The server SHALL accept a prompt submission carrying text and an optional parent block reference; a submission without a parent SHALL commit the prompt as a root block. The prompt SHALL be committed as a block immediately, and the configured scripted response SHALL begin. Committed prompt blocks SHALL appear to replicas like any other block commit.
 
 #### Scenario: Prompt commits at submission
 - **WHEN** a prompt is submitted against an existing parent block
@@ -54,7 +54,7 @@ At successful stream end the server SHALL commit, in a single database transacti
 - **THEN** the committed response block's text equals the final cumulative text the ephemeral channel carried
 
 ### Requirement: Failed streams commit no response block
-If the provider stream fails or is cancelled before completion, the server SHALL commit no response block, SHALL promptly remove the turn's ephemeral entries (TTL expiry is the backstop, not the mechanism), and SHALL notify every connected replica of the failure over the sync surface's failure notification (design D6), which names the failed turn's prompt block. The prompt block already committed SHALL remain (content is append-only).
+If the provider stream fails or is cancelled before completion, the server SHALL commit no response block, SHALL promptly remove the turn's ephemeral entries (TTL expiry is the backstop, not the mechanism), and SHALL notify every connected replica of the failure over the sync surface's failure notification, which names the failed turn's prompt block. The prompt block already committed SHALL remain (content is append-only).
 
 #### Scenario: Aborted stream leaves only the prompt
 - **WHEN** a scripted response configured to abort at a set point runs
