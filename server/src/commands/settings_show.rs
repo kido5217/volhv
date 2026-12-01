@@ -42,6 +42,9 @@ mod tests {
             database: crate::settings::DatabaseSettings {
                 url: "sqlite:///test/dev.db".into(),
             },
+            server: crate::settings::ServerSettings {
+                listen: crate::settings::DEFAULT_LISTEN.into(),
+            },
         }
     }
 
@@ -86,6 +89,9 @@ mod tests {
             database: crate::settings::DatabaseSettings {
                 url: "sqlite:///test/dev.db".into(),
             },
+            server: crate::settings::ServerSettings {
+                listen: crate::settings::DEFAULT_LISTEN.into(),
+            },
         };
         assert!(render(&s).contains("absent"));
     }
@@ -122,7 +128,11 @@ mod tests {
         )
         .unwrap();
         let s = crate::settings::resolve_at(&dir, crate::settings::FileSelection::Default).unwrap();
-        assert_eq!(render(&s), GOLDEN_SHOW, "[database] must not surface in show");
+        assert_eq!(
+            render(&s),
+            GOLDEN_SHOW,
+            "[database] must not surface in show"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

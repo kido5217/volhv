@@ -2,15 +2,15 @@
 
 ## 1. Grounding spike — Loro in this build
 
-- [ ] 1.1 Re-verify the current `loro` (crates.io) and `loro-crdt` (npm) release versions at task time, pin the identical release pair in `Cargo.toml` and (provisionally, as a recorded constant for group 7) the repo, add tokio/axum WS deps, and verify `cargo check` passes in the nix dev shell
-- [ ] 1.2 Spike test: build a `LoroDoc`, write a map + movable list, export binary updates via `subscribe_local_update`, import into a second doc, assert convergence; write the captured doc-update bytes to the committed fixture path (with 1.3's ephemeral fixtures, these feed 7.2's cross-language guard); assert `loro::LORO_VERSION` equals the pinned npm `loro-crdt` version string exactly (design D5 policy) — verify as a passing `#[tokio::test]`
-- [ ] 1.3 Spike test (scope: Rust↔Rust): `loro::awareness::EphemeralStore` round-trip — `set` on store A, capture `subscribe_local_updates` bytes, `apply` on store B, assert value + LWW ordering, `encode_all` snapshot to a third store, and `remove_outdated` expiry after timeout; write the captured byte fixtures to a committed test-fixture path for group 7's cross-language guard; verify as a passing test; if the module deviates from docs, update the design's D2 section before group 5 builds on it
+- [x] 1.1 Re-verify the current `loro` (crates.io) and `loro-crdt` (npm) release versions at task time, pin the identical release pair in `Cargo.toml` and (provisionally, as a recorded constant for group 7) the repo, add tokio/axum WS deps, and verify `cargo check` passes in the nix dev shell
+- [x] 1.2 Spike test: build a `LoroDoc`, write a map + movable list, export binary updates via `subscribe_local_update`, import into a second doc, assert convergence; write the captured doc-update bytes to the committed fixture path (with 1.3's ephemeral fixtures, these feed 7.2's cross-language guard); assert `loro::LORO_VERSION` equals the pinned npm `loro-crdt` version string exactly (design D5 policy) — verify as a passing `#[tokio::test]`
+- [x] 1.3 Spike test (scope: Rust↔Rust): `loro::awareness::EphemeralStore` round-trip — `set` on store A, capture `subscribe_local_updates` bytes, `apply` on store B, assert value + LWW ordering, `encode_all` snapshot to a third store, and `remove_outdated` expiry after timeout; write the captured byte fixtures to a committed test-fixture path for group 7's cross-language guard; verify as a passing test; if the module deviates from docs, update the design's D2 section before group 5 builds on it
 
 ## 2. Settings — `[server]` section
 
-- [ ] 2.1 Add `server.listen` to the settings schema with default `127.0.0.1:8765` resolved through `resolve()`, and verify with resolver tests mirroring the `[database]` section's absent/file cases (spec: Server section resolves with a safe default)
-- [ ] 2.2 Implement fail-fast validation for `server.listen` (non-string, empty/whitespace, unparsable host-port, port `0`) joining the existing violation batch without echoing values, and extend the unknown-key rest scan to `[server]` (mirroring the archived `[database]` scan task); verify with one test per rejection scenario plus `server.<bogus>` failing startup and naming the dotted path
-- [ ] 2.3 Document the section in `volhv.example.toml` and verify the example file parses through the real resolver in a test, and the settings display golden test stays green unchanged (no display surface for `listen`)
+- [x] 2.1 Add `server.listen` to the settings schema with default `127.0.0.1:8765` resolved through `resolve()`, and verify with resolver tests mirroring the `[database]` section's absent/file cases (spec: Server section resolves with a safe default)
+- [x] 2.2 Implement fail-fast validation for `server.listen` (non-string, empty/whitespace, unparsable host-port, port `0`) joining the existing violation batch without echoing values, and extend the unknown-key rest scan to `[server]` (mirroring the archived `[database]` scan task); verify with one test per rejection scenario plus `server.<bogus>` failing startup and naming the dotted path
+- [x] 2.3 Document the section in `volhv.example.toml` and verify the example file parses through the real resolver in a test, and the settings display golden test stays green unchanged (no display surface for `listen`)
 
 ## 3. Loro doc service + transactional persistence
 

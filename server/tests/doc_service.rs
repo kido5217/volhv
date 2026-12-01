@@ -1,0 +1,345 @@
+//! Doc-service proof surface (walking-skeleton group 3): the `loro_update`
+//! table's append-only refusals, the transactional block+update commit, and
+//! the boot-replay convergence a restart must guarantee.
+
+use server::doc::DocService;
+use server::settings::{
+    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ServerSettings, Settings,
+};
+use server::store::{BlockDraft, BlockKind, BlockStore, StoreError};
+use std::sync::Arc;
+use tempfile::TempDir;
+
+fn db_settings(path: &std::path::Path) -> Settings {
+    Settings {
+        llm: LlmSettings {
+            url: "https://x.test".into(),
+            model_id: "m".into(),
+            key: None,
+        },
+        log: LogSettings::default(),
+        database: DatabaseSettings {
+            url: format!("sqlite://{}", path.display()),
+        },
+        server: ServerSettings {
+            listen: DEFAULT_LISTEN.into(),
+        },
+    }
+}
+
+async fn open_store(dir: &TempDir) -> Arc<BlockStore> {
+    Arc::new(
+        BlockStore::open(&db_settings(&dir.path().join("test.db")))
+            .await
+            .unwrap(),
+    )
+}
+
+fn prompt(parent: Option<String>, text: &str) -> BlockDraft {
+    BlockDraft {
+        parent_id: parent,
+        kind: BlockKind::Prompt,
+        payload: format!("{{\"text\": {text}}}", text = json_str(text)),
+    }
+}
+
+fn json_str(s: &str) -> String {
+    format!("{:?}", s) // Rust debug-escape is valid JSON string syntax for these fixtures
+}
+
+/// Placement opinion for a committed block: order list push + parent
+/// pointer entry. The skeleton's doc shape (design D3) — ordering and
+/// pointers, never text.
+fn place(doc: &loro::LoroDoc, id: &str, parent: Option<&str>) -> Result<(), loro::LoroError> {
+    doc.get_movable_list("order").push(id)?;
+    doc.get_map("parents").insert(id, parent.unwrap_or(""))?;
+    Ok(())
+}
+
+/// Drain any queued frames into `peer`, returning whether any arrived.
+fn drain_import(
+    rx: &mut tokio::sync::broadcast::Receiver<server::doc::UpdateFrame>,
+    peer: &mut loro::LoroDoc,
+) -> bool {
+    let mut any = false;
+    while let Ok(frame) = rx.try_recv() {
+        peer.import(&frame[..]).unwrap();
+        any = true;
+    }
+    any
+}
+
+// ---- 3.1: migration + append-only refusals ----
+
+#[tokio::test]
+async fn loro_update_table_applies_on_fresh_database() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    // Migration applied: a plain insert works, seq auto-assigns.
+    sqlx::query("INSERT INTO loro_update (payload) VALUES (?)")
+        .bind(vec![1u8, 2, 3])
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let row: (i64,) = sqlx::query_as("SELECT seq FROM loro_update")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert!(row.0 > 0);
+}
+
+#[tokio::test]
+async fn loro_update_rows_reject_update_and_delete() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    sqlx::query("INSERT INTO loro_update (payload) VALUES (?)")
+        .bind(vec![9u8])
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let e = sqlx::query("UPDATE loro_update SET payload = ?")
+        .bind(vec![0u8])
+        .execute(store.pool())
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("append-only"),
+        "UPDATE must be refused: {e}"
+    );
+    let e = sqlx::query("DELETE FROM loro_update")
+        .execute(store.pool())
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("append-only"),
+        "DELETE must be refused: {e}"
+    );
+    // The INSERT OR REPLACE door too (belt-and-braces standard): an explicit
+    // seq collision aborts, OR-clause or not.
+    let e = sqlx::query("INSERT OR REPLACE INTO loro_update (seq, payload) VALUES (1, ?)")
+        .bind(vec![7u8])
+        .execute(store.pool())
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("append-only"),
+        "REPLACE must be refused: {e}"
+    );
+    // The original row survives every refusal.
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM loro_update")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(count.0, 1);
+}
+
+// ---- 3.2: transactional pair ----
+
+#[tokio::test]
+async fn commit_writes_both_rows() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let block = store
+        .append_with_update(prompt(None, "hi"), &[vec![1u8, 2, 3]])
+        .await
+        .unwrap();
+    assert_eq!(store.get(&block.id).await.unwrap().unwrap().id, block.id);
+    let updates = store.load_updates().await.unwrap();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].payload, vec![1u8, 2, 3]);
+}
+
+#[tokio::test]
+async fn aborted_transaction_leaves_neither_row() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    // The same two inserts the commit path performs, rolled back: neither
+    // row may exist afterwards (this is the invariant the one-transaction
+    // commit exists to guarantee).
+    let mut tx = store.pool().begin().await.unwrap();
+    sqlx::query("INSERT INTO block (id, parent_id, kind, payload, created) VALUES (?,?,?,?,?)")
+        .bind("01TXNPAIR0000000000000000")
+        .bind(None::<String>)
+        .bind("prompt")
+        .bind("{\"text\": \"x\"}")
+        .bind(0i64)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO loro_update (payload) VALUES (?)")
+        .bind(vec![5u8])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(
+        store
+            .get("01TXNPAIR0000000000000000")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.load_updates().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unknown_parent_abort_sides_with_no_update_row() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let e = store
+        .append_with_update(
+            prompt(Some("01NEVERCOMMITTED000000000".into()), "hi"),
+            &[vec![1u8]],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, StoreError::UnknownParent), "{e:?}");
+    // Atomicity: the FK failure rolled the update insert out too.
+    assert!(store.load_updates().await.unwrap().is_empty());
+}
+
+// ---- 3.3: boot replay + commit-point integration ----
+
+#[tokio::test]
+async fn restart_replays_committed_blocks_to_identical_state() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let service = DocService::open(store.clone()).await.unwrap();
+
+    let a = service
+        .commit_with(prompt(None, "first"), |doc| place(doc, "block-a", None))
+        .await
+        .unwrap();
+    service
+        .commit_with(prompt(Some(a.id.clone()), "second"), |doc| {
+            place(doc, "block-b", Some(&a.id))
+        })
+        .await
+        .unwrap();
+    let before_frontiers = service.state_frontiers();
+    let before_value = service.doc().get_deep_value();
+    drop(service);
+
+    // "Restart": a brand-new service over the same store.
+    let reopened = DocService::open(store.clone()).await.unwrap();
+    assert_eq!(reopened.state_frontiers(), before_frontiers);
+    assert_eq!(reopened.doc().get_deep_value(), before_value);
+
+    // And the new service can still commit on top of replayed state.
+    let c = reopened
+        .commit_with(prompt(Some(a.id.clone()), "third"), |doc| {
+            place(doc, "block-c", Some(&a.id))
+        })
+        .await
+        .unwrap();
+    assert_eq!(c.kind, BlockKind::Prompt);
+}
+
+#[tokio::test]
+async fn fanout_publishes_update_after_commit() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let service = DocService::open(store.clone()).await.unwrap();
+    let mut rx = service.subscribe_updates();
+
+    service
+        .commit_with(prompt(None, "live"), |doc| place(doc, "block-x", None))
+        .await
+        .unwrap();
+
+    // Post-commit the frames are queued (nonblocking receive: the publish
+    // happened during commit_with, which already returned). One commit can
+    // span several containers, so it can capture several updates; drain all.
+    let mut frames = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        frames.push(frame);
+    }
+    assert!(!frames.is_empty(), "commit must publish the update bytes");
+    // The frames import into a foreign doc to the committed state — what
+    // group 4's relay will forward verbatim.
+    let peer = loro::LoroDoc::new();
+    for frame in &frames {
+        peer.import(frame).unwrap();
+    }
+    assert_eq!(peer.get_deep_value(), service.doc().get_deep_value());
+    // Nothing further pending: exactly the commit's bytes were published.
+    assert!(rx.try_recv().is_err(), "no frames beyond the commit's");
+}
+
+#[tokio::test]
+async fn failed_persist_rewinds_live_doc() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let service = DocService::open(store.clone()).await.unwrap();
+    let mut rx = service.subscribe_updates();
+    let mut peer = loro::LoroDoc::new();
+
+    service
+        .commit_with(prompt(None, "kept"), |doc| place(doc, "block-a", None))
+        .await
+        .unwrap();
+    assert!(drain_import(&mut rx, &mut peer));
+    assert_eq!(peer.get_deep_value(), service.doc().get_deep_value());
+    let before_frontiers = service.state_frontiers();
+    let before_value = service.doc().get_deep_value();
+
+    // Unknown parent: the transaction aborts AFTER the placement mutation
+    // ran on the live doc — the service must rewind to the log's state, and
+    // the aborted commit must publish NOTHING.
+    let e = service
+        .commit_with(
+            prompt(Some("01NEVERCOMMITTED000000000".into()), "doomed"),
+            |doc| place(doc, "block-bad", None),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, StoreError::UnknownParent), "{e:?}");
+    assert!(
+        !drain_import(&mut rx, &mut peer),
+        "no frames for a failed commit"
+    );
+    assert_eq!(service.state_frontiers(), before_frontiers);
+    assert_eq!(service.doc().get_deep_value(), before_value);
+    assert_eq!(peer.get_deep_value(), before_value);
+
+    // A subsequent good commit converges the peer with ONLY its own bytes:
+    // anything leaked from the rewound attempt would divergence-fail here.
+    service
+        .commit_with(prompt(None, "after"), |doc| place(doc, "block-c", None))
+        .await
+        .unwrap();
+    assert!(drain_import(&mut rx, &mut peer));
+    assert_eq!(peer.get_deep_value(), service.doc().get_deep_value());
+    // And the durable log holds exactly the two good commits.
+    let _ = &peer;
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM block")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(count.0, 2);
+}
+
+#[tokio::test]
+async fn replay_persists_every_update_row_and_order() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let service = DocService::open(store.clone()).await.unwrap();
+    for i in 0..5 {
+        service
+            .commit_with(prompt(None, &format!("n{i}")), |doc| {
+                doc.get_movable_list("order").push(format!("b{i}"))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let updates = store.load_updates().await.unwrap();
+    assert_eq!(updates.len(), 5);
+    // Sequence strictly increases — the replay order contract.
+    assert!(updates.windows(2).all(|w| w[0].seq < w[1].seq));
+    // Replaying through a fresh service yields identical state.
+    let before = service.doc().get_deep_value();
+    drop(service);
+    let reopened = DocService::open(store).await.unwrap();
+    assert_eq!(reopened.doc().get_deep_value(), before);
+}

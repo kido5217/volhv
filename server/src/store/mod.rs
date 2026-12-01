@@ -12,11 +12,19 @@ mod model;
 
 pub use model::{Block, BlockDraft, BlockId, BlockKind, StoreError};
 
+/// One persisted Loro update: a BLOB in commit sequence order (design D3).
+/// The sequence is database-assigned (`rowid`), never caller-supplied.
+#[derive(Debug, Clone)]
+pub struct LoroUpdate {
+    pub seq: i64,
+    pub payload: Vec<u8>,
+}
+
 use crate::settings::Settings;
+use sqlx::Row;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
-use sqlx::Row;
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -95,42 +103,81 @@ impl BlockStore {
     /// integration tests can reach it (`pub(crate)` is invisible to them).
     #[doc(hidden)]
     pub async fn append_at(&self, draft: BlockDraft, created_ms: i64) -> Result<Block, StoreError> {
+        let block = self.prepare(draft, created_ms)?;
+        let mut tx = self.pool.begin().await?;
+        insert_block(&mut *tx, &block).await?;
+        tx.commit().await?;
+        Ok(block)
+    }
+
+    /// Validate and mint, without touching the database.
+    fn prepare(&self, draft: BlockDraft, created_ms: i64) -> Result<Block, StoreError> {
         // Well-formedness first (spec): a malformed payload is rejected
         // before anything touches the database. The text itself is stored
         // as-is — validated via Value, persisted as the caller's bytes.
         serde_json::from_str::<serde_json::Value>(&draft.payload)
             .map_err(|e| StoreError::MalformedPayload(e.to_string()))?;
-
-        let block = Block {
+        Ok(Block {
             id: self.next_id(),
             parent_id: draft.parent_id.clone(),
             kind: draft.kind,
             payload: draft.payload.clone(),
             provenance: None,
             created: created_ms,
-        };
+        })
+    }
 
-        // Single transaction; the FK violation on an unknown parent arrives
-        // from the insert itself — no pre-check, no TOCTOU (design D7).
+    /// Commit a block AND its Loro update BLOBs in ONE SQL transaction
+    /// (walking-skeleton design D3): restart either sees both halves of a
+    /// commit or neither — a block whose placement update was lost, or an
+    /// update referencing a block that never committed, are both impossible.
+    /// Each update rides its own BLOB row (design: one row each; replay
+    /// imports in sequence order, so split updates of one commit are fine).
+    pub async fn append_with_update(
+        &self,
+        draft: BlockDraft,
+        updates: &[Vec<u8>],
+    ) -> Result<Block, StoreError> {
+        self.append_with_update_at(draft, updates, unix_now_ms())
+            .await
+    }
+
+    /// `append_with_update` with injected `created` (test-only clock skew).
+    #[doc(hidden)]
+    pub async fn append_with_update_at(
+        &self,
+        draft: BlockDraft,
+        updates: &[Vec<u8>],
+        created_ms: i64,
+    ) -> Result<Block, StoreError> {
+        let block = self.prepare(draft, created_ms)?;
         let mut tx = self.pool.begin().await?;
-        let inserted = sqlx::query(
-            "INSERT INTO block (id, parent_id, kind, payload, created) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&block.id)
-        .bind(&block.parent_id)
-        .bind(block.kind.as_str())
-        .bind(&block.payload)
-        .bind(block.created)
-        .execute(&mut *tx)
-        .await;
-        if let Err(e) = inserted {
-            if matches!(&e, sqlx::Error::Database(d) if d.is_foreign_key_violation()) {
-                return Err(StoreError::UnknownParent);
-            }
-            return Err(e.into());
+        insert_block(&mut *tx, &block).await?;
+        for update in updates {
+            sqlx::query("INSERT INTO loro_update (payload) VALUES (?)")
+                .bind(update)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(block)
+    }
+
+    /// Every persisted Loro update in sequence order — the boot-replay
+    /// source (design D3). Read paths return `Result`: a DB failure is never
+    /// a silently empty replay.
+    pub async fn load_updates(&self) -> Result<Vec<LoroUpdate>, StoreError> {
+        let rows = sqlx::query("SELECT seq, payload FROM loro_update ORDER BY seq")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(LoroUpdate {
+                    seq: row.try_get("seq")?,
+                    payload: row.try_get("payload")?,
+                })
+            })
+            .collect()
     }
 
     /// Retrieve one block; an unknown id is `Ok(None)`, a store failure is
@@ -200,6 +247,32 @@ impl BlockStore {
             Err(overflow) => overflow.commit_overflow_increment().to_string(),
         }
     }
+}
+
+/// Insert one prepared block on an open transaction. The FK violation on an
+/// unknown parent arrives from the insert itself — no pre-check, no TOCTOU
+/// (design D7).
+async fn insert_block<'x, E>(tx: &'x mut E, block: &Block) -> Result<(), StoreError>
+where
+    &'x mut E: sqlx::Executor<'x, Database = sqlx::Sqlite>,
+{
+    let inserted = sqlx::query(
+        "INSERT INTO block (id, parent_id, kind, payload, created) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&block.id)
+    .bind(&block.parent_id)
+    .bind(block.kind.as_str())
+    .bind(&block.payload)
+    .bind(block.created)
+    .execute(tx)
+    .await;
+    if let Err(e) = inserted {
+        if matches!(&e, sqlx::Error::Database(d) if d.is_foreign_key_violation()) {
+            return Err(StoreError::UnknownParent);
+        }
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 fn row_to_block(row: &sqlx::sqlite::SqliteRow) -> Result<Block, StoreError> {

@@ -71,11 +71,24 @@ pub struct DatabaseSettings {
     pub url: String,
 }
 
+/// Compiled default for `[server]` — walking-skeleton spec (settings delta).
+/// Loopback on purpose: the server never exposes itself publicly unless the
+/// operator says so.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8765";
+
+/// No `Default` impl (same discipline as `DatabaseSettings`): construction
+/// goes through `resolve()` so the value is always the validated one.
+#[derive(Debug)]
+pub struct ServerSettings {
+    pub listen: String,
+}
+
 #[derive(Debug)]
 pub struct Settings {
     pub llm: LlmSettings,
     pub log: LogSettings,
     pub database: DatabaseSettings,
+    pub server: ServerSettings,
 }
 
 /// All violations found in one resolution pass. Messages are synthesized
@@ -193,6 +206,17 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
                 d.rest
                     .keys()
                     .map(|k| format!("unrecognized settings key: database.{k}"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
+    unknown.extend(
+        raw.server
+            .as_ref()
+            .map(|s| {
+                s.rest
+                    .keys()
+                    .map(|k| format!("unrecognized settings key: server.{k}"))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default(),
@@ -376,6 +400,28 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
         },
     };
 
+    // [server] — walking-skeleton settings delta. Hand-rolled host:port rule
+    // (NOT SocketAddr parse): the spec's "host-port pair" admits named hosts
+    // (`localhost:9000`), which SocketAddr would reject. The rule is purely
+    // syntactic and echo-free: DNS resolution of a named host is bind-time
+    // work (group 6), the resolution-time contract is the shape.
+    let rawsrv = raw.server.unwrap_or_default();
+    let listen = match rawsrv.listen.as_ref().map(value_as_string) {
+        Some(Err(_)) => {
+            violations.push(format!("{display}: server.listen: expected a string"));
+            DEFAULT_LISTEN.to_string()
+        }
+        Some(Ok(s)) => {
+            if s.trim().is_empty() {
+                violations.push(format!("{display}: server.listen: must not be empty"));
+            } else if let Some(why) = listen_shape(&s) {
+                violations.push(format!("{display}: server.listen: {why}"));
+            }
+            s
+        }
+        None => DEFAULT_LISTEN.to_string(),
+    };
+
     if !violations.is_empty() {
         return Err(SettingsError { violations });
     }
@@ -388,7 +434,56 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
             keep,
         },
         database: DatabaseSettings { url: database_url },
+        server: ServerSettings { listen },
     })
+}
+
+/// Shape-validate `server.listen`, returning a violation message on
+/// rejection. Grammar: `host ":" port`, host either a bracketed IPv6
+/// literal (`[::1]` — brackets required, the unbracketed form is ambiguous
+/// against the port separator and fails) or a hostname-safe token
+/// (letters/digits/`-`/`.`, no whitespace, control chars, or other
+/// punctuation); port a u16. Port `0` is its own message: it parses, but
+/// means "any free port" and would silently break the fixed-port pairing
+/// the client bundle assumes. Messages never echo the value.
+fn listen_shape(s: &str) -> Option<String> {
+    let bad = || "expected a host:port pair (e.g. \"127.0.0.1:8765\")".to_string();
+    // The port separator is the LAST colon; a host containing colons must
+    // arrive bracketed, so an unbracketed IPv6 splits into a host that is
+    // not hostname-safe and fails below.
+    let Some((host, port)) = s.rsplit_once(':') else {
+        return Some(bad());
+    };
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some(bad());
+    }
+    let host_ok = if let Some(inner) = host.strip_prefix('[') {
+        match inner.strip_suffix(']') {
+            Some(inner) => inner.parse::<std::net::Ipv6Addr>().is_ok(),
+            None => false,
+        }
+    } else {
+        !host.contains(':')
+            && !host.starts_with('-')
+            && !host.ends_with('-')
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    };
+    if !host_ok {
+        return Some(bad());
+    }
+    // Digits-only gate before parse::<u16>: Rust's integer parse accepts a
+    // leading `+`, and "+8765" would then bind-fail at startup instead of
+    // failing the contract here.
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(bad());
+    }
+    match port.parse::<u16>() {
+        Ok(0) => Some("port must not be 0".to_string()),
+        Ok(_) => None,
+        Err(_) => Some(bad()),
+    }
 }
 
 fn value_as_string(v: &toml::Value) -> Result<String, ()> {
@@ -573,9 +668,7 @@ fn absolutize(cwd: &Path, part: &str) -> Result<(String, PathBuf), String> {
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
-    let abs_str = abs
-        .to_str()
-        .ok_or("the resolved path is not valid UTF-8")?;
+    let abs_str = abs.to_str().ok_or("the resolved path is not valid UTF-8")?;
     check_literal_path(abs_str)?;
     Ok((format!("sqlite://{abs_str}"), abs))
 }
@@ -593,6 +686,16 @@ struct RawFile {
     llm: Option<RawLlm>,
     log: Option<RawLog>,
     database: Option<RawDatabase>,
+    server: Option<RawServer>,
+    #[serde(flatten)]
+    rest: HashMap<String, toml::Value>,
+}
+
+/// Deliberately NOT `Debug` (same reason as `RawLlm`).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawServer {
+    listen: Option<toml::Value>,
     #[serde(flatten)]
     rest: HashMap<String, toml::Value>,
 }
@@ -720,6 +823,9 @@ mod tests {
             log: LogSettings::default(),
             database: DatabaseSettings {
                 url: "sqlite:///test/dev.db".into(),
+            },
+            server: ServerSettings {
+                listen: DEFAULT_LISTEN.into(),
             },
         };
         let dbg = format!("{settings:?}");
@@ -1131,6 +1237,9 @@ mod tests {
         // keys commented, so resolution lands on the compiled default
         // absolutized against the (here: root) resolution cwd.
         assert_eq!(s.database.url, "sqlite:///dev.db");
+        // walking-skeleton 2.3: same for the [server] section — present,
+        // keys commented, default listen.
+        assert_eq!(s.server.listen, DEFAULT_LISTEN);
     }
 
     // ---- [database] (server-block-store) ----
@@ -1209,7 +1318,10 @@ mod tests {
     fn database_url_one_slash_typo_names_the_real_mistake() {
         // `sqlite:/path` uses the one supported scheme: the error must point
         // at the missing slash, not the wrong fix of an unsupported scheme.
-        let dir = with_config("db-oneslash", "[database]\nurl = \"sqlite:/tmp/SENTINEL-DB.db\"\n");
+        let dir = with_config(
+            "db-oneslash",
+            "[database]\nurl = \"sqlite:/tmp/SENTINEL-DB.db\"\n",
+        );
         let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
         let msg = e.to_string();
         assert!(msg.contains("database.url"), "{msg}");
@@ -1315,10 +1427,8 @@ mod tests {
         // can introduce a substitution character. Default and supplied
         // values are both anchored against it.
         for (name, ch) in [("pct", '%'), ("que", '?'), ("frag", '#')] {
-            let dir = std::env::temp_dir().join(format!(
-                "volhv-db-cwd-{name}{ch}-{}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("volhv-db-cwd-{name}{ch}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
@@ -1354,7 +1464,10 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         std::fs::write(
             dir.join("volhv.toml"),
-            format!("[database]\nurl = \"sqlite://{}/dev.db\"\n", locked.display()),
+            format!(
+                "[database]\nurl = \"sqlite://{}/dev.db\"\n",
+                locked.display()
+            ),
         )
         .unwrap();
         let outcome = resolve_at(&dir, FileSelection::Default);
@@ -1409,6 +1522,151 @@ mod tests {
         }
         assert!(msg.contains("postgres"), "{msg}");
         assert!(!msg.contains("SENTINEL-DB"), "{msg}");
+        assert_eq!(e.violations.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- [server] (walking-skeleton) ----
+
+    #[test]
+    fn server_absent_yields_default_listen() {
+        // Spec scenario "Absent section keeps the loopback default".
+        let dir = fixture_dir("srv-absent");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.server.listen, "127.0.0.1:8765");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_file_value_passes_through() {
+        // Spec scenario "File overrides the listen default".
+        let dir = with_config("srv-file", "[server]\nlisten = \"127.0.0.1:9000\"\n");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.server.listen, "127.0.0.1:9000");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listen_non_string_fails_without_echoing() {
+        // Spec scenario "Non-string listen rejected": names the key, says
+        // "expected a string", the offending value never appears.
+        let dir = with_config("srv-type", "[server]\nlisten = 8765\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("server.listen: expected a string"), "{msg}");
+        assert!(!msg.contains("8765"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listen_empty_or_whitespace_fails() {
+        for blank in ["", "   ", "\t"] {
+            let dir = with_config(
+                &format!("srv-blank-{:?}", blank),
+                &format!("[server]\nlisten = \"{blank}\"\n"),
+            );
+            let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains("server.listen"), "{blank:?}: {msg}");
+            assert!(msg.contains("must not be empty"), "{blank:?}: {msg}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn listen_unparsable_fails_without_echoing() {
+        // Spec scenario "Garbage listen rejected" plus the shape corners:
+        // bad port, empty/illegal host, unbracketed IPv6 (ambiguous against
+        // the port separator), non-numeric port. The sentinel host must not
+        // appear in any message.
+        for bad in [
+            "localhost:87x",
+            "sen-tinel.test:87x",
+            "127.0.0.1:99999",
+            ":8765",
+            "127.0.0.1",
+            "::1:8765",
+            "[::1]",
+            "[::1:8765",
+            "bad host:8765",
+            " 127.0.0.1:8765",
+        ] {
+            let dir = with_config(
+                &format!("srv-bad-{}", bad.len()),
+                &format!("[server]\nlisten = \"{bad}\"\n"),
+            );
+            let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains("server.listen"), "{bad:?}: {msg}");
+            assert!(!msg.contains("sen-tinel"), "{bad:?}: {msg}");
+            assert!(!msg.contains("99999"), "{bad:?}: {msg}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn listen_port_zero_fails() {
+        // Spec scenario "Port zero rejected": it parses, but means "any free
+        // port" — separate message.
+        let dir = with_config("srv-zero", "[server]\nlisten = \"127.0.0.1:0\"\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("server.listen"), "{msg}");
+        assert!(msg.contains("port must not be 0"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn named_hosts_and_ip_forms_resolve() {
+        // The spec's "host-port pair" admits names (bind-time resolution is
+        // group 6's job) and both IP families; bracketed IPv6 is the literal.
+        for good in [
+            "localhost:9000",
+            "0.0.0.0:1",
+            "[::1]:80",
+            "[0:0:0:0:0:0:0:1]:8765",
+            "example.internal:8765",
+        ] {
+            let dir = with_config(
+                &format!("srv-good-{}", good.len()),
+                &format!("[server]\nlisten = \"{good}\"\n"),
+            );
+            let s = resolve_at(&dir, FileSelection::Default).unwrap_or_else(|e| {
+                panic!("{good:?} must resolve: {e}");
+            });
+            assert_eq!(s.server.listen, *good);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn unknown_key_in_server_names_the_dotted_path() {
+        // The rest-scan extension (mirror of the database task): `server.<bogus>`
+        // fails startup naming the dotted path, value never echoed.
+        let dir = with_config("srv-typo", "[server]\nlistin = \"SENTINEL-SL\"\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("unrecognized settings key: server.listin"),
+            "{msg}"
+        );
+        assert!(!msg.contains("SENTINEL-SL"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_violations_batch_with_the_rest() {
+        // Fail-fast discipline: the listen violation joins the existing
+        // batch, everything reported in one pass.
+        let dir = with_config(
+            "srv-batch",
+            "[llm]\nurl = \"nope\"\n[server]\nlisten = 8765\nbogus = 1\n",
+        );
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        for needle in ["llm.url", "server.listen", "server.bogus"] {
+            assert!(msg.contains(needle), "{needle} missing from: {msg}");
+        }
         assert_eq!(e.violations.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }

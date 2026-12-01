@@ -10,6 +10,7 @@
 //! (`volhv=debug`).
 
 pub mod commands;
+pub mod doc;
 pub mod logging;
 pub mod settings;
 pub mod store;

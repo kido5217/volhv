@@ -34,3 +34,12 @@ key = "sk-placeholder"
 # time. The file (and WAL sidecars) are created next to it on first open.
 # Default: "sqlite://./dev.db"
 #url = "sqlite://./dev.db"
+
+# Server (all optional — this section may be deleted entirely).
+[server]
+# Bind address for the HTTP/WebSocket server, as a host:port pair (named
+# hosts accepted; IPv6 literals need brackets, e.g. "[::1]:8765"; port 0
+# is rejected). Loopback default: the server never exposes itself publicly
+# unless you say so.
+# Default: "127.0.0.1:8765"
+#listen = "127.0.0.1:8765"
