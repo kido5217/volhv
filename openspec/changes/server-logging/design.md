@@ -10,7 +10,7 @@ Rejected: `log` + `env_logger`/`fern`/`flexi_logger` (wrong side of the 2026 div
 
 One registry, one filter, per-layer writers (the documented composition): stderr layer in `full` format with ANSI **only when stderr is a terminal and no non-empty `NO_COLOR` is set** (empty `NO_COLOR` does not suppress, per NO_COLOR.org) — ANSI is not auto-stripped per writer, so the file layer explicitly disables it (`with_ansi(false)`). File layer uses `compact` format: one line per event, grep- and `tail`-friendly. Structured context uses tracing fields, which the human formatter renders inline (`request{method=GET}` style) — the official middle ground between prose and JSON.
 
-Rejected: JSON layer (explicit non-goal for this change — no pipeline to consume it); `pretty` (multi-line columnar output is pleasant on a terminal, hostile in a file). Timestamps: the fmt default timer (UTC) — stable for grepping, clock-drift-free; revisit only if the operator asks for wall-clock.
+Rejected: JSON layer (explicit non-goal for this change — no pipeline to consume it); `pretty` (multi-line columnar output is pleasant on a terminal, hostile in a file). Timestamps: the fmt default timer (UTC) — stable for grepping, clock-drift-free; revisit only if the operator asks for local time.
 
 ## D3 — Directive sourcing: settings as base, `RUST_LOG` as hatch
 
