@@ -65,9 +65,12 @@ pub struct Settings {
     pub log: LogSettings,
 }
 
-/// All violations found in one resolution pass. Messages are fully
-/// synthesized by this module — no library error Display is embedded —
-/// so no message can echo configured secret values (spec req 4).
+/// All violations found in one resolution pass. Messages are synthesized
+/// by this module; the only library Displays ever embedded are plain OS
+/// io errors (e.g. `create_dir_all`'s), which cannot carry configured
+/// values or file contents. Library parse errors are never embedded —
+/// they quote source — so no message can echo configured secret values
+/// (spec req 4).
 #[derive(Debug)]
 pub struct SettingsError {
     pub violations: Vec<String>,
@@ -219,11 +222,18 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
             DEFAULT_LOG_DIRECTIVE.to_string()
         }
         Some(Ok(s)) => {
-            // Multi-directive form required (design D3); construction now
-            // means construction at init cannot fail for this value.
-            // Blank (empty or comma-only) fails although EnvFilter parses
-            // it to an accept-nothing filter: "left blank" must not mean
-            // "go dark" — same rule the env hatch applies to RUST_LOG.
+            // Normalize first (design D3): padded segments would pass the
+            // blank rule yet slice into a nonsense target directive in the
+            // crate's parser — silently dark. Store and validate the ONE
+            // canonical string, so validated == constructed at init.
+            let s = crate::logging::canonical_directive(&s);
+            // Multi-directive form required; construction at init cannot
+            // fail for this value. After canonicalization a blank input is
+            // exactly `""` — which `try_new` parses into a valid
+            // accept-nothing filter, so it must be rejected separately:
+            // "left blank" must not mean "go dark" — same rule the env
+            // hatch applies to RUST_LOG (whitespace-only raw forms would
+            // fail the parse instead; caught here before it).
             if crate::logging::all_segments_blank(&s) {
                 violations.push(format!("{display}: log.directive: must not be empty"));
             } else if tracing_subscriber::filter::EnvFilter::try_new(&s).is_err() {
@@ -725,6 +735,26 @@ mod tests {
             "[log]\ndirective = \"volhv=debug,tower_http=debug\"\n",
         );
         assert!(resolve_at(&dir, FileSelection::Default).is_ok());
+    }
+
+    #[test]
+    fn padded_directive_resolves_to_canonical_form() {
+        // Round-6 F1: a padded segment must never reach the filter as a
+        // silent accept-nothing target. The stored value IS the canonical
+        // string (validated == constructed).
+        let dir = with_config(
+            "log-padded",
+            "[log]\ndirective = \" info , volhv=debug \"\n",
+        );
+        let s = resolve_at(&dir, FileSelection::Default).expect("padded is valid");
+        assert_eq!(s.log.directive, "info,volhv=debug");
+        let dir = with_config("log-padded-single", "[log]\ndirective = \"info \"\n");
+        let s = resolve_at(&dir, FileSelection::Default).expect("padded is valid");
+        assert_eq!(s.log.directive, "info");
+        // Round-7 F1: interior padding around `=` normalizes too.
+        let dir = with_config("log-padded-eq", "[log]\ndirective = \"volhv =debug\"\n");
+        let s = resolve_at(&dir, FileSelection::Default).expect("padded is valid");
+        assert_eq!(s.log.directive, "volhv=debug");
     }
 
     #[test]

@@ -76,6 +76,25 @@ When the environment variable `RUST_LOG` is present, non-blank, and valid it SHA
 - **WHEN** `RUST_LOG` is set to an empty string and the config sets a valid directive
 - **THEN** the configured directive governs and startup succeeds
 
+### Requirement: Whitespace padding never changes directive meaning
+Directive input from either entrance — the resolved config value and `RUST_LOG` — SHALL be normalized before parsing: each comma-separated segment and each side of its `=` is trimmed (bracketed field/span segments pass through untouched) and empty segments dropped; the normalized form is what is stored and what the filter is built from. A padded directive SHALL behave exactly like the same directive unpadded — padding SHALL never produce an accept-nothing filter that silences all diagnostics.
+
+#### Scenario: Padded config directive behaves like the unpadded one
+- **WHEN** the config file sets `log.directive = "info "`
+- **THEN** resolution stores `info`, startup succeeds, and info-level diagnostics are audible
+
+#### Scenario: Padded separator behaves like the unpadded one
+- **WHEN** the config file sets `log.directive = "volhv =debug"`
+- **THEN** resolution stores `volhv=debug` and debug events for `volhv` are audible (never a dark target filter matching `"volhv "`)
+
+#### Scenario: Padded multi-directive form works as written
+- **WHEN** the config file sets `log.directive = "info , volhv=debug"`
+- **THEN** resolution succeeds and the effective filter equals that of `"info,volhv=debug"`
+
+#### Scenario: Padded environment override carries the unpadded meaning
+- **WHEN** the config sets a `warn` directive and `RUST_LOG` is `" info"`
+- **THEN** info-level diagnostics are audible (the override governs, not a silent no-op filter)
+
 ### Requirement: Crashes are recorded in the same diagnostics stream
 Once diagnostics are initialized, a thread panic SHALL be recorded as an error-level diagnostic containing the panic message and the diagnostic context active at the panic point, reaching all configured destinations, before the process continues with the standard default panic behavior (stderr message, `RUST_BACKTRACE` respected). Panics before initialization follow the default behavior only, with no log-file obligation.
 

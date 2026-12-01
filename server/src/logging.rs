@@ -38,9 +38,12 @@ pub(crate) fn all_segments_blank(s: &str) -> bool {
 
 /// Whether `RUST_LOG` should take the override arm. A present-but-blank
 /// value (empty or comma-only) is treated as ABSENT: `EnvFilter` parses
-/// it to a valid accept-nothing filter, and "variable set to nothing"
-/// must not mean "the server goes dark" — the same rule round 1
-/// established for the config side (review round 3 F1/F2).
+/// exactly-empty forms into a valid accept-nothing filter, and
+/// "variable set to nothing" must not mean "the server goes dark" — the
+/// same rule round 1 established for the config side (review round 3
+/// F1/F2). Whitespace-only forms would instead FAIL to parse (their
+/// segments scan to the parse's Err arm); either way, blank is caught
+/// here before the parser is consulted.
 fn should_use_env(raw: Option<&std::ffi::OsStr>) -> bool {
     raw.is_some_and(|v| !all_segments_blank(&v.to_string_lossy()))
 }
@@ -58,10 +61,51 @@ fn select_filter<E>(from_env: Option<Result<EnvFilter, E>>, directive: &str) -> 
     }
 }
 
+/// Trim each comma-separated segment so padded forms (`"info "`,
+/// `"info, volhv=debug"`) mean what they look like — INCLUDING interior
+/// padding around `=` (`"volhv =debug"`), which reaches the same
+/// untrimmed slice: target `"volhv "` can never prefix-match, dark.
+/// Without this, the crate's `Directive::parse` iterates trimmed
+/// segments but slices the UNTRIMMED string, and `"info "` silently
+/// parses as a target filter matching nothing — total darkness that
+/// validation cannot see. Empty segments drop; a fully-blank input
+/// yields `""`. Bracketed segments (field/span syntax, where whitespace
+/// inside quotes is legitimate data) pass through untouched.
+pub(crate) fn canonical_directive(s: &str) -> String {
+    s.split(',')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| {
+            if seg.contains('[') {
+                seg.to_string()
+            } else if let Some((target, level)) = seg.split_once('=') {
+                format!("{}={}", target.trim(), level.trim())
+            } else {
+                seg.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The env arm, as `select_filter` input: `None` when absent or blank
+/// (blank = absent), `Some(Err(()))` when unusable (non-UTF-8 or
+/// invalid — fall back per spec), `Some(Ok)` for a wholesale override.
+/// Input is normalized with the same `canonical_directive` the settings
+/// layer applies, so `RUST_LOG=" info"` behaves like `"info"`, never
+/// like the accept-nothing slice artifact.
+fn build_env_override(raw: Option<std::ffi::OsString>) -> Option<Result<EnvFilter, ()>> {
+    let raw = raw.filter(|v| should_use_env(Some(v)))?;
+    Some(
+        raw.to_str()
+            .map(|s| EnvFilter::try_new(canonical_directive(s)).map_err(|_| ()))
+            .unwrap_or(Err(())),
+    )
+}
+
 fn build_filter(settings: &Settings) -> EnvFilter {
     select_filter(
-        should_use_env(std::env::var_os("RUST_LOG").as_deref())
-            .then(EnvFilter::try_from_default_env),
+        build_env_override(std::env::var_os("RUST_LOG")),
         &settings.log.directive,
     )
 }
@@ -319,6 +363,99 @@ mod tests {
         for real in ["info", "volhv=debug", "info,"] {
             assert!(should_use_env(Some(OsStr::new(real))), "{real:?}");
         }
+    }
+
+    #[test]
+    fn canonical_directive_trims_and_drops_empty_segments() {
+        assert_eq!(canonical_directive("info "), "info");
+        assert_eq!(canonical_directive(" info "), "info");
+        assert_eq!(
+            canonical_directive("info , volhv=debug"),
+            "info,volhv=debug"
+        );
+        assert_eq!(canonical_directive("info,,debug"), "info,debug");
+        assert_eq!(canonical_directive("info,"), "info");
+        assert_eq!(canonical_directive(" , "), "");
+        // Round-7 F1: INTERIOR padding around `=` reaches the same
+        // untrimmed slice (target "volhv " matches nothing, dark).
+        assert_eq!(canonical_directive("volhv =debug"), "volhv=debug");
+        assert_eq!(canonical_directive("volhv= debug"), "volhv=debug");
+        assert_eq!(canonical_directive("volhv\t= debug "), "volhv=debug");
+        // Bracketed segments (field/span syntax) may hold legitimate
+        // whitespace inside quotes — untouched beyond edge trim.
+        let bracketed = "svc[mod{file=\"a b\"}]=trace";
+        assert_eq!(canonical_directive(bracketed), bracketed);
+    }
+
+    #[test]
+    fn interior_padded_env_override_governs_with_unpadded_meaning() {
+        // Round-7 F1: "volhv =debug" validates in the crate (target
+        // "volhv " + level debug) yet matches nothing. Full entrance
+        // must normalize it. Falsifier: removing the split_once('=')
+        // branch leaves the dark target filter; env-arm removal lets
+        // configured "warn" mute the debug event.
+        let buf = SharedBuffer::default();
+        let dispatcher = Registry::default()
+            .with(select_filter(
+                build_env_override(Some(std::ffi::OsString::from(" volhv =debug "))),
+                "warn",
+            ))
+            .with({
+                let b = buf.clone();
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || b.clone())
+            });
+        tracing::subscriber::with_default(dispatcher, || {
+            tracing::debug!(target: "volhv", "interior-padding-visible");
+        });
+        assert!(buf.contents().contains("interior-padding-visible"));
+    }
+
+    #[test]
+    fn padded_env_override_governs_with_unpadded_meaning() {
+        // Round-6 F1: the crate parses " info" as a nonsense target
+        // filter (silently dark). Full env entrance — build_env_override
+        // then select_filter, not a hand-built filter — must override
+        // with the unpadded meaning. Falsifiers: dropping canonicalizing
+        // yields the dark filter (assertion fails); dropping the env arm
+        // lets configured "warn" mute the info event.
+        let buf = SharedBuffer::default();
+        let dispatcher = Registry::default()
+            .with(select_filter(
+                build_env_override(Some(std::ffi::OsString::from(" info "))),
+                "warn", // configured: would mute the info witness
+            ))
+            .with({
+                let b = buf.clone();
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || b.clone())
+            });
+        tracing::subscriber::with_default(dispatcher, || {
+            tracing::info!(target: "volhv", "padded-env-visible");
+        });
+        assert!(buf.contents().contains("padded-env-visible"));
+    }
+
+    #[test]
+    fn build_env_override_arms() {
+        use std::ffi::OsString;
+        assert!(build_env_override(None).is_none());
+        assert!(build_env_override(Some(OsString::from(" , "))).is_none()); // blank = absent
+        let invalid = build_env_override(Some(OsString::from("volhv=verbose")));
+        assert!(matches!(invalid, Some(Err(()))), "invalid must fall back");
+        // Non-UTF-8 must fall back, never panic.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bogus = build_env_override(Some(OsString::from_vec(vec![0xFF, 0xFE])));
+            assert!(matches!(bogus, Some(Err(()))));
+        }
+        assert!(matches!(
+            build_env_override(Some(OsString::from(" info , volhv=debug "))),
+            Some(Ok(_))
+        ));
     }
 
     #[test]
