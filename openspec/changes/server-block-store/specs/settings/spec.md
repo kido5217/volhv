@@ -7,7 +7,7 @@ The settings schema SHALL define a `[database]` section with a `url` key carryin
 
 #### Scenario: Absent section falls back to default
 - **WHEN** no `[database]` section appears in any source
-- **THEN** resolution succeeds and the database url is the compiled default (this change introduces no display surface for it)
+- **THEN** resolution succeeds and the database url is the compiled default's location absolutized against the resolve-time working directory, `sqlite:///<cwd>/dev.db` (this change introduces no display surface for it)
 
 #### Scenario: Relative supplied path is absolutized
 - **WHEN** the config file sets `database.url = "sqlite://./dev.db"`
@@ -37,11 +37,23 @@ At resolution time the server SHALL reject a `database.url` that is not a string
 - **THEN** startup fails with an error naming `database.url` and stating it expected a string
 
 ### Requirement: Database path is a literal path
-The `database.url` value after the scheme prefix SHALL be treated as a literal filesystem path and never URL-parsed; whitespace inside the path SHALL be accepted.
+The `database.url` path part SHALL be treated as a literal filesystem path: it SHALL be rejected when it contains `?`, `#`, `%`, or a path part equal to `:memory:`, so no accepted value can be reinterpreted by URL-style parsing at open time; whitespace inside the path SHALL be accepted.
 
 #### Scenario: Interior whitespace accepted
-- **WHEN** the config file sets `database.url = "sqlite:///home/me/My Projects/dev.db"`
+- **WHEN** the config file sets `database.url` to `sqlite://` followed by a writable fixture path containing a space (e.g. `<tempdir>/My Projects/dev.db`)
 - **THEN** resolution succeeds and the location is that path
+
+#### Scenario: Query marker rejected
+- **WHEN** the config file sets `database.url = "sqlite:///home/me/dev.db?mode=ro"`
+- **THEN** startup fails with an error naming `database.url` without echoing the value's remainder
+
+#### Scenario: Percent and fragment characters rejected
+- **WHEN** the config file sets a `database.url` whose path part contains `%` or `#`
+- **THEN** startup fails with an error naming `database.url`
+
+#### Scenario: In-memory path part rejected
+- **WHEN** the config file sets `database.url = "sqlite://:memory:"`
+- **THEN** startup fails with an error naming `database.url`
 
 ### Requirement: Unsupported-scheme errors echo the scheme token only
 An unsupported scheme in `database.url` SHALL produce an error naming `database.url` and quoting only the scheme token, never any other part of the value; no database-key error SHALL print file contents or secret values.
@@ -59,4 +71,4 @@ When the config file supplies `database.url`, the server SHALL additionally requ
 
 #### Scenario: Read-only working directory with no config resolves
 - **WHEN** the server resolves settings with no `[database]` section in any source and the working directory is not writable
-- **THEN** resolution succeeds and the database url is the compiled default
+- **THEN** resolution succeeds and the database url is the compiled default's location absolutized against the resolve-time working directory
