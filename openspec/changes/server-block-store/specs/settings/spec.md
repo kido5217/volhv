@@ -18,7 +18,7 @@ At resolution time the server SHALL reject a `database.url` that is empty — in
 
 #### Scenario: Unsupported scheme names the key
 - **WHEN** the config file sets `database.url = "postgres://h/db"`
-- **THEN** startup fails with an error naming `database.url` and stating the unsupported scheme
+- **THEN** startup fails with an error naming `database.url` and stating the scheme name only, without echoing the rest of the value
 
 #### Scenario: Empty url rejected
 - **WHEN** the config file sets `database.url = ""`
