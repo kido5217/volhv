@@ -1,0 +1,108 @@
+:root {
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  color-scheme: dark;
+  background: #101418;
+  color: #dfe6ec;
+}
+body {
+  margin: 0 auto;
+  max-width: 42rem;
+  padding: 1rem;
+}
+header {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+}
+h1 {
+  font-size: 1.2rem;
+  margin: 0;
+}
+#crdt-version {
+  opacity: 0.5;
+  font-size: 0.75rem;
+}
+.banner {
+  background: #7a2020;
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+  margin: 0.5rem 0;
+}
+.hidden {
+  display: none;
+}
+main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin: 1rem 0;
+}
+.block {
+  border: 1px solid #2a333d;
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  position: relative;
+}
+.block .kind {
+  font-size: 0.65rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  opacity: 0.6;
+}
+.block p {
+  margin: 0.25rem 0 0;
+  white-space: pre-wrap;
+}
+.block.prompt {
+  border-left: 3px solid #3d7bd9;
+}
+.block.response {
+  border-left: 3px solid #3dd98a;
+}
+.block.live {
+  border-left: 3px solid #d9b03d;
+  opacity: 0.85;
+}
+.block.failed {
+  border-left: 3px solid #d94f3d;
+  opacity: 0.9;
+}
+.pulse {
+  position: absolute;
+  top: 0.6rem;
+  right: 0.75rem;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #d9b03d;
+  animation: pulse 1s infinite alternate;
+}
+@keyframes pulse {
+  to {
+    opacity: 0.2;
+  }
+}
+form {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+input {
+  flex: 1;
+  background: #1a2129;
+  color: inherit;
+  border: 1px solid #2a333d;
+  border-radius: 6px;
+  padding: 0.5rem 0.75rem;
+}
+button {
+  background: #3d7bd9;
+  border: 0;
+  border-radius: 6px;
+  color: white;
+  padding: 0.5rem 1rem;
+}
+#form-status {
+  font-size: 0.8rem;
+  color: #d9b03d;
+}

@@ -1,0 +1,236 @@
+//! Client sync module — the single data-access seam between the page and
+//! the volhv server (walking-skeleton design D6). Owns the Loro doc, the
+//! EphemeralStore, the WS relay, and the block read surface. The page only
+//! consumes this module; it never touches fetch/WebSocket/Loro directly.
+
+import { EphemeralStore, LoroDoc } from "loro-crdt";
+
+/** Baked at build time from package.json (vite.config define). */
+declare const __LORO_VERSION__: string;
+export const LORO_VERSION: string = __LORO_VERSION__;
+
+/** D6 frame tags. */
+export const TAG_HELLO = 0x01;
+export const TAG_UPDATE = 0x02;
+export const TAG_EPHEMERAL = 0x03;
+export const TAG_ERR = 0x04;
+export const ERR_VERSION_MISMATCH = 1;
+export const ERR_PROTOCOL = 2;
+export const ERR_TURN_FAILURE = 3;
+
+export interface Block {
+  id: string;
+  parent: string | null;
+  kind: string;
+  payload: { text?: string } & Record<string, unknown>;
+  created: number;
+}
+
+export interface Deps {
+  fetch: typeof fetch;
+  WebSocket: (url: string) => WebSocket;
+}
+
+export interface SyncHandlers {
+  /** Any visible state changed (new frame applied) — re-render. */
+  onChange: () => void;
+  /** Code 1: server rejects our CRDT version — stale build banner. */
+  onStaleClient: (serverReason: string) => void;
+  /** Code 3: the named prompt's turn died — failed state for that card. */
+  onTurnFailure: (promptId: string) => void;
+}
+
+/** D6 hello payload: u8 ver_len + UTF-8 version + u32be vv_len + vv bytes. */
+export function encodeHello(version: string, vv: Uint8Array): Uint8Array {
+  const ver = new TextEncoder().encode(version);
+  if (ver.length > 255) throw new Error("version string too long");
+  const out = new Uint8Array(1 + ver.length + 4 + vv.length);
+  out[0] = ver.length;
+  out.set(ver, 1);
+  const vvLen = vv.length;
+  out[1 + ver.length] = (vvLen >>> 24) & 0xff;
+  out[1 + ver.length + 1] = (vvLen >>> 16) & 0xff;
+  out[1 + ver.length + 2] = (vvLen >>> 8) & 0xff;
+  out[1 + ver.length + 3] = vvLen & 0xff;
+  out.set(vv, 1 + ver.length + 4);
+  return out;
+}
+
+export interface Frame {
+  tag: number;
+  body: Uint8Array;
+}
+
+/** Split one binary WS message into (tag, body). */
+export function decodeFrame(data: ArrayBuffer): Frame {
+  const bytes = new Uint8Array(data);
+  if (bytes.length === 0) return { tag: -1, body: new Uint8Array() };
+  return { tag: bytes[0], body: bytes.subarray(1) };
+}
+
+/** Decode an err frame body: u8 code + UTF-8 reason. */
+export function decodeErr(body: Uint8Array): { code: number; reason: string } {
+  return {
+    code: body[0] ?? 0,
+    reason: new TextDecoder().decode(body.subarray(1)),
+  };
+}
+
+/** The ephemeral wire key for an in-flight turn (server naming D6). */
+export const turnKey = (promptId: string) => `turn:${promptId}`;
+export const turnPromptId = (key: string) => key.slice("turn:".length);
+
+export type SubmitResult =
+  | { ok: true; id: string }
+  | { ok: false; kind: "busy" | "invalid" | "unknown-parent" | "error"; detail: string };
+
+export class SyncClient {
+  readonly doc = new LoroDoc();
+  // 60 s TTL matches the server's turn keys (design D2).
+  readonly eph = new EphemeralStore(60_000);
+  readonly blocks = new Map<string, Block>();
+  /** Prompt ids whose turn died with a code-3 notification. */
+  readonly failedTurns = new Set<string>();
+  private ws: WebSocket | null = null;
+  private order: string[] = [];
+
+  constructor(
+    private deps: Deps,
+    private handlers: SyncHandlers,
+    private url = sameOriginWsUrl(),
+  ) {}
+
+  /** Committed trunk order straight from Loro (the placement opinion). */
+  committedOrder(): string[] {
+    return [...this.order];
+  }
+
+  /** Cumulative text streamed so far for an in-flight prompt, if any. */
+  turnText(promptId: string): string | undefined {
+    const value = this.eph.get(turnKey(promptId)) as string | undefined;
+    return typeof value === "string" ? value : undefined;
+  }
+
+  /** All in-flight turn ids currently growing on the ephemeral channel. */
+  activeTurns(): string[] {
+    return this.eph
+      .keys()
+      .filter((k) => k.startsWith("turn:"))
+      .map(turnPromptId);
+  }
+
+  /** Connect, version-gated handshake, then keep the state converged. */
+  start(): void {
+    const ws = this.deps.WebSocket(this.url);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      const vv = this.doc.frontiersToVV(this.doc.frontiers());
+      const payload = encodeHello(LORO_VERSION, vv.encode());
+      const hello = new Uint8Array(1 + payload.length);
+      hello[0] = TAG_HELLO;
+      hello.set(payload, 1);
+      ws.send(hello);
+    };
+    ws.onmessage = (ev) => this.onFrame(ev.data as ArrayBuffer);
+    ws.onclose = () => {
+      this.ws = null;
+      // Skeleton-grade reconnect: retry shortly (replicas are disposable).
+      setTimeout(() => this.start(), 500);
+    };
+    this.ws = ws;
+  }
+
+  private onFrame(data: ArrayBuffer): void {
+    const { tag, body } = decodeFrame(data);
+    switch (tag) {
+      case TAG_UPDATE:
+        this.doc.import(body.slice());
+        this.refreshOrder();
+        this.handlers.onChange();
+        break;
+      case TAG_EPHEMERAL:
+        this.eph.apply(body.slice());
+        this.handlers.onChange();
+        break;
+      case TAG_ERR: {
+        const err = decodeErr(body);
+        if (err.code === ERR_VERSION_MISMATCH) {
+          // Do not reconnect into the same wall: the build is stale.
+          if (this.ws) this.ws.onclose = null;
+          this.ws?.close();
+          this.ws = null;
+          this.handlers.onStaleClient(err.reason);
+        } else if (err.code === ERR_TURN_FAILURE) {
+          this.failedTurns.add(err.reason);
+          this.eph.delete(turnKey(err.reason));
+          this.handlers.onTurnFailure(err.reason);
+        }
+        // Code 2 (protocol) targets a misbehaving connection; the server
+        // closes right after — the plain reconnect path covers it.
+        break;
+      }
+      default:
+      // Unknown tag: ignore (forward-compatible).
+    }
+  }
+
+  private refreshOrder(): void {
+    this.order = this.doc
+      .getMovableList<string>("order")
+      .toArray()
+      .map(String);
+    // Pull committed content for ids we do not have yet (read surface is
+    // SQLite, never the sync stream — D6).
+    for (const id of this.order) {
+      if (!this.blocks.has(id)) void this.fetchBlock(id);
+    }
+  }
+
+  /** `GET /blocks` on load: the whole committed history, order included. */
+  async load(): Promise<void> {
+    const res = await this.deps.fetch("/blocks");
+    if (!res.ok) throw new Error(`GET /blocks -> ${res.status}`);
+    const list = (await res.json()) as Block[];
+    for (const block of list) this.blocks.set(block.id, block);
+    // The doc order arrives via the WS catch-up; the HTTP list is the
+    // content source, the order list decides rendering sequence, with the
+    // HTTP history order as the tie-breaker for ids the doc lacks.
+    this.refreshOrder();
+    this.handlers.onChange();
+  }
+
+  async fetchBlock(id: string): Promise<void> {
+    const res = await this.deps.fetch(`/blocks/${id}`);
+    if (res.ok) {
+      this.blocks.set(id, (await res.json()) as Block);
+      this.handlers.onChange();
+    }
+  }
+
+  /** `POST /turn` with the D6 JSON shape; every rejection is surfaced. */
+  async submit(text: string, parent: string | null): Promise<SubmitResult> {
+    let res: Response;
+    try {
+      res = await this.deps.fetch("/turn", {
+        method: "POST",
+        body: JSON.stringify(parent === null ? { text } : { parent, text }),
+      });
+    } catch (e) {
+      return { ok: false, kind: "error", detail: String(e) };
+    }
+    if (res.status === 202) {
+      const v = (await res.json()) as { id: string };
+      return { ok: true, id: v.id };
+    }
+    const body = await res.text();
+    if (res.status === 409) return { ok: false, kind: "busy", detail: body };
+    if (res.status === 404) return { ok: false, kind: "unknown-parent", detail: body };
+    if (res.status === 400) return { ok: false, kind: "invalid", detail: body };
+    return { ok: false, kind: "error", detail: `${res.status} ${body}` };
+  }
+}
+
+function sameOriginWsUrl(): string {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${location.host}/ws`;
+}

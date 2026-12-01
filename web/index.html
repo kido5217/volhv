@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>volhv</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>volhv</h1>
+      <span id="crdt-version"></span>
+    </header>
+    <div id="banner" class="banner hidden"></div>
+    <main id="blocks"></main>
+    <form id="prompt-form">
+      <input id="prompt-text" type="text" placeholder="Ask volhv…" autocomplete="off" />
+      <button type="submit">Send</button>
+      <span id="form-status"></span>
+    </form>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

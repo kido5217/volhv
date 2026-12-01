@@ -8,11 +8,33 @@ sequence and binding invariants live in `PLAN.md`, the storage design in the
 
 ## Development
 
-Requires Nix with flakes enabled. Enter the dev shell:
+Requires Nix with flakes enabled. Enter the dev shell (it carries the full
+toolchain: Rust 1.99.x, Node 24 + **pnpm 12**, sqlx-cli, just — pnpm is a
+hard dev-shell requirement for `web/`, no npm/yarn):
 
 ```sh
 nix develop          # or: direnv allow (needs nix-direnv host-side)
 ```
 
-Pinned toolchain: Rust 1.99.x, Node 24 + pnpm, sqlx-cli, just.
+## Running the skeleton
+
+```sh
+cargo run -p server -- serve            # API + WS on 127.0.0.1:8765
+cd web && pnpm install && pnpm build    # client -> web/dist
+cargo run -p server -- serve --dist web/dist   # ...same origin now serves the page
+```
+
+Client development runs Vite's dev server with proxies: `pnpm dev` in
+`web/` serves the page on :5173 and forwards `/ws`, `/turn`, and
+`/blocks` to the server on :8765, so both origins behave identically.
+Production is just `volhv serve` — the server ships its own client and
+its own CRDT WASM (never a CDN; the handshake rejects version-skewed
+peers — see `LORO_PAIR_VERSION`).
+
 Planning work: `openspec list` (active changes) and `openspec validate --specs`.
+
+> **CI note:** `.github/workflows/ci.yml` runs the full gate (cargo
+> build/clippy/test, loro lockstep guard, web tests/build, CDN scan,
+> openspec validate). `web/dist/` is committed so the server build is
+> complete from a bare clone; rebuild it with `pnpm build` after any
+> `web/src` change and commit the output.

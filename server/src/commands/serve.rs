@@ -20,7 +20,7 @@ pub const DEMO_TEXT: &str = concat!(
     "Open another tab: both replicas will agree."
 );
 
-pub async fn run(settings: &Settings) -> Result<(), String> {
+pub async fn run(settings: &Settings, web_dist: Option<std::path::PathBuf>) -> Result<(), String> {
     let store = Arc::new(
         BlockStore::open(settings)
             .await
@@ -53,7 +53,13 @@ pub async fn run(settings: &Settings) -> Result<(), String> {
         .map_err(|e| format!("bound address unreadable: {e}"))?;
     tracing::info!(target: "volhv", addr = %local, "serving sync surface");
 
-    axum::serve(listener, state.router())
+    // Default asset root: the workspace build output; `--dist` overrides
+    // (packaged installs point it wherever dist lands).
+    let dist = web_dist.unwrap_or_else(|| "web/dist".into());
+    if !dist.join("index.html").is_file() {
+        tracing::warn!(target: "volhv", dist = %dist.display(), "no client build to serve (run pnpm build in web/)");
+    }
+    axum::serve(listener, state.router_with_web(Some(dist)))
         .with_graceful_shutdown(shutdown())
         .await
         .map_err(|e| format!("server error: {e}"))

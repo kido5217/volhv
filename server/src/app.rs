@@ -10,7 +10,7 @@ use crate::store::{Block, BlockDraft, BlockId, BlockKind, BlockStore, StoreError
 use crate::sync;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{self, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -60,15 +60,41 @@ impl AppState {
         })
     }
 
-    /// The whole server surface: JSON API + WS relay (assets join in the
-    /// web-client group).
+    /// The whole server surface: JSON API + WS relay, no assets.
     pub fn router(self: &Arc<Self>) -> Router {
-        Router::new()
+        self.router_with_web(None)
+    }
+
+    /// The server surface plus, when a built client exists on disk, the
+    /// static mount (design D6 / task 7.4): `web/dist` served from the
+    /// server origin with an SPA fallback to `index.html`, the entry
+    /// always `no-store` so a redeploy can never be shadowed by a cached
+    /// bootstrap (hashed assets under /assets/ are content-addressed).
+    pub fn router_with_web(self: &Arc<Self>, web_dist: Option<std::path::PathBuf>) -> Router {
+        let api = Router::new()
             .route("/turn", post(post_turn))
             .route("/blocks", get(get_blocks))
             .route("/blocks/{id}", get(get_block))
             .with_state(self.clone())
-            .merge(sync::router(self.clone()))
+            .merge(sync::router(self.clone()));
+        let Some(dist) = web_dist.filter(|d| d.join("index.html").is_file()) else {
+            return api;
+        };
+        use tower::ServiceBuilder;
+        use tower_http::services::{ServeDir, ServeFile};
+        use tower_http::set_header::SetResponseHeaderLayer;
+        let statics = ServeDir::new(&dist).fallback(ServeFile::new(dist.join("index.html")));
+        // Everything this mount answers that was NOT a real file is the
+        // SPA entry — cache-suppress the whole mount; real files 200 with
+        // tower-http's own semantics, and the no-store header on those is
+        // harmless (the skeleton ships no cache-sensitive asset policy).
+        let statics = ServiceBuilder::new()
+            .layer(SetResponseHeaderLayer::overriding(
+                axum::http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            ))
+            .service(statics);
+        api.fallback_service(statics)
     }
 
     fn try_begin_turn(&self) -> bool {

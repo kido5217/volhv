@@ -6,7 +6,7 @@ use server::app::AppState;
 use server::commands::serve;
 use server::provider::ScriptedProvider;
 use server::settings::{
-    DatabaseSettings, LlmSettings, LogSettings, ServerSettings, Settings, DEFAULT_LISTEN,
+    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ServerSettings, Settings,
 };
 use server::store::{BlockKind, BlockStore};
 use std::net::SocketAddr;
@@ -39,7 +39,11 @@ async fn open_state(dir: &TempDir, text: &str) -> Arc<AppState> {
             .await
             .unwrap(),
     );
-    Arc::new(AppState::open(store, Arc::new(ScriptedProvider::new(text).chunk_size(8))).await.unwrap())
+    Arc::new(
+        AppState::open(store, Arc::new(ScriptedProvider::new(text).chunk_size(8)))
+            .await
+            .unwrap(),
+    )
 }
 
 async fn serve_on(state: &Arc<AppState>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -73,7 +77,7 @@ async fn restart_loses_nothing_and_replays_state() {
     let ws = connect_async(format!("ws://{addr}/ws")).await.unwrap();
     let (status, body) = crud(addr, "POST", "/turn", r#"{"text": "before restart"}"#).await;
     assert_eq!(status, 202);
-    let v: serde_json::Value = serde_json::from_slice(&body.as_bytes()).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(body.as_bytes()).unwrap();
     let prompt_id = v["id"].as_str().unwrap().to_string();
     wait_rows(&state.store, 2).await;
     drop(ws);
@@ -139,7 +143,7 @@ async fn crud(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, S
     sock.write_all(req.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
     sock.read_to_end(&mut raw).await.unwrap();
-    let split = raw.windows(4).position(|w | w == b"\r\n\r\n").expect("head");
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("head");
     let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
     let status: u16 = head
         .split_whitespace()
@@ -147,5 +151,8 @@ async fn crud(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, S
         .expect("status")
         .parse()
         .unwrap();
-    (status, String::from_utf8_lossy(&raw[split + 4..]).to_string())
+    (
+        status,
+        String::from_utf8_lossy(&raw[split + 4..]).to_string(),
+    )
 }

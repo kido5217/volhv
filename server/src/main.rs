@@ -20,8 +20,12 @@ enum Command {
     /// Inspect resolved settings
     #[command(subcommand)]
     Settings(SettingsCommand),
-    /// Run the sync server (WS relay + block API)
-    Serve,
+    /// Run the sync server (WS relay + block API + client assets)
+    Serve {
+        /// Directory holding the built web client (default: web/dist)
+        #[arg(long)]
+        dist: Option<std::path::PathBuf>,
+    },
 }
 
 impl Command {
@@ -29,7 +33,7 @@ impl Command {
     fn name(&self) -> &'static str {
         match self {
             Command::Settings(_) => "settings",
-            Command::Serve => "serve",
+            Command::Serve { .. } => "serve",
         }
     }
 }
@@ -62,8 +66,8 @@ async fn run(cli: Cli) {
                         Command::Settings(command) => {
                             commands::settings_show::run(command, &settings)
                         }
-                        Command::Serve => {
-                            if let Err(error) = commands::serve::run(&settings).await {
+                        Command::Serve { dist } => {
+                            if let Err(error) = commands::serve::run(&settings, dist).await {
                                 eprintln!("{error}");
                                 std::process::exit(1);
                             }

@@ -32,6 +32,8 @@ tokio = { version = "1.54.1", features = [
     "io-util",
     "sync",
     "signal",
+    # process spawn for the full-binary e2e test (signature_e2e)
+    "process",
 ] }
 # pinned per openspec/changes/walking-skeleton (crates.io + npm checked 2026-12-02):
 # loro and npm loro-crdt must be the IDENTICAL release pair (design D5) —
@@ -47,6 +49,10 @@ ulid = "3.0.0"
 futures-util = "0.3.34"
 # raw_value: GET /blocks embeds stored JSON bytes verbatim (design D6)
 serde_json = { version = "1.0.154", features = ["raw_value"] }
+# fs + set-header: the web/dist static mount with cache-suppressed entry (D6)
+tower-http = { version = "0.6", features = ["fs", "set-header", "util"] }
+# ServiceExt::layer for the static mount (the test-only `tower` entry predates this use)
+tower = "0.5"
 
 [dev-dependencies]
 tempfile = "3.27.0"

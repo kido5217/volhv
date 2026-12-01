@@ -351,7 +351,7 @@ async fn aborted_turn_no_response_err3_to_peers_prompt_remains() {
 async fn unusable_database_aborts_serve_before_binding() {
     let mut settings = db_settings(std::path::Path::new("/nonexistent-dir-xyz/volhv.db"));
     settings.server.listen = "127.0.0.1:45999".into();
-    let err = serve::run(&settings).await.unwrap_err();
+    let err = serve::run(&settings, None).await.unwrap_err();
     assert!(err.contains("database"), "got: {err}");
     // The configured port was never bound: binding it still succeeds.
     assert!(TcpListener::bind("127.0.0.1:45999").await.is_ok());

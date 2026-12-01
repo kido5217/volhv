@@ -1,0 +1,44 @@
+# volhv web client
+
+The stub workspace page: committed blocks in trunk order, live streaming
+turns, failed-turn states, and the prompt form. The full Vue Flow canvas
+replaces this page in change 3 (PLAN.md) — everything here is the
+walking skeleton proving the sync plane end to end.
+
+## Dev loop
+
+```sh
+pnpm install     # node deps (loro-crdt pinned to LORO_PAIR_VERSION)
+pnpm dev         # Vite on :5173, proxying /ws /turn /blocks to 127.0.0.1:8765
+pnpm test        # vitest: cross-language decode guard + sync module units
+pnpm build       # typecheck + dist/ (served by `volhv serve`)
+```
+
+The server side of the loop is `cargo run -p server -- serve` from the repo
+root (run the `web/dist` build with `volhv serve --dist web/dist`).
+
+## Manual check checklist (task 7.3)
+
+Run the server and open **two** browser tabs at `http://127.0.0.1:8765/`.
+
+1. **Happy path** — type a prompt in tab A, Send. Expect: prompt card
+   appears immediately (kind `prompt`), a yellow `streaming` card grows
+   under it, then a green `response` card replaces it. Tab B shows the
+   same three phases without touching anything. Reload either tab: cards
+   persist identically (read surface), no duplicate of the streamed answer.
+2. **Busy** — submit again while an answer streams. Expect the amber
+   notice "one turn at a time — wait for the answer"; no new card, no
+   error toast.
+3. **Abort failure** — run the failing-provider harness:
+   `cargo run -p server --example abort_turn` (turns die at chunk 6,
+   150 ms apart), open the page, submit. Expect: the streaming card is
+   replaced by a red `failed` card under the prompt in BOTH tabs (code-3
+   broadcast); the prompt itself stays; a new submit works.
+4. **Version mismatch** — tamper the build-time constant: edit
+   `web/package.json` -> `loro-crdt` to any other version string,
+   `pnpm install && pnpm build`, restore package.json, serve the tampered
+   dist with `volhv serve --dist web/dist`. Expect: red banner
+   "Stale client build", no endless reconnect (WS stays closed).
+5. **Mid-stream join** — start a long prompt in tab A, open tab B after
+   the stream began. Tab B shows the partial text already streamed, then
+   keeps growing (ephemeral `encode_all` on join).
