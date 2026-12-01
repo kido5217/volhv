@@ -213,6 +213,9 @@ export class SyncClient {
     try {
       res = await this.deps.fetch("/turn", {
         method: "POST",
+        // The server's CSRF gate requires application/json explicitly:
+        // a string body would otherwise default to text/plain and 400.
+        headers: { "content-type": "application/json" },
         body: JSON.stringify(parent === null ? { text } : { parent, text }),
       });
     } catch (e) {

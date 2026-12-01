@@ -177,6 +177,9 @@ async fn post_turn(
         return api_error(StatusCode::CONFLICT, "a turn is already in flight");
     }
 
+    // The doc records the prompt's parent too (D6: attachment opinions
+    // live in Loro); the block row carries it as the source of truth.
+    let doc_parent = parent_id.as_ref().map(|p| p.to_string());
     let draft = BlockDraft {
         parent_id,
         kind: BlockKind::Prompt,
@@ -184,7 +187,7 @@ async fn post_turn(
     };
     let prompt = match state
         .service
-        .commit_with(draft, |doc, id| place_block(doc, id, None))
+        .commit_with(draft, |doc, id| place_block(doc, id, doc_parent.as_deref()))
         .await
     {
         Ok(block) => block,

@@ -206,6 +206,11 @@ describe("read + submit wiring", () => {
     expect(r.ok).toBe(true);
     const call = h.calls.find((c) => c.url === "/turn")!;
     expect(call.init?.method).toBe("POST");
+    // The server's CSRF gate rejects anything but an explicit json type;
+    // a regression here silently breaks every browser submit.
+    expect(String((call.init?.headers as Record<string, string>)?.["content-type"])).toBe(
+      "application/json",
+    );
     expect(JSON.parse(String(call.init?.body))).toEqual({ parent: "B1", text: "hi" });
     const root = await h.client.submit("hi", null);
     expect(root.ok).toBe(true);

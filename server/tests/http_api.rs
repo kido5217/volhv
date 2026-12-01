@@ -220,6 +220,21 @@ async fn existing_parent_links_the_prompt() {
     let history = wait_for_history(&store, 3).await;
     assert_eq!(history[2].parent_id.as_ref().unwrap().to_string(), root_id);
     assert_eq!(history[2].payload, r#"{"text":"reply"}"#);
+
+    // The doc carries the attachment too: the prompt's parent edge and the
+    // response's parent edge are both placement opinions (D6).
+    let doc = state.service.doc();
+    let parents = doc.get_map("parents");
+    let prompt_id = history[2].id.to_string();
+    assert_eq!(
+        parents
+            .get(&prompt_id)
+            .and_then(|v| v.into_value().ok())
+            .and_then(|v| v.into_string().ok())
+            .map(|s| s.to_string()),
+        Some(root_id.clone()),
+        "prompt's parent edge must reach the Loro doc"
+    );
 }
 
 // ------------------------------------------------------ GET /blocks*
