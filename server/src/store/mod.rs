@@ -1,0 +1,218 @@
+//! Append-only block store (openspec/changes/server-block-store).
+//!
+//! SQLite is the immutable content log: one STRICT `block` table whose rows
+//! are inserted once and never touched again — enforced at the interface by
+//! an API with no update/delete surface, and in the schema by the
+//! BEFORE UPDATE/DELETE/INSERT triggers of `0001_block.sql` (design D3).
+//! `rowid` through `history()` is the only commit-order authority; ids are
+//! opaque assignment stamps (design D4). The store reads no configuration
+//! of its own: the location arrives through resolved [`Settings`] only.
+
+mod model;
+
+pub use model::{Block, BlockDraft, BlockId, BlockKind, StoreError};
+
+use crate::settings::Settings;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
+use sqlx::Row;
+use std::str::FromStr;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub struct BlockStore {
+    pool: SqlitePool,
+    /// One generator per store (design D4): yields strictly increasing ids
+    /// inside a millisecond; the guard is taken for one id and released
+    /// before any await — std's MutexGuard is explicitly `!Send`.
+    ids: Mutex<ulid::Generator>,
+}
+
+impl BlockStore {
+    /// Open (creating and migrating on first use) the database named by the
+    /// resolved settings. The url was shape-validated and absolutized at
+    /// resolve time, so it reaches sqlx's parser verbatim (design D5).
+    pub async fn open(settings: &Settings) -> Result<Self, StoreError> {
+        Self::open_url(&settings.database.url).await
+    }
+
+    async fn open_url(url: &str) -> Result<Self, StoreError> {
+        // create_if_missing is off by default in sqlx — without the flag the
+        // bootstrap requirement fails at the first open (design D6/D7).
+        // The connection quartet (design D2): WAL lets later read-heavy
+        // consumers run beside the serialized writer; foreign_keys is what
+        // makes the parent-edge FK mean anything.
+        let options = SqliteConnectOptions::from_str(url)?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_millis(5000))
+            .foreign_keys(true);
+        // recursive_triggers has no builder on SqliteConnectOptions (verified
+        // against the vendored 0.9.1 options), so it rides after_connect and
+        // lands on EVERY pooled connection. It is what closes the rowid side
+        // of the INSERT OR REPLACE door: REPLACE-induced deletes (including
+        // one aimed at an explicit rowid, where the id-side guard of
+        // block_no_overwrite cannot see the collision) otherwise remove rows
+        // without firing delete triggers — and BEFORE DELETE is our only
+        // witness for those (sqlite.org/lang_conflict.html). With the pragma
+        // ON, any REPLACE that must delete hits block_no_delete and aborts.
+        // Our triggers contain no nested statements, so the pragma is
+        // otherwise inert here.
+        let pool = SqlitePoolOptions::new()
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA recursive_triggers = ON")
+                        .execute(&mut *conn)
+                        .await
+                        .map(|_| ())
+                })
+            })
+            .connect_with(options)
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        Ok(Self {
+            pool,
+            ids: Mutex::new(ulid::Generator::new()),
+        })
+    }
+
+    /// The pool behind the store, for the raw-SQL immutability proofs and
+    /// later read-side consumers; application writes go through
+    /// [`BlockStore::append`].
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Commit a block, stamping `created` with the current unix millis.
+    pub async fn append(&self, draft: BlockDraft) -> Result<Block, StoreError> {
+        self.append_at(draft, unix_now_ms()).await
+    }
+
+    /// `append` with an injected `created` — the only way to produce
+    /// clock-skew history in tests. Hidden from rustdoc, but `pub` so
+    /// integration tests can reach it (`pub(crate)` is invisible to them).
+    #[doc(hidden)]
+    pub async fn append_at(&self, draft: BlockDraft, created_ms: i64) -> Result<Block, StoreError> {
+        // Well-formedness first (spec): a malformed payload is rejected
+        // before anything touches the database. The text itself is stored
+        // as-is — validated via Value, persisted as the caller's bytes.
+        serde_json::from_str::<serde_json::Value>(&draft.payload)
+            .map_err(|e| StoreError::MalformedPayload(e.to_string()))?;
+
+        let block = Block {
+            id: self.next_id(),
+            parent_id: draft.parent_id.clone(),
+            kind: draft.kind,
+            payload: draft.payload.clone(),
+            provenance: None,
+            created: created_ms,
+        };
+
+        // Single transaction; the FK violation on an unknown parent arrives
+        // from the insert itself — no pre-check, no TOCTOU (design D7).
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO block (id, parent_id, kind, payload, created) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&block.id)
+        .bind(&block.parent_id)
+        .bind(block.kind.as_str())
+        .bind(&block.payload)
+        .bind(block.created)
+        .execute(&mut *tx)
+        .await;
+        if let Err(e) = inserted {
+            if matches!(&e, sqlx::Error::Database(d) if d.is_foreign_key_violation()) {
+                return Err(StoreError::UnknownParent);
+            }
+            return Err(e.into());
+        }
+        tx.commit().await?;
+        Ok(block)
+    }
+
+    /// Retrieve one block; an unknown id is `Ok(None)`, a store failure is
+    /// `Err` — never a silent empty for the wrong reason.
+    pub async fn get(&self, id: &str) -> Result<Option<Block>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, parent_id, kind, payload, provenance, created FROM block WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| row_to_block(&row)).transpose()
+    }
+
+    /// The full chain from the block up to and including its root,
+    /// nearest-first. Unknown id → empty vec (not an error); a DB failure
+    /// mid-walk is an error, not an empty.
+    ///
+    /// `UNION ALL` is required (SQLite rejects recursive CTEs with
+    /// aggregates); the depth counter orders the walk.
+    pub async fn ancestors(&self, id: &str) -> Result<Vec<Block>, StoreError> {
+        let rows = sqlx::query(
+            "WITH RECURSIVE chain AS (
+                 SELECT id, parent_id, kind, payload, provenance, created, 0 AS depth
+                     FROM block WHERE id = ?
+                 UNION ALL
+                 SELECT b.id, b.parent_id, b.kind, b.payload, b.provenance, b.created, c.depth + 1
+                     FROM block b JOIN chain c ON b.id = c.parent_id
+             )
+             SELECT id, parent_id, kind, payload, provenance, created
+                 FROM chain ORDER BY depth",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_block).collect()
+    }
+
+    /// Every block in commit order. `rowid` is the sequence truth (design
+    /// D3): appends strictly increase it because deletes are impossible,
+    /// and nothing reorders it short of a `VACUUM` (which nothing runs).
+    pub async fn history(&self) -> Result<Vec<Block>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, parent_id, kind, payload, provenance, created FROM block ORDER BY rowid",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_block).collect()
+    }
+
+    /// Take one id, release the lock. ulid 3.0.0 hands exhaustion over as
+    /// `Err(Overflow)` for the caller to resolve (verified against the
+    /// vendored 3.0.0 source); `commit_overflow_increment` carries into the
+    /// next millisecond keeping monotonicity — never a panic, never a
+    /// regression. Poison cannot happen here (no await, no panic path in
+    /// the generator), but recovering via `into_inner` keeps the promise
+    /// structurally total.
+    fn next_id(&self) -> BlockId {
+        let mut generator = self.ids.lock().unwrap_or_else(|e| e.into_inner());
+        match generator.generate() {
+            Ok(id) => id.to_string(),
+            Err(overflow) => overflow.commit_overflow_increment().to_string(),
+        }
+    }
+}
+
+fn row_to_block(row: &sqlx::sqlite::SqliteRow) -> Result<Block, StoreError> {
+    let kind: String = row.try_get("kind")?;
+    Ok(Block {
+        id: row.try_get("id")?,
+        parent_id: row.try_get("parent_id")?,
+        kind: BlockKind::from_str(&kind)?,
+        payload: row.try_get("payload")?,
+        provenance: row.try_get("provenance")?,
+        created: row.try_get("created")?,
+    })
+}
+
+fn unix_now_ms() -> i64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}

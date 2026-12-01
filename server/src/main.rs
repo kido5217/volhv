@@ -1,9 +1,6 @@
-mod commands;
-mod logging;
-mod settings;
-
 use clap::{Parser, Subcommand};
-use commands::settings_show::SettingsCommand;
+use server::commands::{self, settings_show::SettingsCommand};
+use server::{logging, settings};
 use settings::{FileSelection, resolve};
 use std::path::PathBuf;
 
@@ -34,8 +31,15 @@ impl Command {
     }
 }
 
-fn main() {
-    let cli = Cli::parse();
+/// Current-thread runtime (design D1): the runtime arrives early because
+/// sqlx is async, but the command flow stays sync-style — nothing awaits
+/// until the store phase wires `BlockStore` in.
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    run(Cli::parse())
+}
+
+fn run(cli: Cli) {
     let selection = match cli.config {
         Some(path) => FileSelection::Explicit(path),
         None => FileSelection::Default,

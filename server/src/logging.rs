@@ -243,6 +243,9 @@ mod tests {
                 path: path.map(Path::to_path_buf),
                 keep: 14,
             },
+            database: crate::settings::DatabaseSettings {
+                url: "sqlite:///test/dev.db".into(),
+            },
         }
     }
 
@@ -461,7 +464,14 @@ mod tests {
             });
         tracing::subscriber::with_default(dispatcher, || {
             tracing::info!(target: "volhv", "bracket-info-visible");
-            let span = tracing::info_span!("server");
+            // Explicit span target: with a target on the directive
+            // (`volhv[server]`), EnvFilter's span matching ALSO requires
+            // the span's own target to start with it (directive.rs
+            // cmp_metadata_target). The implicit target is module_path!(),
+            // which was `volhv::…` while the crate was the `volhv` bin and
+            // is `server::…` in the lib — the test must not ride the crate
+            // name (block-store design D7 lib split).
+            let span = tracing::info_span!(target: "volhv", "server");
             let _entered = span.enter();
             tracing::debug!(target: "volhv", "bracket-padding-visible");
         });

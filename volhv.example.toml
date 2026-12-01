@@ -25,3 +25,12 @@ key = "sk-placeholder"
 #path = "/var/log/volhv"
 # Dated files retained per directory (oldest pruned on rollover). Default: 14
 #keep = 14
+
+# Block store (all optional — this section may be deleted entirely).
+[database]
+# Location of the append-only block store; the sqlite:// prefix is required
+# and the path is taken literally (`?`, `#`, `%` and `:memory:` are
+# rejected). Relative paths anchor at the working directory at resolution
+# time. The file (and WAL sidecars) are created next to it on first open.
+# Default: "sqlite://./dev.db"
+#url = "sqlite://./dev.db"
