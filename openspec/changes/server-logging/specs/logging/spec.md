@@ -13,6 +13,10 @@ The process SHALL initialize diagnostics exactly once, immediately after setting
 - **WHEN** settings resolution fails (e.g. malformed config file)
 - **THEN** the error reaches stderr and the process exits nonzero without ever writing to a log file
 
+#### Scenario: Post-init diagnostics reach the file
+- **WHEN** a command emits any diagnostic after initialization has completed and the process then exits normally with `path` set
+- **THEN** that diagnostic appears in the dated log file
+
 ### Requirement: Human-readable lines on the terminal stream
 Diagnostics SHALL render as human-readable lines carrying timestamp, level, source target, message, and any structured key/value fields inline. They SHALL never be written to stdout — command output and diagnostics stay on separate streams. Color and other terminal escape codes SHALL appear only when the destination is an interactive terminal and the environment has not requested their suppression (`NO_COLOR`).
 
@@ -46,23 +50,30 @@ At most `keep` dated log files SHALL be retained, oldest removed on rollover, an
 - **WHEN** the resolved log path is unset
 - **THEN** no file is created in any directory
 
-### Requirement: Level filtering with configuration as base and environment as escape hatch
-The audible levels SHALL be determined by the resolved directive, with per-target overrides supported, and the environment variable `RUST_LOG` SHALL override the configured directive wholesale when present, as a temporary debugging hatch. At the default directive, ordinary per-statement database chatter and per-request routine lines SHALL be inaudible while warnings and errors — including slow-statement warnings emitted by dependencies — SHALL be audible.
+### Requirement: Directive-based level filtering
+The audible levels SHALL be determined by the resolved directive, with per-target overrides supported. At the default directive, ordinary per-statement database chatter and per-request routine lines SHALL be inaudible while warnings and errors — including slow-statement warnings emitted by dependencies — SHALL be audible.
 
 #### Scenario: Default quiets chatter but keeps warnings
 - **WHEN** the process runs at default levels and a dependency logs an ordinary statement at debug and a slow statement at warning
 - **THEN** only the warning appears in the output
 
-#### Scenario: Environment overrides configuration
-- **WHEN** the config file sets a quiet directive and `RUST_LOG` sets a verbose one
-- **THEN** the verbose levels take effect
-
 #### Scenario: Target-scoped tuning
 - **WHEN** the directive enables debug for one dependency target only
 - **THEN** that target's debug lines appear while everything else keeps its default level
 
+### Requirement: Environment escape hatch with defined fallback
+When the environment variable `RUST_LOG` is present and valid it SHALL override the configured directive wholesale as a temporary debugging hatch; when present but invalid it SHALL leave the configured directive in effect.
+
+#### Scenario: Environment overrides configuration
+- **WHEN** the config file sets a quiet directive and `RUST_LOG` sets a verbose one
+- **THEN** the verbose levels take effect
+
+#### Scenario: Invalid environment value falls back to configuration
+- **WHEN** `RUST_LOG` contains an unparsable value and the config sets a valid directive
+- **THEN** the configured directive governs and startup succeeds
+
 ### Requirement: Crashes are recorded in the same diagnostics stream
-A thread panic SHALL be recorded as an error-level diagnostic containing the panic message and the diagnostic context active at the panic point, reaching all configured destinations, before the process dies by the standard panic behavior.
+Once diagnostics are initialized, a thread panic SHALL be recorded as an error-level diagnostic containing the panic message and the diagnostic context active at the panic point, reaching all configured destinations, before the process continues with the standard default panic behavior (stderr message, `RUST_BACKTRACE` respected). Panics before initialization follow the default behavior only, with no log-file obligation.
 
 #### Scenario: Panic lands in the file
 - **WHEN** a panic occurs while a file sink is configured

@@ -24,11 +24,11 @@ Rejected: `with_default_directive` seeding (single-directive only — review rou
 
 ## D5 — Panics: `tracing-panic`, not `color-eyre`
 
-A panic is recorded as an error-level tracing event carrying the active span context, so it lands in the same file the operator already reads — "the crash is a log line." `color-eyre` remains the CLI-banner choice and prints only to the terminal; `human-panic` is end-user CLI shaped. The panic hook delegates to the default hook afterwards, preserving standard exit/abort behavior and `RUST_BACKTRACE`.
+A panic is recorded as an error-level tracing event carrying the active span context, so it lands in the same file the operator already reads — "the crash is a log line." `color-eyre` remains the CLI-banner choice and prints only to the terminal; `human-panic` is end-user CLI shaped. The crate's hook does NOT delegate afterwards: installation follows the documented wrap pattern — `take_hook()`, then a hook that emits `tracing_panic::panic_hook` and calls the previously-taken hook, preserving the standard stderr message, exit/abort behavior, and `RUST_BACKTRACE`.
 
 ## D6 — File writes: lossless backpressure on a dedicated thread
 
-File sink behind the non-blocking appender in **backpressure** mode (default): under a full queue, writers wait rather than silently dropping lines — for a single-operator server, a missing line is worse than a stall. This also keeps blocking file I/O off async worker threads (the documented concern; the appender's worker thread is the sanctioned pattern). `init` returns the `WorkerGuard`; `main` holds it in a named binding so queued lines flush at exit. Explicitly forbidden: binding it to `_` (immediate drop = no flush guarantee).
+File sink behind the non-blocking appender in **backpressure** mode (default): under a full queue, writers wait rather than silently dropping lines — for a single-operator server, a missing line is worse than a stall. This also keeps blocking file I/O off async worker threads (the documented concern; the appender's worker thread is the sanctioned pattern). `init` returns `Option<WorkerGuard>` — `None` when the file sink is off (`WorkerGuard` exists only for a constructed `non_blocking` writer); `main` holds it in a named binding to end of `main`, so queued lines flush at exit. A dropped guard **does** flush what is already queued but kills the writer thread — every later diagnostic is silently lost — so the real hazard is early drop, not lost flush, and binding to `_` is forbidden. The lifetime witness must therefore be a diagnostic emitted **after `init` returns**: `main` logs a command-start `info` event, and its presence in the dated file proves the guard lived for the whole command (a guard dropped inside `init` would still flush its own anchor but miss this one).
 
 ## D7 — Forward compatibility with the server change
 
@@ -39,6 +39,7 @@ No HTTP code here; the conventions are what the server change consumes: request 
 - **Global-subscriber init happens once per process** → unit tests must not call `init`; testable logic (resolution, defaults, validation) lives in `settings`, sink behavior is proven by CLI-level probes, and any in-process assertions use buffer layers against local dispatchers.
 - **Directive grammar is a parsing dependency**: the exact accepted syntax is pinned by the crate version at implementation time; the example file will show only syntax verified against that version.
 - **File sink turns CLI commands into log writers**: with `path` set, even `settings show` creates a dated file. Accepted: consistent with "every diagnostic reaches configured destinations"; stdout stays clean.
+- **Created log directory can survive an aborted startup**: `create_dir_all` runs inside validation, so a config whose ONLY problem is, say, a bad `url` still leaves the (empty) log directory behind. Accepted residue; cleanup-on-abort would mean tracking what we created.
 
 ## Open questions
 
