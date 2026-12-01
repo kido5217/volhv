@@ -25,8 +25,8 @@ The store SHALL accept blocks through an append operation as its only write; onc
 Every block SHALL carry an id, an optional parent, a kind, a JSON payload, and a commit time, and SHALL reserve a provenance slot that stays unset in this change. The initial kinds are `prompt` and `response`; an append with any other kind SHALL be rejected. A non-JSON or malformed payload SHALL be rejected at append. The store SHALL persist the payload's exact text and return it unchanged.
 
 #### Scenario: Unknown kind rejected
-- **WHEN** a block is appended with a kind outside the defined set
-- **THEN** the append fails with an error naming the offending kind and nothing is committed
+- **WHEN** a commit is attempted with a kind outside the defined set — at draft construction or at append
+- **THEN** the attempt fails with an error naming the offending kind and nothing is committed
 
 #### Scenario: Malformed payload rejected
 - **WHEN** a block is appended with a payload that is not well-formed JSON
