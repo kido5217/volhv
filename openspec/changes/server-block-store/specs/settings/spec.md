@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Database section resolves with a safe default
-The settings schema SHALL define a `[database]` section with a `url` key carrying the compiled default `sqlite://./dev.db`, resolved through the existing layers and forming the single location source for the block store. The resolved value SHALL be absolute — a relative path anchored to the working directory captured at resolution, the same rule `log.path` uses.
+The settings schema SHALL define a `[database]` section with a `url` key carrying the compiled default `sqlite://./dev.db`, resolved through the existing layers and forming the single location source for the block store. The resolved value SHALL be absolute — a relative path anchored to the working directory captured at resolution, the rule `log.path` uses with `.` (CurDir) components dropped.
 
 #### Scenario: Absent section falls back to default
 - **WHEN** no `[database]` section appears in any source
@@ -37,7 +37,11 @@ At resolution time the server SHALL reject a `database.url` that is not a string
 - **THEN** startup fails with an error naming `database.url` and stating it expected a string
 
 ### Requirement: Database path is a literal path
-The `database.url` path part SHALL be treated as a literal filesystem path: it SHALL be rejected when it contains `?`, `#`, `%`, or a path part equal to `:memory:`, so no accepted value can be reinterpreted by URL-style parsing at open time; whitespace inside the path SHALL be accepted.
+The `database.url` path part SHALL be treated as a literal filesystem path: it SHALL be rejected when it contains `?`, `#`, `%`, or a path part equal to `:memory:`, so no accepted value can be reinterpreted by URL-style parsing at open time; whitespace inside the path SHALL be accepted. The reconstructed absolute value after resolution SHALL satisfy the same checks — a working directory that introduces a rejected character fails startup naming `database.url`.
+
+#### Scenario: Working directory with rejected characters rejected
+- **WHEN** a supplied or default `database.url` resolves against a working directory whose path contains `%`, `?`, or `#`
+- **THEN** startup fails with an error naming `database.url`
 
 #### Scenario: Interior whitespace accepted
 - **WHEN** the config file sets `database.url` to `sqlite://` followed by a writable fixture path containing a space (e.g. `<tempdir>/My Projects/dev.db`)

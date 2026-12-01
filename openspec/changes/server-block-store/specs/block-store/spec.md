@@ -7,7 +7,7 @@ Defines how volhv persists conversation content as immutable blocks in an append
 ## ADDED Requirements
 
 ### Requirement: Blocks commit append-only
-The store SHALL accept blocks through an append operation as its only write; once committed, a block's fields SHALL never be modified or removed — neither through the application interface nor through any other path to the underlying storage.
+The store SHALL accept blocks through an append operation as its only write; once committed, a block's fields SHALL never be modified or removed — neither through the application interface nor through any other write path against the storage interface, including direct SQL against the database file.
 
 #### Scenario: Appended block is retrievable
 - **WHEN** a block is appended
