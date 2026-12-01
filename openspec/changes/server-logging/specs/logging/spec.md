@@ -1,0 +1,62 @@
+# logging Specification
+
+## Purpose
+
+Defines how the volhv server process emits diagnostics: human-readable log lines, where they go, which levels are audible, and what happens to crashes — such that an operator can read the logs with ordinary text tools.
+
+## ADDED Requirements
+
+### Requirement: Diagnostics initialize once before any command runs
+The process SHALL initialize diagnostics exactly once, immediately after settings resolution succeeds and before any command handler executes, so that every later diagnostic reaches the configured destinations. Failures of settings resolution itself SHALL continue to be reported directly to the operator's terminal, since logging is not yet available at that point.
+
+#### Scenario: Startup failure precedes logging availability
+- **WHEN** settings resolution fails (e.g. malformed config file)
+- **THEN** the error reaches stderr and the process exits nonzero without ever writing to a log file
+
+### Requirement: Human-readable lines on the terminal stream
+Diagnostics SHALL render as human-readable lines carrying timestamp, level, source target, message, and any structured key/value fields inline. They SHALL never be written to stdout — command output and diagnostics stay on separate streams. Color and other terminal escape codes SHALL appear only when the destination is an interactive terminal and the environment has not requested their suppression (`NO_COLOR`).
+
+#### Scenario: Command output stays clean
+- **WHEN** a command writes results to stdout while also logging diagnostics
+- **THEN** stdout contains only command output; all log lines appear on stderr
+
+#### Scenario: Piped output is code-free
+- **WHEN** stderr is redirected to a file or pipe, or `NO_COLOR` is set
+- **THEN** log lines contain no escape sequences
+
+### Requirement: Opt-in file log without escapes, rotating daily with bounded retention
+When the resolved log path is set, the process SHALL write the same diagnostics into a file in that directory, without terminal escape codes, in a dated file that rolls over at day boundaries. At most `keep` dated files SHALL be retained, oldest removed on rollover, and a stable `log.latest` link SHALL always point at the newest file. Log writes SHALL not block command progress, and on normal process exit already-queued lines SHALL be flushed.
+
+#### Scenario: File sink follows configuration
+- **WHEN** the server starts with `path` set, runs, and exits normally
+- **THEN** a dated log file exists in the directory, `log.latest` resolves to it, and its content matches the stderr lines apart from escape codes
+
+#### Scenario: Retention prunes oldest
+- **WHEN** rollover occurs while more than `keep` dated files exist
+- **THEN** the oldest dated file is deleted and no more than `keep` remain
+
+#### Scenario: Sink stays off when unset
+- **WHEN** the resolved log path is unset
+- **THEN** no file is created in any directory
+
+### Requirement: Level filtering with configuration as base and environment as escape hatch
+The audible levels SHALL be determined by the resolved directive, with per-target overrides supported, and the environment variable `RUST_LOG` SHALL override the configured directive wholesale when present, as a temporary debugging hatch. At the default directive, ordinary per-statement database chatter and per-request routine lines SHALL be inaudible while warnings and errors — including slow-statement warnings emitted by dependencies — SHALL be audible.
+
+#### Scenario: Default quiets chatter but keeps warnings
+- **WHEN** the process runs at default levels and a dependency logs an ordinary statement at debug and a slow statement at warning
+- **THEN** only the warning appears in the output
+
+#### Scenario: Environment overrides configuration
+- **WHEN** the config file sets a quiet directive and `RUST_LOG` sets a verbose one
+- **THEN** the verbose levels take effect
+
+#### Scenario: Target-scoped tuning
+- **WHEN** the directive enables debug for one dependency target only
+- **THEN** that target's debug lines appear while everything else keeps its default level
+
+### Requirement: Crashes are recorded in the same diagnostics stream
+A thread panic SHALL be recorded as an error-level diagnostic containing the panic message and the diagnostic context active at the panic point, reaching all configured destinations, before the process dies by the standard panic behavior.
+
+#### Scenario: Panic lands in the file
+- **WHEN** a panic occurs while a file sink is configured
+- **THEN** the dated log file contains an error line with the panic message before the process terminates
