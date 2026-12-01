@@ -44,7 +44,7 @@ The client SHALL declare the CRDT runtime version it was built with in its sync 
 - **THEN** the handshake is rejected and the page shows an error indicating the client is out of date
 
 ### Requirement: Committed blocks appear live in every open client
-A block committed by the server SHALL appear, in stable append order, in every connected client without reload or user action.
+A block committed by the server SHALL appear, in stable append order, in every connected client without reload or user action. Every client SHALL present the full committed history, in stable append order, from first load.
 
 #### Scenario: Two browsers see the same commit
 - **WHEN** a turn completes while two browsers have the page open
@@ -55,8 +55,12 @@ A block committed by the server SHALL appear, in stable append order, in every c
 - **THEN** the page lists all committed blocks in order
 
 ### Requirement: In-flight turn is rendered transiently
-While a turn streams, the client SHALL render the ephemeral text as transient output distinct from committed blocks, and SHALL replace it with the committed response block at stream end without duplicating the response.
+While a turn streams, the client SHALL render the ephemeral text as transient output distinct from committed blocks, SHALL replace it with the committed response block at stream end without duplicating the response, and on a turn failure notification naming that turn SHALL drop the transient output and show a failed state for it.
 
 #### Scenario: Stream transitions to commit
 - **WHEN** a page open during a turn reaches stream end
 - **THEN** the transient streamed text is replaced by the committed response block and only one copy of the response is shown
+
+#### Scenario: Failed turn surfaces an error state
+- **WHEN** a page that was showing a turn's transient text receives a failure notification naming that turn's prompt block
+- **THEN** the transient text disappears and the page shows a failed state for that prompt

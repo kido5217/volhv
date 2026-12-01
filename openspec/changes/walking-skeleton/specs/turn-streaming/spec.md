@@ -7,11 +7,18 @@ Defines the lifecycle of a generation turn: prompt submission, ephemeral streami
 ## ADDED Requirements
 
 ### Requirement: Prompt submission starts a turn
-The server SHALL accept a prompt submission carrying text and a parent block reference, commit the prompt as a block immediately, and begin producing the configured scripted response. Each committed prompt block SHALL appear to connected replicas like any other block commit. A submission naming a parent that does not exist SHALL be rejected not-found; an empty or malformed submission SHALL be rejected bad-request; neither SHALL commit anything.
+The server SHALL accept a prompt submission carrying text and an optional parent block reference; a submission without a parent SHALL commit the prompt as a root block. The prompt SHALL be committed as a block immediately and the configured scripted response begin. Committed prompt blocks SHALL appear to replicas like any other block commit.
 
 #### Scenario: Prompt commits at submission
 - **WHEN** a prompt is submitted against an existing parent block
 - **THEN** a prompt block is committed under that parent and replicas receive it while the response is still streaming
+
+#### Scenario: Parentless prompt starts a root
+- **WHEN** a prompt is submitted with no parent against an empty store
+- **THEN** the prompt commits as a root block and its response streams normally
+
+### Requirement: Invalid submissions commit nothing
+A prompt submission naming a parent that does not exist SHALL be rejected not-found; an empty or malformed submission SHALL be rejected bad-request. Neither outcome SHALL commit any block or start a turn.
 
 #### Scenario: Invalid submission commits nothing
 - **WHEN** a prompt is submitted with a parent id the store does not have, or with empty text, or a body that fails to parse
@@ -47,11 +54,11 @@ At successful stream end the server SHALL commit, in a single database transacti
 - **THEN** the committed response block's text equals the final cumulative text the ephemeral channel carried
 
 ### Requirement: Failed streams commit no response block
-If the provider stream fails or is cancelled before completion, the server SHALL commit no response block, SHALL promptly remove the turn's ephemeral entries (TTL expiry is the backstop, not the mechanism), and SHALL report the failure to the submitter. The prompt block already committed SHALL remain (content is append-only).
+If the provider stream fails or is cancelled before completion, the server SHALL commit no response block, SHALL promptly remove the turn's ephemeral entries (TTL expiry is the backstop, not the mechanism), and SHALL notify every connected replica of the failure over the sync surface's failure notification (design D6), which names the failed turn's prompt block. The prompt block already committed SHALL remain (content is append-only).
 
 #### Scenario: Aborted stream leaves only the prompt
 - **WHEN** a scripted response configured to abort at a set point runs
-- **THEN** no response block exists, replicas stop seeing growth for that turn, and the submitter receives an error
+- **THEN** no response block exists, replicas stop seeing growth for that turn, and every connected replica has received a failure notification naming the turn's prompt block
 
 ### Requirement: One turn in flight at a time
 The server SHALL process at most one generation turn at a time. A prompt submitted while a turn is in flight SHALL be rejected with a busy indication and SHALL commit nothing.
