@@ -221,7 +221,11 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
         Some(Ok(s)) => {
             // Multi-directive form required (design D3); construction now
             // means construction at init cannot fail for this value.
-            if tracing_subscriber::filter::EnvFilter::try_new(&s).is_err() {
+            // Blank fails although EnvFilter::try_new("") parses to an
+            // accept-nothing filter: "left blank" must not mean "go dark".
+            if s.trim().is_empty() {
+                violations.push(format!("{display}: log.directive: must not be empty"));
+            } else if tracing_subscriber::filter::EnvFilter::try_new(&s).is_err() {
                 violations.push(format!(
                     "{display}: log.directive: not a valid level filter directive \
                      (expected e.g. \"info,volhv=debug\")"
@@ -243,7 +247,15 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
                 violations.push(format!("{display}: log.keep: must be at least 1"));
                 DEFAULT_LOG_KEEP
             }
-            Some(n) => n as usize,
+            // try_from, not `as`: on a 32-bit target a too-large value
+            // must fail loudly, not truncate silently.
+            Some(n) => match usize::try_from(n) {
+                Ok(k) => k,
+                Err(_) => {
+                    violations.push(format!("{display}: log.keep: out of range"));
+                    DEFAULT_LOG_KEEP
+                }
+            },
         },
     };
 
@@ -261,11 +273,11 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
             } else {
                 cwd.join(&s)
             };
-            match std::fs::create_dir_all(&p) {
+            match std::fs::create_dir_all(&p).and_then(|()| write_probe(&p)) {
                 Ok(()) => Some(p),
                 Err(e) => {
                     violations.push(format!(
-                        "{display}: log.path: cannot create log directory: {e}"
+                        "{display}: log.path: cannot create or write log directory: {e}"
                     ));
                     None
                 }
@@ -290,6 +302,18 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
 
 fn value_as_string(v: &toml::Value) -> Result<String, ()> {
     v.as_str().map(str::to_string).ok_or(())
+}
+
+/// create_dir_all returns Ok for an EXISTING directory without checking
+/// anything about it (review F2): the write probe makes "cannot be used
+/// as a directory" (settings delta) true at validation, batched with the
+/// rest, instead of surfacing at init with a path- but not key-named
+/// error. The sentinel is deleted immediately and never matches the
+/// appender's `volhv.` retention prefix.
+fn write_probe(dir: &Path) -> std::io::Result<()> {
+    let sentinel = dir.join(".volhv-write-probe");
+    std::fs::File::create(&sentinel)?;
+    std::fs::remove_file(&sentinel)
 }
 
 /// Spec req: absolute http(s) URL; empty fails; no userinfo; no
@@ -664,6 +688,43 @@ mod tests {
             assert!(msg.contains(key), "{key} missing from: {msg}");
         }
         assert_eq!(e.violations.len(), 4);
+    }
+
+    #[test]
+    fn empty_or_whitespace_directive_fails() {
+        // EnvFilter::try_new("") is Ok(accept-nothing) — "left blank"
+        // must not mean "go dark" (review F1).
+        for blank in ["", "   "] {
+            let dir = with_config(
+                &format!("dir-blank-{:?}", blank),
+                &format!("[log]\ndirective = \"{blank}\"\n"),
+            );
+            let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains("log.directive"), "{blank:?}: {msg}");
+            assert!(msg.contains("must not be empty"), "{blank:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn unwritable_existing_log_dir_named_at_validation() {
+        // create_dir_all says Ok for any existing dir (review F2); the
+        // write probe must catch this at resolution, in the batch.
+        let dir = fixture_dir("log-unwritable");
+        let logs = dir.join("locked");
+        std::fs::create_dir(&logs).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::write(
+            dir.join("volhv.toml"),
+            format!("[log]\npath = \"{}\"\n", logs.display()),
+        )
+        .unwrap();
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("log.path"), "{msg}");
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

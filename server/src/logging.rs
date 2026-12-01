@@ -28,17 +28,23 @@ impl std::fmt::Display for InitError {
 
 impl std::error::Error for InitError {}
 
-/// Filter per design D3: a present-and-valid `RUST_LOG` overrides the
-/// configured directive wholesale; an invalid `RUST_LOG` (or none) falls
-/// back to it. `try_from_default_env` errors on both unset and invalid,
-/// which is exactly the fallback condition. The configured directive was
-/// validated at resolution with the same constructor, so it cannot fail here.
+/// Filter selection per design D3, split so the fallback arm under test
+/// IS the production arm (review F3): `try_from_default_env` errors on
+/// both unset and present-but-invalid `RUST_LOG`, which is exactly the
+/// fallback condition. The configured directive was validated at
+/// resolution with the same constructor, so it cannot fail here.
+fn select_filter<E: std::fmt::Display>(
+    from_env: Result<EnvFilter, E>,
+    directive: &str,
+) -> EnvFilter {
+    from_env.unwrap_or_else(|_| {
+        EnvFilter::try_new(directive)
+            .expect("log.directive validated at resolution by the same parser")
+    })
+}
+
 fn build_filter(settings: &Settings) -> EnvFilter {
-    match EnvFilter::try_from_default_env() {
-        Ok(f) => f,
-        Err(_) => EnvFilter::try_new(&settings.log.directive)
-            .expect("log.directive validated at resolution by the same parser"),
-    }
+    select_filter(EnvFilter::try_from_default_env(), &settings.log.directive)
 }
 
 /// ANSI iff stderr is a terminal and no non-empty `NO_COLOR` is set
@@ -66,7 +72,12 @@ fn build_file_writer(
         .max_log_files(keep)
         .latest_symlink("log.latest")
         .build(dir)
-        .map_err(|e| InitError(format!("cannot open log directory {}: {e}", dir.display())))?;
+        .map_err(|e| {
+            InitError(format!(
+                "log.path: cannot open log directory {}: {e}",
+                dir.display()
+            ))
+        })?;
     Ok(
         tracing_appender::non_blocking::NonBlockingBuilder::default()
             .lossy(false)
@@ -90,12 +101,10 @@ fn wrapped_panic_hook() -> Box<dyn Fn(&std::panic::PanicHookInfo) + Send + Sync 
 /// off, since a guard exists only for a constructed `non_blocking` writer.
 /// `main` holds the guard in a named binding to end of `main` (task 3.4).
 pub fn init(settings: &Settings) -> Result<Option<WorkerGuard>, InitError> {
-    std::panic::set_hook(wrapped_panic_hook());
     // The log->tracing bridge is installed by `SubscriberInitExt::init`
     // itself (tracing-subscriber default feature `tracing-log`); a manual
     // LogTracer::init() here would make that built-in install fail with
     // SetLoggerError, which init() panics on (design D1 note).
-
     let filter = build_filter(settings);
     let base = Registry::default().with(filter).with(
         // with_writer is mandatory: fmt::layer()'s default writer is
@@ -108,6 +117,9 @@ pub fn init(settings: &Settings) -> Result<Option<WorkerGuard>, InitError> {
     match &settings.log.path {
         None => {
             base.init();
+            // Hook installed only once a subscriber exists to record
+            // through (review F4); an init error leaves the default hook.
+            std::panic::set_hook(wrapped_panic_hook());
             Ok(None)
         }
         Some(dir) => {
@@ -119,6 +131,7 @@ pub fn init(settings: &Settings) -> Result<Option<WorkerGuard>, InitError> {
                     .compact(),
             )
             .init();
+            std::panic::set_hook(wrapped_panic_hook());
             Ok(Some(guard))
         }
     }
@@ -192,11 +205,16 @@ mod tests {
     }
 
     #[test]
-    fn configured_filter_mutes_debug_keeps_info() {
+    fn fallback_arm_mutes_debug_keeps_warn() {
+        // The production fallback arm of select_filter, exercised through
+        // the same function production calls (review F3).
         let buf = SharedBuffer::default();
         let settings = settings_with_path(None);
         let dispatcher = Registry::default()
-            .with(build_filter_without_env(&settings))
+            .with(select_filter(
+                Err::<EnvFilter, _>("RUST_LOG unset or invalid"),
+                &settings.log.directive,
+            ))
             .with({
                 let b = buf.clone();
                 tracing_subscriber::fmt::layer()
@@ -212,10 +230,28 @@ mod tests {
         assert!(out.contains("warning-line"), "{out}");
     }
 
-    // RUST_LOG manipulation is process-global; the env-override and
-    // invalid-env-fallback arms are proven by CLI probe 5.1(d).
-    fn build_filter_without_env(settings: &Settings) -> EnvFilter {
-        EnvFilter::try_new(&settings.log.directive).unwrap()
+    #[test]
+    fn env_arm_overrides_configured_directive_wholesale() {
+        // Precedence itself is load-tested here: a regression swapping the
+        // arms of select_filter flips this (configured "warn" would mute
+        // the env-governed debug event). Shell probe 5.1(d) is the
+        // end-to-end twin; this is the repeatable one.
+        let buf = SharedBuffer::default();
+        let dispatcher = Registry::default()
+            .with(select_filter::<std::convert::Infallible>(
+                Ok(EnvFilter::new("volhv=debug")),
+                "warn", // configured: would drop debug if it governed
+            ))
+            .with({
+                let b = buf.clone();
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || b.clone())
+            });
+        tracing::subscriber::with_default(dispatcher, || {
+            tracing::debug!(target: "volhv", "env-override-visible");
+        });
+        assert!(buf.contents().contains("env-override-visible"));
     }
 
     #[test]

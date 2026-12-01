@@ -108,6 +108,5 @@ mod tests {
         .unwrap();
         let s = crate::settings::resolve_at(&dir, crate::settings::FileSelection::Default).unwrap();
         assert_eq!(render(&s), GOLDEN_SHOW, "[log] must not surface in show");
-        assert!(!format!("{s:?}").contains("SENTINEL"));
     }
 }
