@@ -39,6 +39,9 @@ mod tests {
                 key: Some(Secret::new(key.into())),
             },
             log: crate::settings::LogSettings::default(),
+            database: crate::settings::DatabaseSettings {
+                url: "sqlite:///test/dev.db".into(),
+            },
         }
     }
 
@@ -80,6 +83,9 @@ mod tests {
                 key: None,
             },
             log: crate::settings::LogSettings::default(),
+            database: crate::settings::DatabaseSettings {
+                url: "sqlite:///test/dev.db".into(),
+            },
         };
         assert!(render(&s).contains("absent"));
     }
@@ -108,6 +114,15 @@ mod tests {
         .unwrap();
         let s = crate::settings::resolve_at(&dir, crate::settings::FileSelection::Default).unwrap();
         assert_eq!(render(&s), GOLDEN_SHOW, "[log] must not surface in show");
+
+        // server-block-store 2.6: same rule for the new [database] section.
+        std::fs::write(
+            dir.join("volhv.toml"),
+            "[log]\ndirective = \"debug\"\nkeep = 3\npath = \"logs\"\n[database]\nurl = \"sqlite://./golden.db\"\n",
+        )
+        .unwrap();
+        let s = crate::settings::resolve_at(&dir, crate::settings::FileSelection::Default).unwrap();
+        assert_eq!(render(&s), GOLDEN_SHOW, "[database] must not surface in show");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -18,3 +18,15 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "ansi"] }
 tracing-appender = "0.2.5"
 tracing-panic = "0.1.4"
+# pinned per openspec/changes/server-block-store (crates.io checked 2026-12-01)
+# sqlx defaults are ["any","macros","migrate","json"] (v0.9.1 root Cargo.toml),
+# carry no TLS provider; `migrate!` needs macros+migrate, `json` binds json
+# types. sqlite stays bundled — never sqlite-unbundled.
+sqlx = { version = "0.9.1", features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "time"] }
+# v3 Generator API (MonotonicUlid is the removed 1.x type)
+ulid = "3.0.0"
+serde_json = "1.0.154"
+
+[dev-dependencies]
+tempfile = "3.27.0"

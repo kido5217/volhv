@@ -59,10 +59,23 @@ impl Default for LogSettings {
     }
 }
 
+/// Compiled default for `[database]` — server-block-store design D5. The
+/// location itself is relative; resolution absolutizes it against the
+/// resolve-time cwd (the `log.path` rule, `.` components dropped).
+pub const DEFAULT_DB_URL: &str = "sqlite://./dev.db";
+
+/// No `Default` impl: a bare struct literal would carry the UN-absolutized
+/// compiled default and look like a resolved value.
+#[derive(Debug)]
+pub struct DatabaseSettings {
+    pub url: String,
+}
+
 #[derive(Debug)]
 pub struct Settings {
     pub llm: LlmSettings,
     pub log: LogSettings,
+    pub database: DatabaseSettings,
 }
 
 /// All violations found in one resolution pass. Messages are synthesized
@@ -169,6 +182,17 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
                 l.rest
                     .keys()
                     .map(|k| format!("unrecognized settings key: log.{k}"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
+    unknown.extend(
+        raw.database
+            .as_ref()
+            .map(|d| {
+                d.rest
+                    .keys()
+                    .map(|k| format!("unrecognized settings key: database.{k}"))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default(),
@@ -297,6 +321,61 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
         None => None,
     };
 
+    // [database] — server-block-store design D5. Hand-rolled `sqlite://` rule:
+    // it rejects every character sqlx 0.9.1's parser reinterprets (`?` query
+    // split, `%` percent-decode, `#` fragment, exact `:memory:` special case;
+    // sqlx-sqlite options/parse.rs), so an accepted value reaches
+    // SqliteConnectOptions::from_str unchanged — the spec's literal-path
+    // promise holds at the open boundary. Interior whitespace stays legal
+    // (no WHATWG host-relocation hazard here).
+    let rawdb = raw.database.unwrap_or_default();
+    let database_part_default = DEFAULT_DB_URL
+        .strip_prefix("sqlite://")
+        .expect("compiled default carries its prefix");
+
+    // At most one violation per resolution for this key: the probe runs only
+    // when the shape and absolutization passed. The violation arms' placeholder
+    // url is never consumed — the non-empty batch returns Err below.
+    let database_url = match rawdb.url.as_ref().map(value_as_string) {
+        Some(Err(_)) => {
+            violations.push(format!("{display}: database.url: expected a string"));
+            String::new()
+        }
+        Some(Ok(s)) => match database_url_shape(&s).and_then(|part| absolutize(cwd, part)) {
+            Ok((url, abs)) => {
+                // Usability probe for file-supplied values only (spec): the
+                // same create-and-write-probe rule as log.path, on the
+                // parent of the resolved file location.
+                let dir = abs.parent().unwrap_or(&abs);
+                match std::fs::create_dir_all(dir).and_then(|()| write_probe(dir)) {
+                    Ok(()) => url,
+                    Err(e) => {
+                        violations.push(format!(
+                            "{display}: database.url: cannot create or write database directory: {e}"
+                        ));
+                        String::new()
+                    }
+                }
+            }
+            Err(why) => {
+                violations.push(format!("{display}: database.url: {why}"));
+                String::new()
+            }
+        },
+        // The compiled default is absolutized like a supplied value but
+        // never probed (design D5): a read-only cwd must not break
+        // `settings show` on a store nothing opens yet. The post-absolutize
+        // denylist still applies: the cwd itself can introduce a rejected
+        // character.
+        None => match absolutize(cwd, database_part_default) {
+            Ok((url, _)) => url,
+            Err(why) => {
+                violations.push(format!("{display}: database.url: {why}"));
+                String::new()
+            }
+        },
+    };
+
     if !violations.is_empty() {
         return Err(SettingsError { violations });
     }
@@ -308,6 +387,7 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
             path,
             keep,
         },
+        database: DatabaseSettings { url: database_url },
     })
 }
 
@@ -411,6 +491,95 @@ fn normalized_http_url(s: &str) -> Option<String> {
         .then(|| u.as_str().to_owned())
 }
 
+/// Shape-validate a supplied `database.url`, returning the path part after
+/// the literal `sqlite://` prefix. Every error names the key (at the call
+/// site) and echoes at most an RFC-3986-alphabet scheme token — the
+/// credential-no-echo discipline of `llm.url` (`postgres://user:pw@h/db`
+/// may say `postgres`, never `pw`). Escapes need no special handling:
+/// TOML decodes them into real chars before this sees the value.
+fn database_url_shape(s: &str) -> Result<&str, String> {
+    if s.is_empty() {
+        return Err("must not be empty".to_string());
+    }
+    if s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) {
+        return Err("must not have leading or trailing whitespace".to_string());
+    }
+    if s.contains(char::is_control) {
+        return Err("must not contain control characters".to_string());
+    }
+    let part = match s.strip_prefix("sqlite://") {
+        Some(part) => part,
+        None => {
+            // A one-slash `sqlite:/path` typo deserves its own message: it
+            // uses the one supported scheme, just malformed — calling that
+            // an "unsupported scheme" sends the reader to the wrong fix.
+            return Err(match scheme_token(s) {
+                Some("sqlite") => {
+                    "expected the `sqlite://` prefix (two slashes before the path)".to_string()
+                }
+                Some(token) => {
+                    format!("unsupported scheme `{token}`, expected the `sqlite://` prefix")
+                }
+                None => "expected the `sqlite://` prefix".to_string(),
+            });
+        }
+    };
+    if part.is_empty() {
+        return Err("must not be empty: the path part after sqlite:// is empty".to_string());
+    }
+    check_literal_path(part)?;
+    Ok(part)
+}
+
+/// The `?`/`#`/`%`/`:memory:` denylist — sqlx's parser percent-decodes the
+/// filename and splits the query at `?`, and special-cases exactly
+/// `:memory:`; those characters are silent path-substitution channels.
+/// Applied to the supplied path part AND to the reconstructed absolute
+/// value (design D5: the resolve-time cwd can reintroduce them).
+fn check_literal_path(part: &str) -> Result<(), String> {
+    if part.contains(['?', '#', '%']) {
+        return Err("must not contain `?`, `#`, or `%`".to_string());
+    }
+    if part == ":memory:" {
+        return Err("the in-memory path part `:memory:` is not supported".to_string());
+    }
+    Ok(())
+}
+
+/// The RFC 3986 scheme token present at the head (`scheme:`), if any.
+/// Restricted to the scheme alphabet on purpose: the token is echo-safe —
+/// it can never carry userinfo, a secret, or control characters.
+fn scheme_token(s: &str) -> Option<&str> {
+    let (head, _) = s.split_once(':')?;
+    head.chars().next()?.is_ascii_alphabetic().then_some(())?;
+    head.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        .then_some(head)
+}
+
+/// Anchor a relative path part at the resolve-time cwd (the `log.path`
+/// rule) and drop `.` (CurDir) components, so the default `./dev.db`
+/// yields exactly `<cwd>/dev.db`. Returns the reconstructed
+/// `sqlite://<abs>` string plus the absolute path. The denylist re-checks
+/// the reconstructed value: a cwd introducing a rejected character fails
+/// startup naming the key.
+fn absolutize(cwd: &Path, part: &str) -> Result<(String, PathBuf), String> {
+    let joined = if Path::new(part).is_absolute() {
+        PathBuf::from(part)
+    } else {
+        cwd.join(part)
+    };
+    let abs: PathBuf = joined
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    let abs_str = abs
+        .to_str()
+        .ok_or("the resolved path is not valid UTF-8")?;
+    check_literal_path(abs_str)?;
+    Ok((format!("sqlite://{abs_str}"), abs))
+}
+
 /// File shape: typed fields are raw `toml::Value`s so a wrong type is
 /// reported by us (sanitized) instead of by serde (which quotes the
 /// offending value). Unknown keys are collected, not denied, for the
@@ -423,6 +592,16 @@ fn normalized_http_url(s: &str) -> Option<String> {
 struct RawFile {
     llm: Option<RawLlm>,
     log: Option<RawLog>,
+    database: Option<RawDatabase>,
+    #[serde(flatten)]
+    rest: HashMap<String, toml::Value>,
+}
+
+/// Deliberately NOT `Debug` (same reason as `RawLlm`).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawDatabase {
+    url: Option<toml::Value>,
     #[serde(flatten)]
     rest: HashMap<String, toml::Value>,
 }
@@ -539,6 +718,9 @@ mod tests {
                 key: Some(Secret::new("SENTINEL-B-value".into())),
             },
             log: LogSettings::default(),
+            database: DatabaseSettings {
+                url: "sqlite:///test/dev.db".into(),
+            },
         };
         let dbg = format!("{settings:?}");
         assert!(!dbg.contains("SENTINEL-B-value"));
@@ -945,5 +1127,289 @@ mod tests {
         assert_eq!(s.log.directive, DEFAULT_LOG_DIRECTIVE);
         assert_eq!(s.log.keep, DEFAULT_LOG_KEEP);
         assert!(s.llm.key.is_some(), "placeholder key present");
+        // server-block-store 2.6: the [database] section is present with
+        // keys commented, so resolution lands on the compiled default
+        // absolutized against the (here: root) resolution cwd.
+        assert_eq!(s.database.url, "sqlite:///dev.db");
+    }
+
+    // ---- [database] (server-block-store) ----
+
+    #[test]
+    fn database_absent_yields_absolutized_default() {
+        let dir = fixture_dir("db-absent");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.database.url, format!("sqlite://{}/dev.db", dir.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_relative_file_value_absolutizes_without_dot() {
+        // Spec "Relative supplied path is absolutized" + task 2.3:
+        // `./dev.db` yields exactly <cwd>/dev.db, no `.` component.
+        let dir = with_config("db-rel", "[database]\nurl = \"sqlite://./alt.db\"\n");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.database.url, format!("sqlite://{}/alt.db", dir.display()));
+        assert!(!s.database.url.contains("/./"), "{}", s.database.url);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_url_non_string_fails_without_echoing() {
+        let dir = with_config("db-type", "[database]\nurl = 4242\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("database.url: expected a string"), "{msg}");
+        assert!(!msg.contains("4242"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_url_empty_and_prefix_only_fail() {
+        for bad in ["", "sqlite://"] {
+            let dir = with_config(
+                &format!("db-empty-{}", bad.len()),
+                &format!("[database]\nurl = \"{bad}\"\n"),
+            );
+            let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains("database.url"), "{bad:?}: {msg}");
+            assert!(msg.contains("must not be empty"), "{bad:?}: {msg}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn database_url_schemeless_names_required_prefix() {
+        let dir = with_config("db-noscheme", "[database]\nurl = \"./dev.db\"\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("database.url"), "{msg}");
+        assert!(msg.contains("sqlite://"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_url_unsupported_scheme_echoes_only_the_token() {
+        // Mirror of the llm.url credential tests: the scheme names itself,
+        // the userinfo remainder never appears.
+        let dir = with_config(
+            "db-scheme",
+            "[database]\nurl = \"postgres://user:SENTINEL-DB@h/db\"\n",
+        );
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("database.url"), "{msg}");
+        assert!(msg.contains("postgres"), "{msg}");
+        assert!(!msg.contains("SENTINEL-DB"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_url_one_slash_typo_names_the_real_mistake() {
+        // `sqlite:/path` uses the one supported scheme: the error must point
+        // at the missing slash, not the wrong fix of an unsupported scheme.
+        let dir = with_config("db-oneslash", "[database]\nurl = \"sqlite:/tmp/SENTINEL-DB.db\"\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("database.url"), "{msg}");
+        assert!(msg.contains("two slashes"), "{msg}");
+        assert!(!msg.contains("unsupported"), "{msg}");
+        assert!(!msg.contains("SENTINEL-DB"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_url_control_chars_and_edge_whitespace_fail_raw_or_escaped() {
+        // Raw tab is legal TOML inside a basic string; the \\t and \\uXXXX
+        // forms are decoded by TOML into the same control char. All must
+        // fail, and the value's sentinel must appear nowhere.
+        for bad in [
+            "sqlite:///a\tb/SENTINEL-DB.db",
+            "sqlite:///a\\tb/SENTINEL-DB.db",
+            "sqlite:///a\\u0001b/SENTINEL-DB.db",
+            " sqlite://./dev.db",
+            "\\tsqlite://./dev.db",
+            "sqlite://./dev.db ",
+        ] {
+            let dir = with_config(
+                &format!("db-ctrl-{}", bad.len()),
+                &format!("[database]\nurl = \"{bad}\"\n"),
+            );
+            let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains("database.url"), "{bad:?}: {msg}");
+            assert!(!msg.contains("SENTINEL-DB"), "{bad:?}: {msg}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn database_url_parser_substitution_characters_rejected() {
+        // sqlx percent-decodes and query-splits: `?`, `#`, `%`, and the
+        // exact `:memory:` path part are rejected at shape validation.
+        for bad in [
+            "sqlite:///a/b?mode=ro",
+            "sqlite:///a%2Fb.db",
+            "sqlite:///a#b.db",
+            "sqlite://:memory:",
+        ] {
+            let dir = with_config(
+                &format!("db-deny-{}", bad.len()),
+                &format!("[database]\nurl = \"{bad}\"\n"),
+            );
+            let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains("database.url"), "{bad:?}: {msg}");
+            assert!(!msg.contains("mode=ro"), "{bad:?}: {msg}");
+            assert!(!msg.contains("%2F"), "{bad:?}: {msg}");
+            assert!(!msg.contains("#b.db"), "{bad:?}: {msg}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn database_interior_whitespace_resolves_through_the_probe() {
+        // Task 2.2: asserted against the probe passing (the location is
+        // really created and written), not just the shape.
+        let dir = fixture_dir("db-space");
+        let spaced = dir.join("My Projects");
+        let url = format!("sqlite://{}/dev.db", spaced.display());
+        std::fs::write(
+            dir.join("volhv.toml"),
+            format!("[database]\nurl = \"{url}\"\n"),
+        )
+        .unwrap();
+        let s = resolve_at(&dir, FileSelection::Default).expect("interior space is legal");
+        assert_eq!(s.database.url, url, "absolute supplied value is verbatim");
+        assert!(spaced.is_dir(), "probe created the parent directory");
+        let leftovers: Vec<_> = std::fs::read_dir(&spaced)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".volhv-write-probe")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "probe cleaned up: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolved_database_url_survives_sqlx_parser_verbatim() {
+        // Task 2.3: the stored string goes to SqliteConnectOptions::from_str
+        // without further rewriting — the round-trip keeps the filename.
+        use std::str::FromStr;
+        let dir = fixture_dir("db-fromstr");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        let opts = sqlx::sqlite::SqliteConnectOptions::from_str(&s.database.url)
+            .expect("resolved url parses");
+        assert_eq!(opts.get_filename(), dir.join("dev.db").as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cwd_with_rejected_characters_names_database_url() {
+        // Design D5: absolutization re-checks the denylist — the cwd itself
+        // can introduce a substitution character. Default and supplied
+        // values are both anchored against it.
+        for (name, ch) in [("pct", '%'), ("que", '?'), ("frag", '#')] {
+            let dir = std::env::temp_dir().join(format!(
+                "volhv-db-cwd-{name}{ch}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains("database.url"), "{ch}: {msg}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn database_unwritable_supplied_location_names_the_key() {
+        if running_as_root() {
+            eprintln!("skipping as root: /proc and mode 000 are not enforced for uid 0");
+            return;
+        }
+        // Parent cannot be created…
+        let dir = fixture_dir("db-unwritable");
+        std::fs::write(
+            dir.join("volhv.toml"),
+            "[database]\nurl = \"sqlite:///proc/volhv-nope/dev.db\"\n",
+        )
+        .unwrap();
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        assert!(e.to_string().contains("database.url"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // …and the create_dir_all-Ok-for-existing trap: an existing
+        // mode-000 parent must fail the write probe (mirrors log.path).
+        let dir = fixture_dir("db-locked");
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::write(
+            dir.join("volhv.toml"),
+            format!("[database]\nurl = \"sqlite://{}/dev.db\"\n", locked.display()),
+        )
+        .unwrap();
+        let outcome = resolve_at(&dir, FileSelection::Default);
+        // Cleanup before asserting (test hygiene, as in the log-path twin).
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = outcome.unwrap_err();
+        assert!(e.to_string().contains("database.url"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_cwd_without_config_resolves_database_default() {
+        // Spec: the compiled default is never probed — a read-only working
+        // directory must not break resolution for a store nothing opens yet.
+        if running_as_root() {
+            eprintln!("skipping as root: mode bits are not enforced for uid 0");
+            return;
+        }
+        let dir = fixture_dir("db-readonly");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let outcome = resolve_at(&dir, FileSelection::Default);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = outcome.expect("unprobed default survives a read-only cwd");
+        assert_eq!(s.database.url, format!("sqlite://{}/dev.db", dir.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_key_in_database_names_the_dotted_path() {
+        let dir = with_config("db-typo", "[database]\nurs = \"SENTINEL-DK\"\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("unrecognized settings key: database.urs"),
+            "{msg}"
+        );
+        assert!(!msg.contains("SENTINEL-DK"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_violations_batch_with_the_rest() {
+        let dir = with_config(
+            "db-batch",
+            "top_level_junk = 1\n[database]\nurl = \"postgres://user:SENTINEL-DB@h/db\"\nbogus = 1\n",
+        );
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        for needle in ["top_level_junk", "database.bogus", "database.url"] {
+            assert!(msg.contains(needle), "{needle} missing from: {msg}");
+        }
+        assert!(msg.contains("postgres"), "{msg}");
+        assert!(!msg.contains("SENTINEL-DB"), "{msg}");
+        assert_eq!(e.violations.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

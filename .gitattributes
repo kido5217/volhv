@@ -1,0 +1,3 @@
+# sqlx embeds a content hash of every migration: line-ending drift would
+# rerun or reject migrations. Keep SQL byte-stable across checkouts.
+*.sql text eol=lf
