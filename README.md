@@ -1,9 +1,10 @@
 # volhv
 
 LLM harness with server-held project state and rich visualisation.
-Live capability specs: `openspec/specs/` (currently: settings). The block-graph
-domain model is under re-examination after Loro fit-verification findings; its
-first draft was removed (see git history at 40e43eb).
+Live capability specs: `openspec/specs/` (currently: settings, logging). The
+block-graph domain model was settled after Loro fit-verification; the build
+sequence and binding invariants live in `PLAN.md`, the storage design in the
+`server-block-store` change.
 
 ## Development
 
