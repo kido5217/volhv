@@ -427,10 +427,13 @@ mod tests {
         let content = "svc[mod{file=\"a b\"}]=trace";
         assert_eq!(canonical_directive(content), content);
         assert!(EnvFilter::try_new(content).is_ok());
-        // 6. Inside a token (e.g. "vol hv=debug"): as-written darkness
-        //    like any nonexistent target — the parse is faithful, no
-        //    normalization may rewrite token interiors. Pinned loud-or-
-        //    as-written, not part of the padding contract.
+        // 6. Inside a token (e.g. "vol hv=debug"): Ok with target
+        //    "vol hv" — matches nothing, as-written darkness like any
+        //    nonexistent target. The parse is FAITHFUL here (no slice
+        //    skew), so no normalization may rewrite token interiors;
+        //    pinned Ok to mark the out-of-contract boundary — if a
+        //    crate change ever flips this to Err, re-read this table.
+        assert!(EnvFilter::try_new("vol hv=debug").is_ok());
         assert!(EnvFilter::try_new("volhv=verbose").is_err());
     }
 

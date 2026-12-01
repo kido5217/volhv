@@ -755,6 +755,14 @@ mod tests {
         let dir = with_config("log-padded-eq", "[log]\ndirective = \"volhv =debug\"\n");
         let s = resolve_at(&dir, FileSelection::Default).expect("padded is valid");
         assert_eq!(s.log.directive, "volhv=debug");
+        // Round-8 F1 bracket form asserted at the settings entrance
+        // (tasks 2.2), not only in the logging-side table.
+        let dir = with_config(
+            "log-padded-br",
+            "[log]\ndirective = \"volhv [server]=debug\"\n",
+        );
+        let s = resolve_at(&dir, FileSelection::Default).expect("padded is valid");
+        assert_eq!(s.log.directive, "volhv[server]=debug");
     }
 
     #[test]
