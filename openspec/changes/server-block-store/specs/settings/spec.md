@@ -30,7 +30,7 @@ At resolution time the server SHALL reject a `database.url` that is not a string
 
 #### Scenario: Control characters rejected
 - **WHEN** the config file sets a `database.url` containing a control character, raw or escaped
-- **THEN** startup fails with an error naming `database.url` and the value never resolves to a path the operator did not write
+- **THEN** startup fails with an error naming `database.url` without echoing the value, and the value never resolves to a path the operator did not write
 
 #### Scenario: Non-string url rejected
 - **WHEN** the config file sets `database.url = 42`
