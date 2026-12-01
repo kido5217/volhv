@@ -24,5 +24,5 @@ The repo has no Cargo project yet and no agreed way to give the server its confi
 ## Impact
 
 - New: `Cargo.toml` (workspace), `server/` crate (`src/main.rs`, `src/settings/`), `volhv.example.toml`, tests.
-- Dependencies added: `config`, `clap`, `serde` (versions pinned at implementation time); no async runtime or web framework — this binary only resolves and prints settings.
+- Dependencies added: `clap`, `serde`, `toml`, `url` (pinned at implementation; `config` tried and dropped — see design D1); no async runtime or web framework — this binary only resolves and prints settings.
 - No database, no HTTP surface, no LLM calls in this change.

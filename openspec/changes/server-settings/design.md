@@ -18,15 +18,16 @@ Greenfield: no Cargo project exists; this change creates it. See `proposal.md` �
 
 ## Decisions
 
-### D1 — Crate: `config` + `clap`, not `confique`/`figment`
-`config` (active as of 2026-09): layered sources with the exact `defaults < file` recipe; `clap` for `--config` only. `confique` (active, typed-derive) was the runner-up; its file support rides a companion crate (`serfig`), and its built-in ladder bakes the layer set into the derive, while `config`'s explicit `add_source` list makes the deferrals visible at the call site. `figment` is dormant (2024-05), rejected. Survey sources: crates.io freshness check + rust-cli-recommendations + config-loading best-practice docs, 2026-12-01.
+### D1 — Crates: `clap` + `toml` + `serde` + `url`, not `confique`/`figment`/`config`
+`clap` for `--config` only; `toml` + `serde` for the file layer; `url` for the spec's http/https criterion (hand-rolled scheme checks parse incorrectly on edge cases); `Secret` local (D2).
+*Implementation-time revision:* the survey's first pick, the `config` crate, was tried and dropped. Its error display renders its own context for parse/type failures; spec req 4 requires errors that provably never contain key values, which needs byte-exact control over every error string — a two-layer ladder needs no merge engine anyway. `config` may re-enter when the env layer adds merge ergonomics worth the auditability loss; revisit then. `confique` (active, typed-derive) was the runner-up; its file support rides a companion crate (`serfig`) and its built-in ladder bakes the layer set into the derive — the hand-rolled resolver keeps the layer list visible at the call site. `figment` is dormant (2024-05), rejected. Survey sources: crates.io freshness check + rust-cli-recommendations + config-loading best-practice docs, 2026-12-01.
 *Versions pinned at implementation from docs.rs; not asserted here.*
 
 ### D2 — Secret as a local `SecretString` newtype
 `settings::Secret` wraps `String`; implements `Debug` as `Secret([REDACTED])`, no `Display`, no `Serialize`; plaintext only via explicit `expose()` at the (future) call site. Chosen over `secrecy` crate (dormant since 2024-10; our needs are 20 lines and two tests). Spec requirement "secrets never leak" is then enforced by the type system.
 
 ### D3 — Resolve signature and the compiled-defaults table
-`resolve(file_selection: FileSelection) -> Result<Settings, SettingsError>` where internally: `Config::builder().add_source(defaults_layer).add_source(file_layer).build()`. A future env layer is one `add_source` inserted between file and the (future) CLI-value layer — precedence discussion of the explore phase is recorded in the function's comment ladder. Errors collect all violations (never partial secrets), name each setting, and reject unrecognized keys (`deny_unknown_fields`).
+`resolve(file_selection: FileSelection) -> Result<Settings, SettingsError>`, hand-rolled two layers per D1: resolve the path (`FileSelection::Default` = cwd `volhv.toml` if present; `Explicit` must exist), read the file into `RawFile` (syntax gate first: parse to `toml::Value`, then shape into raw-value fields with unknown keys *collected* via serde-flatten — `deny_unknown_fields` is incompatible with flatten and aborts at first error, while collection feeds the all-violations-at-once requirement), then check each field (stringness; `url` via the `url` crate, storing the normalized string so the stored value is the validated one; non-empty key → `Secret`) falling back to the compiled-defaults table. A future env layer is another read step feeding the same violation-collecting checks between file and the (future) CLI-value layer. Every error message is a template synthesized in this module — parse failures carry only path + line/character column, never a library error Display, because toml/serde messages echo source values.
 
 | setting | compiled default | rationale |
 |---------|------------------|-----------|
@@ -41,9 +42,9 @@ Cargo workspace at root; crate `server/` holds the binary `volhv`: `main.rs` (pa
 
 ## Risks / Tradeoffs
 
-- [Env-var layer deferred means deployment story is "a file exists where you run"] → documented; adding `Environment::prefixed("VOLHV_")` later is additive per D3, no migration.
+- [Env-var layer deferred means deployment story is "a file exists where you run"] → documented; adding a `VOLHV_`-prefixed env read later is additive per D3, no migration.
 - [`settings show` redaction is the only *tested* leak surface; future `tracing` fields could bypass it] → D2 makes `{settings:?}` safe; leak tests assert on `Debug` of the whole `Settings`, not just the show command.
-- [`config` crate errors are low-provenance ("missing field url") ] → resolver wraps them with source + path context; acceptable vs. figment's stagnation.
+- [Self-synthesized messages mean no crate gives us errors for free — each future layer must add its own sanitized validation path] → the template pattern is established in `settings/` (name the setting, never the value; position-only parse errors); audit surface is one module.
 - [Placeholder key committed in example file could normalize committed keys] → example file carries a header comment: placeholder only; real keys go in the gitignored `volhv.toml`.
 - [The gitignored `volhv.toml` will hold a real secret in a plain file] → single-operator box, file perms are the operator's; a world-readable-file warning at startup is cheap hardening for a later change.
 
