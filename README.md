@@ -14,4 +14,4 @@ nix develop          # or: direnv allow (needs nix-direnv host-side)
 ```
 
 Pinned toolchain: Rust 1.99.x, Node 24 + pnpm, sqlx-cli, just.
-Planning work: `openspec status --change block-graph-model`.
+Planning work: `openspec list` (active changes) and `openspec validate --specs`.
