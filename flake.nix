@@ -8,11 +8,11 @@
   outputs =
     { nixpkgs, ... }:
     let
+      # Linux only: shellHook fixes are Linux-specific (LD_LIBRARY_PATH);
+      # add darwin back only if a macOS box will actually host the server
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
-        "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
     in
@@ -35,8 +35,8 @@
               pkgs.cargo
               pkgs.clippy
               pkgs.rustfmt
-              pkgs.rust-analyzer
-              pkgs.sqlx-cli # built with sqlite/postgres/mysql features
+              pkgs.rust-analyzer # wrapper defaults RUST_SRC_PATH to bundled rust-lib-src
+              pkgs.sqlx-cli # sqlite feature verified live (db create/drop round-trip)
               pkgs.pkg-config
               pkgs.openssl # native-tls for SQLx/Axum
               pkgs.sqlite
@@ -61,13 +61,10 @@
                 ]
               }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-              # sqlx-cli convention; override per shell or via a real .env later
+              # sqlx-cli convention; override per shell. (If a real .env is ever
+              # wanted, it needs source_env_if_exists .env in .envrc — use flake
+              # does not source it.)
               export DATABASE_URL="''${DATABASE_URL:-sqlite://''${PWD}/dev.db}"
-
-              # let direnv caches work without an interactive prompt
-              if [ -n "''${DIRENV_FILE:-}" ]; then
-                command -v direnv >/dev/null 2>&1 && direnv allow . >/dev/null 2>&1 || true
-              fi
             '';
           };
         }

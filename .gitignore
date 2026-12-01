@@ -9,7 +9,8 @@ node_modules/
 dist/
 .nuxt/
 .output/
-node_modules/.cache/
+.data/
+*.log
 
 # nix build results
 result

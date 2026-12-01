@@ -25,9 +25,9 @@ Blocks (prompt, response, model, usage, timing, provenance) are immutable once t
 *Why per-project docs:* sync and handoff are per-project; the browser subscribes to exactly the doc it renders; project enumeration is trivial SQL rows.
 
 ### D2 — The graph stays a tree; graft is cherry-pick
-Branching: any block may gain child branches (fork edge). Grafting work from a branch into the trunk creates a **new block** (content copied, `grafted_from: <block id>` in provenance) appended to the trunk list. The same block id never appears in two lists.
-*Rejected:* shared-id graft (turns the tree into a DAG, making "ancestors of X" depend on which list asks — poisons D3); copy-on-fork at branch creation (duplicates content, severs lineage).
-*Consequence accepted:* deleting a branch never touches the trunk (grafts are independent atoms); grafted blocks carry no branch context — **only self-sufficient work survives promotion**, which is a discipline, not a defect.
+Branching: any block may gain child branches (fork edge); the branch's seed appears in the branch as a **reference to the same block**. The tree invariant in exact form: **every block has exactly one parent edge**; membership of a seed in a branch listing is a reference, not a second parent. Grafting work from a branch into the trunk creates a **new block** (content mirroring the source's active form, `grafted_from: <block id>` in provenance) appended to the trunk list — only grafting mints new ids.
+*Rejected:* shared-id graft (the source would gain a second parent — its fork position **and** a trunk position — making "ancestors of X" depend on which list asks: poisons D3); copy-on-fork at branch creation (duplicates content, severs lineage).
+*Consequences accepted:* deleting a branch prunes its subtree of sub-branches (branch deletion cascades; seeds shared with surviving dialogs and grafted blocks are structurally outside the pruned subtree); grafted blocks carry no branch context — **only self-sufficient work survives promotion**, a discipline, not a defect.
 
 ### D3 — Context = ancestor path, active forms only
 An LLM query at block X sees: blocks on the unique path root→X, each rendered as its active form, in order. Sibling branches and unselected alternatives contribute nothing (Finder's rule: unopened folders don't ride along).
@@ -35,13 +35,14 @@ An LLM query at block X sees: blocks on the unique path root→X, each rendered 
 *Scope of the rule:* ancestor-path governs **conversational model context only**; analytics and export projections (echarts aggregates over every recorded call) read the full event log by design.
 Explicit cross-branch citation is additive later — ids already exist, no schema support needed now.
 
-### D4 — Streaming rides an ephemeral channel; commit is atomic
-Response tokens stream to connected browsers over a plain WebSocket channel (Loro awareness-style, ephemeral). At stream-end: block row inserted in SQLite + ref inserted into the Loro doc — one commit. CRDT never sees per-token ops.
+### D4 — Streaming rides an ephemeral channel; stream-end is a single commit
+Response tokens stream to connected browsers over a plain WebSocket channel (Loro awareness-style, ephemeral). At stream-end: block row inserted in SQLite + ref inserted into the Loro doc — one commit, ordered per D1. CRDT never sees per-token ops.
 Mid-stream handoff: the server keeps the in-flight buffer, so a browser arriving mid-stream receives the partial response then subscribes to the tail.
 *Rejected:* streaming into the Loro text tree (correct but ~1 CRDT op per token); REST-snapshot + poll resume (drifts from the live stream, reinvents version vectors).
 
 ### D5 — Server is the only replica with authority; browsers are caches
 The server holds the canonical Loro replica per project plus encoded checkpoints (`LoroDoc::encode`) + trailing changes for durability. Browser replicas sync via Loro's native version-vector protocol over WebSocket; a fresh browser announces the zero vector and receives the full doc. Disconnect/reconnect = gap diff, no bespoke resume protocol.
+*Cache semantics:* browsers hold no unique durable data. The in-memory buffer of opinion edits made while disconnected is **best-effort** — it merges if it survives to reconnect, and dies with the browser; convergence guarantees apply to delivered state, buffering is not durability.
 *Checkpoint policy:* encode a checkpoint when pending uncheckpointed changes exceed a configurable threshold (default 512) or on stream-idle, whichever comes first; recovery = newest checkpoint + replay of trailing changes, so replay cost is bounded by the threshold.
 
 ### D6 — Forms: new row + mutable pointer
