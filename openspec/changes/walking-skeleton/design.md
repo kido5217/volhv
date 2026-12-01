@@ -1,0 +1,66 @@
+# Design
+
+## Context
+
+The server crate today is a thin binary + lib over settings, logging, and the append-only block store (change 1). This change adds the first network surface. Constraints that shape the approach, most already frozen as project decisions:
+
+- SQLite is the content log; Loro holds only mutable opinions (branch ordering, map entries). The block tree never lives in Loro (LoroTree corruption bugs upstream; no UndoManager either).
+- Loro version skew is lethal: 1.19 binary updates hard-fail 1.18 readers, there is no compat policy, browsers cache WASM. Server must serve the runtime itself, handshake must be version-stamped, binary update format only.
+- Loro `ImportStatus.pending` ops are excluded from snapshots — pending updates must be persisted or restart loses them.
+- Ecosystem survey (2026-12-01): `loro-websocket-server` 0.1.0 is a day-old skeleton whose interval persistence hooks conflict with our transactional persistence rule; the Loro protocol (`loro-dev/protocol`) is the reference wire shape for a future adoption pass. `loro::awareness::EphemeralStore` exists in Rust (per-key LWW, TTL, `encode_all` snapshot, `subscribe_local_updates`; no auto-expiry timer on the Rust side).
+
+## Goals / Non-Goals
+
+**Goals:**
+- One WS wire contract thin enough to survive change 3 and 4 without renegotiation, thick enough to be honest about semantics (version gate, vv catch-up, broadcast-only replicas).
+- The stream-end commit (block row + Loro update + broadcast ordering) proven once, in integration tests, here.
+- A repo layout where frontend work never blocks backend work.
+
+**Non-Goals:**
+- Any authn/z beyond the version stamp; multi-doc rooms; client→server CRDT writes (replicas are read-only until viewport work); canvas/Vue Flow; real provider; ephemeral persistence for late-joiner replay beyond the live window.
+
+## Decisions
+
+### D1 — Hand-rolled vv-exchange in Axum, not the official relay crate
+One WS endpoint (`/ws`) over axum's WS support. Handshake frame `{ type: "hello", loro_version, vv }`; server validates `loro_version` against `loro::LORO_VERSION`, replies `update` = `export(ExportMode::updates(peer_vv))`, then forwards every `subscribe_local_update` payload to all accepted peers. Peer frames other than `hello` close the connection (replicas are read-only in this slice).
+*Why not `loro-websocket-server` 0.1.0:* published one day before planning, v0.1.0 single release, and its `onLoadDocument`/`onSaveDocument` interval model loses exactly the pending updates our persistence rule forbids losing; snapshot-on-join is redundant since vv catch-up is native. We copy the relay *shape* (join → catch-up → broadcast fan-out) without the dependency. *Why not the full Loro protocol now:* multiplexed rooms, acks, and fragmentation solve needs that don't exist yet; adopting `loro-websocket`/`loro-adaptors` on the client would widen the version-pinned surface before it pays off. Revisit at change 4.
+
+### D2 — Ephemeral tokens via `EphemeralStore`, cumulative value per turn
+Server keeps one `EphemeralStore` (60 s inactivity TTL); an in-flight turn writes one key `turn:<prompt-block-id>` whose value is the **cumulative** text so far, batched at ~100 ms (or token boundary, whichever later) so each LWW re-emit costs O(len) but total wire cost stays bounded for skeleton-length responses. Peers get entries via the ephemeral wire: `encode_all` on join (mid-stream joiners recover partial text free), incremental `subscribe_local_updates` bytes thereafter. `remove_outdated` runs on a server timer since Rust has no auto-expiry.
+*Why not custom JSON token frames:* reinvents a second protocol and hand-rolls late-joiner replay. *Why not durable chunk logs (Ably/ChatGPT style):* we explicitly chose disposable replicas; the committed block is the durable artifact.
+Cumulative values are O(n²) per turn by design — acceptable at skeleton scale, revisit only if real turns hurt.
+
+### D3 — Atomic stream-end commit, broadcast strictly after commit
+Turn lifecycle: on submit, append the prompt block through the normal path (block row + its Loro ordering update, one SQL transaction — same as any commit). At stream end: one transaction writes the response block row **and** its Loro update BLOB row; only after commit does the server apply the update to the live document and let `subscribe_local_update` broadcast it, then delete the turn's ephemeral key. Failure/abort: commit nothing, let ephemeral expire, error the submitter; the prompt row stays (append-only). Single in-flight turn — a second submit gets 409-busy.
+*Why strict post-commit broadcast:* replicas must never learn about a block from a transaction that can still roll back; the ephemeral view is the only pre-commit surface, which is exactly why it is non-durable.
+Persistence shape: a `loro_update` table (append-only BLOB + sequence, no triggers needed beyond reuse of the block-commit transaction); at boot the server replays all stored updates into a fresh `LoroDoc` in order, then serves. Replay-on-boot is fine at skeleton scale; compaction to a snapshot is future work.
+
+### D4 — `Provider` trait with scripted impl behind it
+`trait Provider { fn stream(&self, prompt_ctx) -> BoxStream<Token> }` (shape decided by use, exact signature at implementation). Scripted impl replays a canned string chunked with configurable delay and an optional abort-at-N; chosen by settings/CLI at test time, not user-facing config. Change 3 implements the same trait with the real client, so the turn lifecycle, ephemeral plumbing, and commit path stay untouched.
+*Why now:* the trait boundary is the walking skeleton's whole point — change 3 must be a swap, not a refactor.
+
+### D5 — `web/` pnpm + Vite (vanilla-TS), server serves the build
+Root layout: `server/` crate + `web/` pnpm workspace. `loro-crdt` pinned in `web/pnpm-lock.yaml`; the client bundle embeds the npm version string it uses and sends it in `hello`. Dev: Vite dev server proxies `/ws` and API to the server. Prod-ish: `pnpm build` output (JS + wasm) served by Axum from a filesystem path (`web/dist`, overridable for tests); the wasm never comes from a CDN. Mismatch → server closes handshake → page shows a stale-client error banner.
+*Why not hand-extracted wasm:* the lockfile is the pin, and Vite already handles esm+wasm packaging; a no-build-step variant just reinvents half of a bundler.
+Server-side stamp is `loro::LORO_VERSION`; the equality check couples the two artifacts, and CI fails if `Cargo.lock`'s loro and `pnpm-lock.yaml`'s loro-crdt disagree.
+
+### D6 — Wire framing
+Binary WS frames, small discriminated envelope: 1-byte tag (`hello`, `update`, `ephemeral`, `err`) + payload; document/ephemeral payloads are raw Loro export bytes, never re-framed. JSON is used only for the prompt-submission HTTP call (`POST /turn` → 202/409). Keeps the sync path allocation-light and binary-only per the version-skew rule.
+
+## Risks / Trade-offs
+
+- [loro 1.19.x `awareness` module may differ from docs.rs expectations] → first task is a compile spike exercising `EphemeralStore` round-trip Rust↔WASM before anything else builds on it.
+- [Client and server version constants can drift silently between lockfiles] → CI check comparing `Cargo.lock` loro version with `web/pnpm-lock.yaml` loro-crdt version; handshake rejection is the runtime backstop.
+- [`subscribe_local_update` closure needs to reach all peers] → payload goes through a `tokio::sync::broadcast` channel; slow consumers are disconnected on lag rather than blocking the doc (replicas are disposable by doctrine).
+- [Replay-on-boot grows unbounded] → acceptable for skeleton; record as known debt, compaction is a later change (shallow-snapshot path has a known wasm trap bug upstream — another reason not to touch it now).
+- [O(n²) cumulative ephemeral wire cost] → bounded by scripted response length in CI; batching keeps localhost WS comfortable; documented revisit trigger.
+- [Broadcast channel capacity vs token burst from a real provider in change 3] → channel size is a constant chosen for skeleton; change 3's backpressure work is out of scope but the design note flags it.
+
+## Migration Plan
+
+Additive: new settings section (default keeps behavior for existing commands), new tables via sqlx migration, new bin startup path (`volhv serve` subcommand; existing `settings` subcommand unchanged), new `web/` workspace. Rollback = revert the commit; no existing data shape changes, new tables are append-only additions.
+
+## Open Questions
+
+- Exact bind default port (`8765` assumed) — safe to change later; only the settings default and docs move.
+- Whether prompt-submission stays HTTP or becomes a WS frame once change 3 adds cancel semantics — irrelevant to this slice's contract.
