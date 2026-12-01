@@ -1,0 +1,8 @@
+# volhv configuration — copy to `volhv.toml` (gitignored) and adjust.
+# PLACEHOLDER keys only in this file. Real API keys belong in volhv.toml,
+# never here, never in CLI arguments.
+
+[llm]
+url = "https://ai.kido.ws/v1"
+model_id = "Qwen3.8-Flash-Next"
+key = "sk-placeholder"

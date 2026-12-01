@@ -16,6 +16,9 @@ dist/
 result
 result-*
 
+# volhv runtime config (holds the real API key)
+volhv.toml
+
 # local db + secrets
 dev.db*
 .env

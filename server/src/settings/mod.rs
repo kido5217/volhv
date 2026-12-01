@@ -1,0 +1,414 @@
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// Compiled defaults — design D3 table. Not secrets (see design);
+/// the operator's test endpoint and model, embedded so the binary
+/// starts zero-config.
+pub const DEFAULT_URL: &str = "https://ai.kido.ws/v1";
+pub const DEFAULT_MODEL_ID: &str = "Qwen3.8-Flash-Next";
+
+/// An API key. Plaintext is reachable only through `expose()`;
+/// `Debug` is redacted and `Display`/`Serialize` are deliberately absent.
+pub struct Secret(String);
+
+impl Secret {
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    /// The only plaintext accessor. Call sites: the (future) LLM client.
+    #[allow(dead_code)] // consumed by the first provider call (next change)
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret([REDACTED])")
+    }
+}
+
+#[derive(Debug)]
+pub struct LlmSettings {
+    pub url: String,
+    pub model_id: String,
+    pub key: Option<Secret>,
+}
+
+#[derive(Debug)]
+pub struct Settings {
+    pub llm: LlmSettings,
+}
+
+/// All violations found in one resolution pass. Messages are fully
+/// synthesized by this module — no library error Display is embedded —
+/// so no message can echo configured secret values (spec req 4).
+#[derive(Debug)]
+pub struct SettingsError {
+    pub violations: Vec<String>,
+}
+
+impl SettingsError {
+    fn one(violation: String) -> Self {
+        Self {
+            violations: vec![violation],
+        }
+    }
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "settings error:")?;
+        for v in &self.violations {
+            write!(f, "\n  - {v}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+/// CLI's only role: selecting the config file. No setting values travel here.
+#[derive(Debug)]
+pub enum FileSelection {
+    /// `volhv.toml` in the working directory if present; defaults otherwise.
+    Default,
+    /// Explicit `--config` path; absence is an error.
+    Explicit(PathBuf),
+}
+
+pub fn resolve(selection: FileSelection) -> Result<Settings, SettingsError> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| SettingsError::one(format!("cannot read working directory: {e}")))?;
+    resolve_at(&cwd, selection)
+}
+
+pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Settings, SettingsError> {
+    let path = match &selection {
+        FileSelection::Default => {
+            let p = cwd.join("volhv.toml");
+            p.exists().then_some(p)
+        }
+        FileSelection::Explicit(p) => {
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                cwd.join(p)
+            };
+            if !abs.exists() {
+                return Err(SettingsError::one(format!(
+                    "config file not found: {}",
+                    abs.display()
+                )));
+            }
+            Some(abs)
+        }
+    };
+
+    let raw = match &path {
+        None => RawFile::default(),
+        Some(p) => read_file(p)?,
+    };
+
+    let display = path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<defaults>".to_string());
+
+    let mut violations: Vec<String> = Vec::new();
+
+    // Unknown keys, named. Sorted for stable output.
+    let mut unknown: Vec<String> = raw
+        .rest
+        .keys()
+        .map(|k| format!("unrecognized settings key: {k}"))
+        .collect();
+    unknown.extend(
+        raw.llm
+            .as_ref()
+            .map(|l| {
+                l.rest
+                    .keys()
+                    .map(|k| format!("unrecognized settings key: llm.{k}"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
+    unknown.sort();
+    violations.append(&mut unknown);
+
+    let llm = raw.llm.unwrap_or_default();
+
+    let url = match llm.url.as_ref().map(value_as_string) {
+        Some(Err(_)) => {
+            violations.push(format!("{display}: llm.url: expected a string"));
+            DEFAULT_URL.to_string()
+        }
+        Some(Ok(s)) => match normalized_http_url(&s) {
+            Some(normalized) => normalized,
+            None => {
+                violations.push(format!(
+                    "{display}: llm.url: expected an absolute http(s) URL"
+                ));
+                DEFAULT_URL.to_string()
+            }
+        },
+        None => DEFAULT_URL.to_string(),
+    };
+
+    let model_id = match llm.model_id.as_ref().map(value_as_string) {
+        Some(Err(_)) => {
+            violations.push(format!("{display}: llm.model_id: expected a string"));
+            DEFAULT_MODEL_ID.to_string()
+        }
+        Some(Ok(s)) => s,
+        None => DEFAULT_MODEL_ID.to_string(),
+    };
+
+    // Empty or absent => absent; only a non-empty string creates a Secret.
+    let key = match llm.key.as_ref().map(value_as_string) {
+        Some(Err(_)) => {
+            violations.push(format!("{display}: llm.key: expected a string"));
+            None
+        }
+        Some(Ok(s)) => (!s.is_empty()).then(|| Secret::new(s)),
+        None => None,
+    };
+
+    if !violations.is_empty() {
+        return Err(SettingsError { violations });
+    }
+
+    Ok(Settings {
+        llm: LlmSettings { url, model_id, key },
+    })
+}
+
+fn value_as_string(v: &toml::Value) -> Result<String, ()> {
+    v.as_str().map(str::to_string).ok_or(())
+}
+
+/// Spec req: absolute URL with http/https scheme; empty fails.
+/// Returns the normalized URL so the *validated* string is what gets
+/// stored (the parser trims surrounding spaces and strips embedded
+/// tabs/newlines — storing the raw string would hand a future consumer
+/// a value whose reparse differs from what was checked).
+fn normalized_http_url(s: &str) -> Option<String> {
+    let u = url::Url::parse(s).ok()?;
+    (matches!(u.scheme(), "http" | "https") && !u.host_str().unwrap_or_default().is_empty())
+        .then(|| u.as_str().to_owned())
+}
+
+/// File shape: typed fields are raw `toml::Value`s so a wrong type is
+/// reported by us (sanitized) instead of by serde (which quotes the
+/// offending value). Unknown keys are collected, not denied, for the
+/// same reason — aggregation over first-error, naming over echoing.
+/// Deliberately NOT `Debug`: these structs hold the key in plaintext
+/// between read and `Settings` construction (design D2: redaction must
+/// survive `{:?}` anywhere).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawFile {
+    llm: Option<RawLlm>,
+    #[serde(flatten)]
+    rest: HashMap<String, toml::Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawLlm {
+    url: Option<toml::Value>,
+    model_id: Option<toml::Value>,
+    key: Option<toml::Value>,
+    #[serde(flatten)]
+    rest: HashMap<String, toml::Value>,
+}
+
+fn read_file(p: &Path) -> Result<RawFile, SettingsError> {
+    let display = p.display().to_string();
+    let text = std::fs::read_to_string(p)
+        .map_err(|e| SettingsError::one(format!("{display}: cannot read config file: {e}")))?;
+
+    // Syntax first, as plain Value — success here proves the shape pass
+    // failure below can only be structural, never syntactic.
+    // (toml 1.x: from_str parses a document; FromStr<Value> is inline-only.)
+    if let Err(e) = toml::from_str::<toml::Value>(&text) {
+        return Err(SettingsError::one(format!(
+            "{display}: invalid TOML ({})",
+            position(&text, e.span())
+        )));
+    }
+    toml::from_str::<RawFile>(&text).map_err(|e| {
+        SettingsError::one(format!(
+            "{display}: settings have the wrong shape ({}, expected tables of values)",
+            position(&text, e.span())
+        ))
+    })
+}
+
+/// Line/column of a span, computed locally. Deliberately position-only:
+/// toml's error Display and message() echo source content, and a config
+/// parse failure must not print configured values (spec req 4).
+/// Char-boundary-safe (a mid-char slice panics, and the std panic
+/// message prints the sliced string — the exact leak this fn prevents)
+/// and reports character columns, not byte offsets.
+fn position(text: &str, span: Option<std::ops::Range<usize>>) -> String {
+    let Some(span) = span else {
+        return "position unavailable".to_string();
+    };
+    let start = span.start.min(text.len());
+    let start = (0..=start)
+        .rev()
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(0);
+    let before = &text[..start];
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let col = before[line_start..].chars().count() + 1;
+    format!("line {line}, column {col}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("volhv-settings-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn with_config(name: &str, contents: &str) -> PathBuf {
+        let dir = fixture_dir(name);
+        std::fs::write(dir.join("volhv.toml"), contents).unwrap();
+        dir
+    }
+
+    #[test]
+    fn secret_debug_is_redacted() {
+        let s = Secret::new("SENTINEL-A-value".into());
+        assert_eq!(format!("{s:?}"), "Secret([REDACTED])");
+    }
+
+    #[test]
+    fn settings_debug_never_shows_key() {
+        let settings = Settings {
+            llm: LlmSettings {
+                url: "https://x.test".into(),
+                model_id: "m".into(),
+                key: Some(Secret::new("SENTINEL-B-value".into())),
+            },
+        };
+        let dbg = format!("{settings:?}");
+        assert!(!dbg.contains("SENTINEL-B-value"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn no_default_file_resolves_to_compiled_defaults() {
+        let dir = fixture_dir("nofile");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.llm.url, DEFAULT_URL);
+        assert_eq!(s.llm.model_id, DEFAULT_MODEL_ID);
+        assert!(s.llm.key.is_none());
+    }
+
+    #[test]
+    fn file_overrides_defaults() {
+        let dir = with_config(
+            "override",
+            "[llm]\nurl = \"https://file.test/v1\"\nmodel_id = \"file-model\"\n",
+        );
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.llm.url, "https://file.test/v1");
+        assert_eq!(s.llm.model_id, "file-model");
+    }
+
+    #[test]
+    fn missing_explicit_file_names_the_path() {
+        let dir = fixture_dir("missing-explicit");
+        let e = resolve_at(&dir, FileSelection::Explicit("nope-here.toml".into())).unwrap_err();
+        assert!(e.violations[0].contains("nope-here.toml"));
+    }
+
+    #[test]
+    fn unparseable_file_names_path_and_position_without_echoing() {
+        // The sentinel sits ON the offending line: a Display-based
+        // message would echo it. Ours is position-only.
+        let dir = with_config("unparseable", "llm.key = SENTINEL-P [[[\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("volhv.toml"), "{msg}");
+        assert!(msg.contains("invalid TOML"), "{msg}");
+        assert!(msg.contains("line 1"), "{msg}");
+        assert!(!msg.contains("SENTINEL-P"), "{msg}");
+    }
+
+    #[test]
+    fn all_violations_are_listed_at_once() {
+        let dir = with_config(
+            "aggregate",
+            "top_level_junk = 1\n[llm]\nurl = \"not a url\"\nmodle_id = \"x\"\nkey = \"SENTINEL-U\"\n",
+        );
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("llm.url"), "{msg}");
+        assert!(msg.contains("modle_id"), "{msg}");
+        assert!(msg.contains("top_level_junk"), "{msg}");
+        assert!(!msg.contains("SENTINEL-U"), "{msg}");
+        assert_eq!(e.violations.len(), 3);
+    }
+
+    #[test]
+    fn wrong_typed_values_fail_without_echoing() {
+        let dir = with_config("types", "[llm]\nkey = 4242\nmodel_id = [1]\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("llm.key: expected a string"), "{msg}");
+        assert!(msg.contains("llm.model_id: expected a string"), "{msg}");
+        assert!(!msg.contains("4242"), "{msg}");
+    }
+
+    #[test]
+    fn empty_key_is_absent() {
+        let dir = with_config("emptykey", "[llm]\nkey = \"\"\n");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert!(s.llm.key.is_none());
+    }
+
+    #[test]
+    fn url_is_stored_in_normalized_form() {
+        // The parser trims/strip-whitespace; the stored string must be
+        // the validated value, not the raw file text (review F4).
+        let dir = with_config("urlnorm", "[llm]\nurl = \" https://x.test/v1 \"\n");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.llm.url, "https://x.test/v1");
+    }
+
+    #[test]
+    fn position_columns_count_characters_not_bytes() {
+        // Cyrillic key: the bad token sits at char column 14, byte 22.
+        let dir = with_config("utf8col", "[llm]\n\"ключключ\" = zzz\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("line 2, column 14"), "{msg}");
+        assert!(!msg.contains("column 22"), "{msg}");
+    }
+
+    #[test]
+    fn empty_or_non_http_urls_fail() {
+        for bad in ["", "not a url", "mailto:bot@x", "ftp://x.test"] {
+            let dir = with_config(
+                &format!("url-{bad:?}"),
+                &format!("[llm]\nurl = \"{bad}\"\n"),
+            );
+            let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+            assert!(e.to_string().contains("llm.url"), "{bad:?}: {e}");
+        }
+    }
+}
