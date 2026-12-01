@@ -18,14 +18,14 @@ The process SHALL initialize diagnostics exactly once, immediately after setting
 - **THEN** that diagnostic appears in the dated log file
 
 ### Requirement: Human-readable lines on the terminal stream
-Diagnostics SHALL render as human-readable lines carrying timestamp, level, source target, message, and any structured key/value fields inline. They SHALL never be written to stdout — command output and diagnostics stay on separate streams. Color and other terminal escape codes SHALL appear only when the destination is an interactive terminal and the environment has not requested their suppression (`NO_COLOR`).
+Diagnostics SHALL render as human-readable lines carrying timestamp, level, source target, message, and any structured key/value fields inline. They SHALL never be written to stdout — command output and diagnostics stay on separate streams. Color and other terminal escape codes SHALL appear only when the destination is an interactive terminal and the environment has not requested their suppression (a non-empty `NO_COLOR`).
 
 #### Scenario: Command output stays clean
 - **WHEN** a command writes results to stdout while also logging diagnostics
 - **THEN** stdout contains only command output; all log lines appear on stderr
 
 #### Scenario: Piped output is code-free
-- **WHEN** stderr is redirected to a file or pipe, or `NO_COLOR` is set
+- **WHEN** stderr is redirected to a file or pipe, or `NO_COLOR` is set to a non-empty value
 - **THEN** log lines contain no escape sequences
 
 ### Requirement: Opt-in file log without escapes, rotating daily
@@ -34,6 +34,10 @@ When the resolved log path is set, the process SHALL write the same diagnostics 
 #### Scenario: File sink follows configuration
 - **WHEN** the server starts with `path` set, runs, and exits normally
 - **THEN** a dated log file exists in the directory, and the file contains the same events that went to stderr (their messages, levels, and fields) with no escape sequences; line layouts between the two streams MAY differ
+
+#### Scenario: Sink stays off when unset
+- **WHEN** the resolved log path is unset
+- **THEN** no file is created in any directory
 
 ### Requirement: File logs have bounded retention and a stable latest link
 At most `keep` dated log files SHALL be retained, oldest removed on rollover, and a stable `log.latest` link in the same directory SHALL always point at the newest file.
@@ -45,10 +49,6 @@ At most `keep` dated log files SHALL be retained, oldest removed on rollover, an
 #### Scenario: Latest link follows the rollover
 - **WHEN** a new dated file becomes active
 - **THEN** `log.latest` resolves to it
-
-#### Scenario: Sink stays off when unset
-- **WHEN** the resolved log path is unset
-- **THEN** no file is created in any directory
 
 ### Requirement: Directive-based level filtering
 The audible levels SHALL be determined by the resolved directive, with per-target overrides supported. At the default directive, ordinary per-statement database chatter and per-request routine lines SHALL be inaudible while warnings and errors — including slow-statement warnings emitted by dependencies — SHALL be audible.
