@@ -2,12 +2,12 @@
 
 ## Purpose
 
-Defines project state as a graph of immutable query/response blocks organized into a main dialog and forked branches, including forms, grafting, and the rule by which prior work becomes LLM context.
+Defines project state as a graph of immutable query/response blocks organized into a main dialog and forked branches, including forms, grafting, and the rule by which prior work becomes LLM context. The **main dialog** (short: trunk) is the project's one root dialog; the **project root** is its beginning, so every block's ancestor path starts on the trunk and may dive into one branch chain.
 
 ## ADDED Requirements
 
 ### Requirement: Block is the unit of record
-Every query and its response SHALL be persisted as one block identified by a stable id, carrying the prompt, the response, and provenance (model, timestamp, usage). A response stream ends in a terminal state — completed or cancelled; at that instant the block becomes committed, and a committed block's stored content SHALL never change.
+Every query and its response SHALL be persisted as one block identified by a stable id, carrying the prompt, the response, and provenance. A response stream ends in a terminal state — completed or cancelled; at that instant the block becomes committed, and a committed block's stored content SHALL never change.
 
 #### Scenario: Block survives reload
 - **WHEN** a query's stream reaches its terminal state and the operator later reopens the project from any device
@@ -22,7 +22,7 @@ Every query and its response SHALL be persisted as one block identified by a sta
 - **THEN** exactly one block is committed, containing the partial-or-full response and its terminal state
 
 ### Requirement: Blocks accumulate forms
-A block MAY have additional forms, each an immutable alternative response created by re-querying the same block. Exactly one form SHALL be active; the active form is what every downstream reader (display, context assembly, export) sees as that block's content.
+A block MAY have additional forms, each an immutable alternative response created by re-querying the same block. Each form SHALL carry its own provenance (model, timestamp, usage); a block's provenance means its active form's. Exactly one form SHALL be active; the active form is what every downstream reader (display, context assembly, export) sees as that block's content.
 
 #### Scenario: Regeneration adds a form
 - **WHEN** the operator regenerates a block
@@ -50,8 +50,15 @@ Any committed block SHALL be able to seed a new branch, which is an ordered list
 - **WHEN** a branch is deleted
 - **THEN** the seed block and every other branch's view of it remain intact
 
+### Requirement: Branch deletion prunes its subtree
+Deleting a branch SHALL also delete every branch seeded from a block reached only through the deleted branch (cascade). Blocks shared with a surviving dialog — the seed of the deleted branch above all — SHALL remain, and a block grafted into the main dialog SHALL never be affected by deleting where it came from.
+
+#### Scenario: Nested branch deletion cascades
+- **WHEN** the operator deletes branch V1 that contains a block which seeded branch V2
+- **THEN** V2 is deleted together with V1, while the seed, the main dialog, and all other branches are untouched
+
 ### Requirement: Work grafts into the main dialog as a new block
-A committed block in any branch SHALL be promotable ("grafted") into the main dialog as a NEW block whose content mirrors the source and whose provenance records the source block id. The source branch and its blocks are unaffected, and deleting the source branch later SHALL NOT affect the grafted block.
+A committed block in any branch SHALL be promotable ("grafted") into the main dialog as a NEW block whose content mirrors the source block's **active form** and whose provenance records the source block id. The source branch and its blocks are unaffected, and deleting the source branch later SHALL NOT affect the grafted block.
 
 #### Scenario: Graft promotes self-sufficient work
 - **WHEN** the operator grafts a branch block into the main dialog

@@ -9,7 +9,7 @@ volhv is an LLM harness where work on a project happens through queries to an LL
 - Establish **project state as a block graph**: a project's main dialog (the trunk) and any number of branches are ordered lists of immutable blocks; any block can fork a new branch; work done on a branch can be promoted ("grafted") into the trunk as a new block.
 - Establish the **block as the atom of work**: one query + one streamed response + provenance, immutable once complete; a block may accumulate **forms** (regenerations) with one active form picked by opinion.
 - Establish **context assembly**: an LLM query sees exactly the ancestor chain from the root to the source block, using each block's active form ("what does the next query see" is a graph walk, never an ad-hoc decision).
-- Establish **server-authoritative state with disposable clients**: the server holds the canonical Loro replica and the SQLite event log; browsers sync over WebSocket with version-vector catch-up and can be replaced mid-stream from any host without losing anything ("teleport").
+- Establish **server-authoritative state with disposable clients**: the server holds the canonical Loro replica and the SQLite event log; browsers sync over WebSocket with version-vector catch-up and can be replaced mid-stream from any host without losing any committed state ("teleport").
 - Establish the **single-operator** model: no accounts; state is one namespace.
 - Dev environment as a side effect: `flake.nix` / `.envrc` / `.gitignore` (pinned nixos-unstable toolchain: Rust, Node 24 + pnpm, sqlx-cli, just) — infrastructure, not spec-bearing behavior.
 
