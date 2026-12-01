@@ -1,4 +1,4 @@
-# Spec Delta
+# turn-streaming Specification
 
 ## Purpose
 
@@ -7,11 +7,15 @@ Defines the lifecycle of a generation turn: prompt submission, ephemeral streami
 ## ADDED Requirements
 
 ### Requirement: Prompt submission starts a turn
-The server SHALL accept a prompt submission carrying text and a parent block reference, commit the prompt as a block immediately, and begin producing the configured scripted response. Each committed prompt block SHALL appear to connected replicas like any other block commit.
+The server SHALL accept a prompt submission carrying text and a parent block reference, commit the prompt as a block immediately, and begin producing the configured scripted response. Each committed prompt block SHALL appear to connected replicas like any other block commit. A submission naming a parent that does not exist SHALL be rejected not-found; an empty or malformed submission SHALL be rejected bad-request; neither SHALL commit anything.
 
 #### Scenario: Prompt commits at submission
 - **WHEN** a prompt is submitted against an existing parent block
 - **THEN** a prompt block is committed under that parent and replicas receive it while the response is still streaming
+
+#### Scenario: Invalid submission commits nothing
+- **WHEN** a prompt is submitted with a parent id the store does not have, or with empty text, or a body that fails to parse
+- **THEN** the request is rejected (not-found for unknown parent, bad-request for empty or malformed body) and the block store is unchanged
 
 ### Requirement: Streamed text fans out ephemerally
 While a turn is streaming, the server SHALL make the response's cumulative text so far available to every connected peer through an ephemeral channel that is never persisted and carries no edit history. Each peer SHALL always be able to read the latest cumulative text for the in-flight turn, in any arrival order.
@@ -32,7 +36,7 @@ A peer that joins while a turn is streaming SHALL receive the in-flight turn's c
 - **THEN** the reloaded page shows the partial text accumulated so far and keeps receiving growth
 
 ### Requirement: Stream end commits one block atomically
-At successful stream end the server SHALL commit, in a single database transaction, the response block (full text, parented to the turn's prompt block) and the document update that places it, then clear the turn's ephemeral entries and broadcast the commit. Replicas SHALL thereafter render the response from the committed block, not the ephemeral stream.
+At successful stream end the server SHALL commit, in a single database transaction, the response block (full text, parented to the turn's prompt block) and the document update that places it, then broadcast the commit and clear the turn's ephemeral entries. Replicas SHALL thereafter render the response from the committed block, not the ephemeral stream; the committed update SHALL reach a replica before that turn's ephemeral entry is removed from it.
 
 #### Scenario: Completed turn commits once
 - **WHEN** a scripted response finishes streaming
@@ -43,7 +47,7 @@ At successful stream end the server SHALL commit, in a single database transacti
 - **THEN** the committed response block's text equals the final cumulative text the ephemeral channel carried
 
 ### Requirement: Failed streams commit no response block
-If the provider stream fails or is cancelled before completion, the server SHALL commit no response block, SHALL let the turn's ephemeral entries expire, and SHALL report the failure to the submitter. The prompt block already committed SHALL remain (content is append-only).
+If the provider stream fails or is cancelled before completion, the server SHALL commit no response block, SHALL promptly remove the turn's ephemeral entries (TTL expiry is the backstop, not the mechanism), and SHALL report the failure to the submitter. The prompt block already committed SHALL remain (content is append-only).
 
 #### Scenario: Aborted stream leaves only the prompt
 - **WHEN** a scripted response configured to abort at a set point runs

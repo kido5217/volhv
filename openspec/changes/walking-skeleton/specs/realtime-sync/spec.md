@@ -1,4 +1,4 @@
-# Spec Delta
+# realtime-sync Specification
 
 ## Purpose
 
@@ -53,3 +53,14 @@ Every document update the server produces from a block commit SHALL be persisted
 #### Scenario: Half-committed turn leaves nothing
 - **WHEN** the process dies during a stream whose block row and update were not committed
 - **THEN** after restart the document and the block store agree, with no orphan update or partial block
+
+### Requirement: Server boots the sync surface from resolved settings
+The server SHALL start through a `serve` command that resolves settings, opens the block store, rebuilds the document from persisted updates, and binds the sync endpoint and web surfaces to the resolved listen address. Startup SHALL fail fast on invalid settings or an unusable store without binding any port.
+
+#### Scenario: Serve boots the surface
+- **WHEN** `volhv serve` runs with valid settings against an openable store
+- **THEN** the process binds the resolved listen address, accepts a sync handshake, and serves the web surface
+
+#### Scenario: Unusable store fails boot
+- **WHEN** `serve` starts with a database that cannot be opened or migrated
+- **THEN** startup fails with an error and no port is bound

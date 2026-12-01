@@ -1,4 +1,4 @@
-# Spec Delta
+# settings Specification (delta)
 
 ## ADDED Requirements
 

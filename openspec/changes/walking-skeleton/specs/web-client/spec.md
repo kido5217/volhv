@@ -1,4 +1,4 @@
-# Spec Delta
+# web-client Specification
 
 ## Purpose
 
@@ -7,7 +7,7 @@ Defines the browser replica the server itself distributes: same-origin serving o
 ## ADDED Requirements
 
 ### Requirement: Server serves the client and its CRDT runtime
-The server SHALL serve the client page and every asset it needs — including the CRDT runtime binary — from its own origin, with no reference to third-party asset hosts. The distributed runtime version SHALL be the one pinned at build time.
+The server SHALL serve the client page and every asset it needs — including the CRDT runtime binary — from its own origin, with no reference to third-party asset hosts. The distributed runtime version SHALL be the one pinned at build time. The HTML entry point SHALL be served with a cache-suppressing directive so a replaced build cannot be shadowed by a cached entry point; content-hashed assets MAY be cached indefinitely.
 
 #### Scenario: Page assets are same-origin
 - **WHEN** a browser loads the page from the server
@@ -16,6 +16,25 @@ The server SHALL serve the client page and every asset it needs — including th
 #### Scenario: No external asset host is referenced
 - **WHEN** the served page and scripts are inspected
 - **THEN** they contain no URL pointing at a third-party CDN
+
+#### Scenario: Replaced build wins over a cached entry point
+- **WHEN** the server ships a new build and a browser that loaded the previous one re-requests the page
+- **THEN** the entry point is not reused from browser cache and the new build's scripts load
+
+### Requirement: Committed block content comes from a server read surface
+The server SHALL expose committed block content for plain HTTP read from its own origin — the full list in stable append order, and lookup by block id — returning each block's exact stored payload text. Block content SHALL NOT be transported inside the document sync stream.
+
+#### Scenario: Fresh load retrieves content
+- **WHEN** a page loads against a store with committed blocks
+- **THEN** it retrieves every committed block's id, parent, kind, and payload text from the read surface, in order
+
+#### Scenario: Commit retrieves its block
+- **WHEN** a replica observes a turn's commit on the sync stream
+- **THEN** it fetches that block by id from the read surface and the payload text equals the final streamed text
+
+#### Scenario: Unknown block id
+- **WHEN** a read request names a block id the store does not have
+- **THEN** the response is a not-found error
 
 ### Requirement: Client declares its build-pinned runtime version
 The client SHALL declare the CRDT runtime version it was built with in its sync handshake, and SHALL present a clear error state — not a silently broken view — when the server rejects the handshake for version mismatch.

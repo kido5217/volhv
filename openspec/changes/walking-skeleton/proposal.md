@@ -6,7 +6,7 @@ The block store is proven in isolation, but nothing in volhv talks to a browser 
 
 ## What Changes
 
-- The `volhv` binary becomes an HTTP/WebSocket server: Axum app on a configurable bind address, serving built web assets and one WS sync endpoint.
+- The `volhv` binary gains a `serve` command hosting an Axum app on the configured bind address: built web assets, a block-content read API (`GET /blocks`, `GET /blocks/:id`), a prompt endpoint (`POST /turn`), and one WS sync endpoint.
 - The server hosts a single global Loro document (branch ordering as `LoroMovableList`, map entries; never LoroTree). Peers join over WS: version-stamped handshake (reject mismatched peers), version-vector catch-up, then live update broadcast. Loro updates are persisted as BLOB rows in the same SQL transaction as the block row they belong to — restart loses nothing.
 - A `Provider` trait with a scripted implementation: submitting a prompt streams fake tokens over an ephemeral channel (`loro::awareness::EphemeralStore`, cumulative value per in-flight turn), and at stream end commits one `response` block row + its Loro update atomically. Mid-stream joiners (page reload during generation) see the partial text.
 - A `web/` pnpm workspace (Vite, vanilla-TS) whose build output — including the lockfile-pinned `loro-crdt` WASM — is served by the server itself (never a CDN). A stub page (plain list, no canvas) shows blocks appearing live in every connected browser.
@@ -16,9 +16,9 @@ The block store is proven in isolation, but nothing in volhv talks to a browser 
 
 ### New Capabilities
 
-- `realtime-sync`: server-hosted Loro document replicas — WS endpoint, version-stamped handshake with mismatch rejection, version-vector catch-up on join, live update broadcast, and transactional persistence of every applied update so restart loses no committed state.
+- `realtime-sync`: server-hosted Loro document replicas — boot of the sync surface from resolved settings, WS endpoint, version-stamped handshake with mismatch rejection, version-vector catch-up on join, live update broadcast, and transactional persistence of every applied update so restart loses no committed state.
 - `turn-streaming`: generation turns from prompt submission to committed block — scripted provider streaming, ephemeral (non-persisted) token fan-out with cumulative per-turn values so mid-stream joiners recover partial text, and a single atomic commit of block + Loro update at stream end.
-- `web-client`: the browser replica the server itself serves — built assets including the pinned CRDT runtime, client version stamp matching the server's, and a live-updating view of committed blocks.
+- `web-client`: the browser replica the server itself serves — built assets including the pinned CRDT runtime, the same-origin block-content read surface it consumes, client version stamp matching the server's, and a live-updating view of committed blocks.
 
 ### Modified Capabilities
 
