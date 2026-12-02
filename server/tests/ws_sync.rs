@@ -672,6 +672,84 @@ async fn failed_turn_fired_during_a_gap_is_replayed_on_join() {
 }
 
 #[tokio::test]
+async fn recorded_failures_do_not_survive_restart() {
+    // D6: the replay window is "bounded, not durable" — the ring lives in
+    // DocService memory, so a restarted server must replay nothing about a
+    // turn that died before the restart (the web/README restart boundary is
+    // contract, not accident).
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let service = Arc::new(DocService::open(store.clone()).await.unwrap());
+    let provider = Arc::new(
+        server::provider::ScriptedProvider::new("some demo answer")
+            .chunk_size(4)
+            .abort_at(1),
+    );
+    let state = Arc::new(server::app::AppState::new(
+        service.clone(),
+        store.clone(),
+        provider,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, state.router()).await.unwrap();
+    });
+
+    // A turn dies with no peer attached, pre-restart.
+    let (status, body) = http_req(addr, "POST", "/turn", r#"{"text":"die once"}"#).await;
+    assert_eq!(status, 202, "turn accepted: {status} {body}");
+    let marker = "\"id\":\"";
+    let prompt_id = body[body.find(marker).expect("id field") + marker.len()..]
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let svc = service.clone();
+    let pid = prompt_id.clone();
+    wait_until("failure recorded pre-restart", move || {
+        let svc = svc.clone();
+        let pid = pid.clone();
+        async move { svc.replayable_failures().iter().any(|p| p == &pid) }
+    })
+    .await;
+    server.abort();
+
+    // Restart: same database, fresh DocService — the ring is structurally
+    // empty, which is the whole durable-boundary guarantee.
+    let service2 = Arc::new(DocService::open(store.clone()).await.unwrap());
+    assert!(
+        service2.replayable_failures().is_empty(),
+        "replay window must not outlive the process: {:?}",
+        service2.replayable_failures()
+    );
+
+    // And it must be true on the wire too: a peer joining the restarted
+    // surface gets its catch-up update and then silence — the dead turn is
+    // no longer learnable at all.
+    let provider2 = Arc::new(server::provider::ScriptedProvider::new("unused"));
+    let state2 = Arc::new(server::app::AppState::new(service2, store, provider2));
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = tokio::spawn(async move {
+        axum::serve(listener2, state2.router()).await.unwrap();
+    });
+    let mut ws = connect(addr2).await;
+    let replica = loro::LoroDoc::new();
+    send_hello(&mut ws, loro::LORO_VERSION, &replica).await;
+    let (tag, _) = next_frame(&mut ws).await.expect("catch-up frame");
+    assert_eq!(tag, TAG_UPDATE);
+    match tokio::time::timeout(std::time::Duration::from_millis(300), next_frame(&mut ws)).await {
+        Err(_elapsed) => {}
+        Ok(Some((tag, body))) => {
+            panic!("unexpected frame after restart catch-up: tag {tag}, {prompt_id} unknown: {body:?}")
+        }
+        Ok(None) => panic!("socket closed after restart catch-up"),
+    }
+    server2.abort();
+}
+
+#[tokio::test]
 async fn joiner_arriving_after_the_cut_is_dropped_before_hello() {
     // The run_peer entry-check arm (subscribe-after-send race: this peer's
     // watch receiver would subscribe AFTER begin_shutdown and could never

@@ -297,6 +297,16 @@ async fn read_surface_returns_exact_bytes_and_history_order() {
         StatusCode::NOT_FOUND,
         "bogus id is unknown, not a crash"
     );
+
+    // ULID-shaped but unnameable: the all-zero id passes any shape check
+    // yet no generator can ever mint it (real ids are time-ordered), so a
+    // 404 here proves the store lookup answered, not a syntax pre-filter.
+    let absent = get(&state, "/blocks/00000000000000000000000000".into()).await;
+    assert_eq!(
+        absent.status(),
+        StatusCode::NOT_FOUND,
+        "well-formed absent id is a lookup miss, not a shape rejection"
+    );
 }
 
 // ------------------------------------------------- failure + serve smoke
