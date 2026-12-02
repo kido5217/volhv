@@ -178,7 +178,7 @@ describe("frame handling", () => {
     expect(h.changes).toBe(2); // ...exactly once: the timer disarms
   });
 
-  test("a normal clear frame disarms the sweep; only TTL loss leaves it armed", () => {
+  test("a normal clear frame disarms the sweep; only TTL loss leaves it armed", async () => {
     // The sweep must not outlive its purpose: a clear frame already
     // repainted via the handler, so the poll has nothing left to detect.
     // (onChange fires either way — the disarm invariant is the timer.)
@@ -187,6 +187,11 @@ describe("frame handling", () => {
     const snapshot: Uint8Array[] = [];
     local.subscribeLocalUpdates((data) => snapshot.push(data));
     local.set("turn:P1", "streamed");
+    // The delete must carry a STRICTLY newer stamp than the set: the
+    // client's LWW apply silently drops a tombstone sharing the SET's
+    // millisecond (the same-ms hazard DocService::end_turn guards), so
+    // back-date it deterministically with a real-ms pause.
+    await new Promise((r) => setTimeout(r, 5));
     local.delete("turn:P1");
     local.destroy();
     const timer = () => (h.client as unknown as { sweepTimer: unknown }).sweepTimer;
