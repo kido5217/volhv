@@ -1,7 +1,7 @@
 # volhv
 
 LLM harness with server-held project state and rich visualisation.
-Live capability specs: `openspec/specs/` (currently: settings, logging). The
+Live capability specs: `openspec/specs/` — that directory is the list. The
 block-graph domain model was settled after Loro fit-verification; the build
 sequence and binding invariants live in `PLAN.md`, the storage design in the
 `server-block-store` change.
@@ -9,8 +9,8 @@ sequence and binding invariants live in `PLAN.md`, the storage design in the
 ## Development
 
 Requires Nix with flakes enabled. Enter the dev shell (it carries the full
-toolchain: Rust 1.99.x, Node 24 + **pnpm 12**, sqlx-cli, just — pnpm is a
-hard dev-shell requirement for `web/`, no npm/yarn):
+toolchain — Rust, Node + **pnpm**, sqlx-cli, just, versions pinned by
+`flake.lock` — pnpm is a hard dev-shell requirement for `web/`, no npm/yarn):
 
 ```sh
 nix develop          # or: direnv allow (needs nix-direnv host-side)

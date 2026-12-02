@@ -59,7 +59,8 @@ jobs:
             echo "fetchable URL in wasm"; exit 1
           fi
 
-      - name: OpenSpec validate (all active changes)
+      - name: OpenSpec validate (active changes + live specs)
         run: |
           npm install -g @fission-ai/openspec@2.2.0
           openspec validate --changes --strict
+          openspec validate --specs --strict
