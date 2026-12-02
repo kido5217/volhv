@@ -25,6 +25,10 @@ enum Command {
         /// Directory holding the built web client (default: web/dist)
         #[arg(long)]
         dist: Option<std::path::PathBuf>,
+        /// Fail the scripted stream at chunk N (design D4: test-time CLI,
+        /// not user-facing config) — exercises the abort path end to end.
+        #[arg(long, value_name = "N")]
+        abort_at: Option<usize>,
     },
 }
 
@@ -66,8 +70,10 @@ async fn run(cli: Cli) {
                         Command::Settings(command) => {
                             commands::settings_show::run(command, &settings)
                         }
-                        Command::Serve { dist } => {
-                            if let Err(error) = commands::serve::run(&settings, dist).await {
+                        Command::Serve { dist, abort_at } => {
+                            if let Err(error) =
+                                commands::serve::run(&settings, dist, abort_at).await
+                            {
                                 eprintln!("{error}");
                                 std::process::exit(1);
                             }

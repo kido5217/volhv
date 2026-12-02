@@ -20,17 +20,23 @@ pub const DEMO_TEXT: &str = concat!(
     "Open another tab: both replicas will agree."
 );
 
-pub async fn run(settings: &Settings, web_dist: Option<std::path::PathBuf>) -> Result<(), String> {
+pub async fn run(
+    settings: &Settings,
+    web_dist: Option<std::path::PathBuf>,
+    abort_at: Option<usize>,
+) -> Result<(), String> {
     let store = Arc::new(
         BlockStore::open(settings)
             .await
             .map_err(|e| format!("database unavailable: {e}"))?,
     );
-    let provider = Arc::new(
-        ScriptedProvider::new(DEMO_TEXT)
-            .chunk_size(6)
-            .delay(std::time::Duration::from_millis(60)),
-    );
+    let scripted = ScriptedProvider::new(DEMO_TEXT)
+        .chunk_size(6)
+        .delay(std::time::Duration::from_millis(60));
+    let provider = Arc::new(match abort_at {
+        Some(n) => scripted.abort_at(n),
+        None => scripted,
+    });
     let state = Arc::new(
         AppState::open(store, provider)
             .await

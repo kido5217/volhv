@@ -371,7 +371,7 @@ async fn unusable_database_aborts_serve_before_binding() {
     let free_port = probe.local_addr().unwrap().port();
     drop(probe);
     settings.server.listen = format!("127.0.0.1:{free_port}");
-    let err = serve::run(&settings, None).await.unwrap_err();
+    let err = serve::run(&settings, None, None).await.unwrap_err();
     assert!(err.contains("database"), "got: {err}");
     // The configured port was never bound: binding it still succeeds.
     assert!(
