@@ -89,6 +89,7 @@ export class SyncClient {
   // 60 s TTL matches the server's turn keys (design D2).
   readonly eph = new EphemeralStore(60_000);
   readonly blocks = new Map<string, Block>();
+  private pendingFetches = new Map<string, Promise<void>>();
   /** Prompt ids whose turn died with a code-3 notification. */
   readonly failedTurns = new Set<string>();
   private ws: WebSocket | null = null;
@@ -100,6 +101,7 @@ export class SyncClient {
   // would otherwise freeze past its key's expiry with nothing to repaint.
   // The poll below is the stand-in for the missing notification.
   private hadLiveEphemeral = false;
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     private deps: Deps,
@@ -110,7 +112,6 @@ export class SyncClient {
   /** Committed trunk order straight from Loro (the placement opinion). */
   committedOrder(): string[] {
     return [...this.order];
-    this.startExpirySweep();
   }
 
   /** Cumulative text streamed so far for an in-flight prompt, if any. */
@@ -159,6 +160,7 @@ export class SyncClient {
       case TAG_EPHEMERAL:
         this.eph.apply(body.slice());
         this.hadLiveEphemeral = this.eph.keys().length > 0;
+        if (this.hadLiveEphemeral) this.startExpirySweep();
         this.handlers.onChange();
         break;
       case TAG_ERR: {
@@ -213,11 +215,18 @@ export class SyncClient {
   }
 
   /** `GET /blocks` on load: the whole committed history, order included. */
-  /** Start the expiry sweep once; see the `hadLiveEphemeral` field. */
+  /**
+   * Arm the expiry sweep on the first live ephemeral key; see the
+   * `hadLiveEphemeral` field. Idempotent, and disarms itself after the
+   * repaint — a client that never streams never holds a timer.
+   */
   private startExpirySweep(): void {
-    setInterval(() => {
+    if (this.sweepTimer !== null) return;
+    this.sweepTimer = setInterval(() => {
       if (this.hadLiveEphemeral && this.eph.keys().length === 0) {
         this.hadLiveEphemeral = false;
+        clearInterval(this.sweepTimer as ReturnType<typeof setInterval>);
+        this.sweepTimer = null;
         this.handlers.onChange();
       }
     }, 1000);
@@ -242,9 +251,20 @@ export class SyncClient {
    * Best-effort block read with a small bounded retry. Callers
    * fire-and-forget (`void this.fetchBlock(id)`), so this must never
    * reject, and a transient 5xx or transport blip must not leave the
-   * block uncached until the next unrelated doc update.
+   * block uncached until the next unrelated doc update. Concurrent
+   * requests for the same id join the in-flight read instead of
+   * stacking parallel retry loops onto one blip.
    */
-  async fetchBlock(id: string): Promise<void> {
+  fetchBlock(id: string): Promise<void> {
+    if (this.blocks.has(id)) return Promise.resolve();
+    const running = this.pendingFetches.get(id);
+    if (running) return running;
+    const read = this.fetchBlockNow(id).finally(() => this.pendingFetches.delete(id));
+    this.pendingFetches.set(id, read);
+    return read;
+  }
+
+  private async fetchBlockNow(id: string): Promise<void> {
     for (let attempt = 0; attempt < 4; attempt++) {
       if (attempt > 0) await this.retryWait(attempt);
       try {

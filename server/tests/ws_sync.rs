@@ -372,7 +372,13 @@ async fn mid_stream_join_recovers_partial_then_growth() {
     // so keep reading until the key is genuinely gone.
     let mut saw_update = false;
     for _ in 0..16 {
-        let (tag, bytes) = next_frame(&mut ws).await.expect("closing frames");
+        // Deadlined so a retry clear that never arrives FAILS the test in
+        // seconds instead of parking it on an open, silent socket forever.
+        let (tag, bytes) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), next_frame(&mut ws))
+                .await
+                .expect("closing frame within 5 s (the retry clear never arrived)")
+                .expect("closing frames");
         match tag {
             TAG_UPDATE => {
                 replica.import(&bytes).unwrap();

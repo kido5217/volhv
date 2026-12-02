@@ -78,5 +78,5 @@ After the server receives its shutdown signal, while it still listens, `POST /tu
 Once a `POST /turn` submission has claimed the single in-flight slot, the server SHALL commit the prompt block and run the turn to completion regardless of whether the submitting connection is still alive: neither the commit nor the release of the slot SHALL be placed on an execution path the client can cancel by disconnecting before the response is delivered.
 
 #### Scenario: Disconnect during prompt commit
-- **WHEN** the submitting client disconnects while the prompt's commit is still in progress and another client then submits a prompt
-- **THEN** the first prompt is committed and its turn completes, and the second submission is accepted rather than rejected busy
+- **WHEN** the submitting client disconnects while the prompt's commit is still in progress, and after that turn completes another client submits a prompt
+- **THEN** the first prompt is committed and its turn completes, and the second submission is accepted rather than rejected busy (a leaked busy slot would reject every later submission for the life of the process)

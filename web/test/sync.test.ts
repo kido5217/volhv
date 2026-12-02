@@ -3,7 +3,7 @@
 // transports, no network.
 
 import { EphemeralStore, LoroDoc } from "loro-crdt";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import {
   ERR_TURN_FAILURE,
   ERR_VERSION_MISMATCH,
@@ -146,6 +146,43 @@ describe("frame handling", () => {
     expect(h2.client.turnText("P1")).toBe("hel");
     expect(h2.client.activeTurns()).toEqual(["P1"]);
     expect(h2.changes).toBe(1);
+  });
+
+  test("expiry sweep arms on the first live key, repaints once at TTL loss, disarms", async () => {
+    // The page gets NO notification when the ephemeral store drops a key
+    // on TTL (the wasm binding has no event surface), so the streaming
+    // card would freeze without the poll. Regression pin: the sweep's
+    // start used to sit behind a `return` and never ran at all.
+    // Real timers: expiry only fires from the store's own internal timer
+    // (probed: faking Date/performance does not move it), so the client's
+    // store is swapped for a 100 ms-TTL twin — same mechanics, short clock.
+    const h = harness();
+    (h.client as unknown as { eph: EphemeralStore }).eph = new EphemeralStore(100);
+    h.client.start();
+    const local = new EphemeralStore(60_000);
+    const snapshot: Uint8Array[] = [];
+    local.subscribeLocalUpdates((data) => snapshot.push(data));
+    local.set("turn:P1", "half-streamed");
+    local.destroy();
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_EPHEMERAL, ...snapshot[0]!]).buffer,
+    });
+    expect(h.changes).toBe(1);
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    await sleep(300); // TTL (100 ms) elapsed; sweep tick (1 s) has not fired
+    expect(h.client.activeTurns()).toEqual([]);
+    expect(h.changes).toBe(1); // nothing repaints on the expiry itself
+    await sleep(1_200); // past the first sweep tick
+    expect(h.changes).toBe(2); // the sweep repaints the dead card
+    await sleep(1_500);
+    expect(h.changes).toBe(2); // ...exactly once: the timer disarms
+  });
+
+  test("concurrent fetchBlock reads for the same id share one request", async () => {
+    const h = harness();
+    await Promise.all([h.client.fetchBlock("B9"), h.client.fetchBlock("B9")]);
+    expect(h.calls.filter((c) => c.url === "/blocks/B9").length).toBe(1);
+    expect(h.client.blocks.has("B9")).toBe(true);
   });
 
   test("err code 3 marks the failed turn and clears its key", () => {

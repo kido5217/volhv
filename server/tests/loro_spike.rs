@@ -26,9 +26,9 @@ const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/l
 
 fn write_fixtures(prefix: &str, blobs: &[Vec<u8>]) {
     std::fs::create_dir_all(FIXTURE_DIR).unwrap();
-    // Blocking advisory lock over the WHOLE sweep+write: two overlapping
-    // runs of this binary (or a web guard reading the dir mid-sweep) can
-    // no longer interleave one run's cleanup with another's writes.
+    // Blocking advisory lock over the WHOLE rewrite: two overlapping runs
+    // of this binary serialize. (Readers are NOT lock participants — they
+    // get atomicity from the rename below.)
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -36,26 +36,35 @@ fn write_fixtures(prefix: &str, blobs: &[Vec<u8>]) {
         .open(std::path::Path::new(FIXTURE_DIR).join(".fixtures.lock"))
         .unwrap();
     lock.lock().unwrap();
-    // Sweep this prefix's stale files first: a run that captures fewer
-    // updates than the previous one must not leave orphan NNN slots behind.
+    // Each blob lands via a same-directory temp file renamed over its slot:
+    // a rename is atomic, so a reader (the web lockstep guard reads these
+    // WITHOUT taking this lock — it serializes Rust writers only) never
+    // observes a truncated or half-written fixture at a name it expects.
+    for (i, bytes) in blobs.iter().enumerate() {
+        let target = std::path::Path::new(FIXTURE_DIR).join(format!("{prefix}{i:03}.bin"));
+        let tmp = target.with_file_name(format!("{prefix}{i:03}.bin.tmp"));
+        std::fs::write(&tmp, bytes).unwrap();
+        std::fs::rename(&tmp, &target).unwrap();
+    }
+    // Then drop only slots BEYOND this run's count: a run that captures
+    // fewer updates must not leave orphan NNN files, but names this run
+    // just rewrote were never missing, so nothing to sweep for them.
     for entry in std::fs::read_dir(FIXTURE_DIR).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with(prefix) && name.ends_with(".bin") {
-            // NotFound tolerated: belt-and-braces for any sweep racing the
-            // lock (the lock itself serializes the normal case).
-            match std::fs::remove_file(entry.path()) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => panic!("fixture sweep failed: {e}"),
+            let stale = name[prefix.len()..name.len() - 4]
+                .parse::<usize>()
+                .is_ok_and(|n| n >= blobs.len());
+            if stale {
+                // NotFound tolerated: belt-and-braces for any sweep racing
+                // the lock (the lock itself serializes the normal case).
+                match std::fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => panic!("fixture sweep failed: {e}"),
+                }
             }
         }
-    }
-    for (i, bytes) in blobs.iter().enumerate() {
-        std::fs::write(
-            std::path::Path::new(FIXTURE_DIR).join(format!("{prefix}{i:03}.bin")),
-            bytes,
-        )
-        .unwrap();
     }
     lock.unlock().unwrap();
 }

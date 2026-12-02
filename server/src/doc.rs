@@ -339,22 +339,17 @@ impl DocService {
         // key's last SET is SILENTLY DROPPED by every live peer, which then
         // renders the dead turn until the TTL backstop (a real collision
         // surfaced as the intermittent ws_sync mid-stream test failure).
-        // When the recorded flush ms could share the delete's millisecond,
-        // re-delete just past the next ms boundary: the retry's strictly
-        // larger timestamp always wins LWW, turn keys are never reused so a
-        // redundant tombstone is inert, and the ±1 comparison is deliberately
-        // inclusive — a spurious retry costs one frame, a missed retry is a
-        // 60 s stale card. Outside a tokio runtime (tests that drive the
-        // service synchronously) the retry is skipped: no fan-out exists
-        // there to go stale anyway.
-        let deleted_ms = now_ms();
-        let may_tie = self
-            .last_flush_ms
-            .lock()
-            .unwrap()
-            .remove(&key)
-            .is_some_and(|set_ms| deleted_ms.saturating_sub(set_ms) <= 1);
-        if may_tie && let Ok(handle) = tokio::runtime::Handle::try_current() {
+        // The retry therefore fires whenever the key was flushed at all
+        // since its last end: predicting a stamp collision from a
+        // wall-clock delta is unsound (an NTP step between the two stamps
+        // can manufacture or hide the tie), while turn keys are never
+        // reused, so the retry's later tombstone is inert wherever the
+        // first delete already won — a spurious retry costs one frame, a
+        // missed retry is a 60 s stale card. Outside a tokio runtime (tests
+        // that drive the service synchronously) the retry is skipped: no
+        // fan-out exists there to go stale anyway.
+        let was_flushed = self.last_flush_ms.lock().unwrap().remove(&key).is_some();
+        if was_flushed && let Ok(handle) = tokio::runtime::Handle::try_current() {
             let eph = self.ephemeral.clone();
             handle.spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;

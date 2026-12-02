@@ -344,6 +344,12 @@ async fn run_peer(
     // until unrelated activity repaints it. Idempotent client-side, so
     // failures this peer already saw cost a no-op re-delivery.
     for prompt_id in service.replayable_failures() {
+        // Same discipline as the catch-up loop: if the drain cut landed
+        // between frames, stop writing — do not start a replay write the
+        // socket may already be losing.
+        if *shutdown.borrow_and_update() {
+            return;
+        }
         if !send_capped(&mut socket, err_frame(ERR_TURN_FAILURE, &prompt_id)).await {
             return;
         }
@@ -354,7 +360,11 @@ async fn run_peer(
     let writer = tokio::spawn(async move {
         let mut shutdown = shutdown;
         loop {
+            // Biased: the drain cut outranks queued frames — under load the
+            // writer must never keep streaming into a past-deadline socket
+            // just because a frame was ready first.
             tokio::select! {
+                biased;
                 // Drain window elapsed (or the server state is gone): cut
                 // this replica. Post-upgrade hyper ignores graceful_shutdown,
                 // so this watch arm is the only thing that lets `serve`

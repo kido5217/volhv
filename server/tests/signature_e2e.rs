@@ -158,6 +158,10 @@ async fn signature_full_loop_two_peers_and_restart() {
                         && !t.is_empty()
                         && t.chars().count() < text.chars().count()
                     {
+                        assert!(
+                            !committed_a,
+                            "peer_a learned a partial AFTER importing its commit (wire order violated)"
+                        );
                         partial_seen_a = true;
                     }
                 }
@@ -166,7 +170,17 @@ async fn signature_full_loop_two_peers_and_restart() {
                     // Convergence means the RESPONSE placement, not merely
                     // an update frame (an empty catch-up frame arrives at
                     // join time by design).
-                    committed_a = order_ids(&doc_a).len() >= 2;
+                    let committed_now = order_ids(&doc_a).len() >= 2;
+                    if committed_now && !committed_a {
+                        // Assert AT the commit import: a final-only assert
+                        // could also be satisfied by a partial that landed
+                        // AFTER the commit — the wrong causal direction.
+                        assert!(
+                            partial_seen_a,
+                            "peer_a committed before ever seeing a partial"
+                        );
+                    }
+                    committed_a = committed_now;
                 }
                 other => panic!("unexpected peer_a frame: {other:?}"),
             },
@@ -180,12 +194,23 @@ async fn signature_full_loop_two_peers_and_restart() {
                         && !t.is_empty()
                         && t.chars().count() < text.chars().count()
                     {
+                        assert!(
+                            !committed_b,
+                            "peer_b learned a partial AFTER importing its commit (wire order violated)"
+                        );
                         partial_seen_b = true;
                     }
                 }
                 Message::Binary(b) if b[0] == server::sync::TAG_UPDATE => {
                     doc_b.import(&b[1..]).unwrap();
-                    committed_b = order_ids(&doc_b).len() >= 2;
+                    let committed_now = order_ids(&doc_b).len() >= 2;
+                    if committed_now && !committed_b {
+                        assert!(
+                            partial_seen_b,
+                            "peer_b committed before ever seeing a partial"
+                        );
+                    }
+                    committed_b = committed_now;
                 }
                 other => panic!("unexpected peer_b frame: {other:?}"),
             },

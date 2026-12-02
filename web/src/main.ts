@@ -111,7 +111,20 @@ formEl.addEventListener("submit", async (ev) => {
   submitting = true;
   let result: SubmitResult;
   try {
-    result = await client.submit(text, trunkTip());
+    // Hard deadline on the WHOLE submit (response headers and body).
+    // Without it a hung request pins the guard forever and the form is
+    // dead. On timeout the guard releases, but the server may already
+    // have accepted the turn — say so, and never auto-resend (the
+    // one-turn-at-a-time rule makes a blind resend a 409 or a duplicate).
+    result = await Promise.race([
+      client.submit(text, trunkTip()),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("submit-timeout")), 30_000),
+      ),
+    ]);
+  } catch {
+    statusEl.textContent = "no answer from the server — it may have accepted this prompt; check before resending";
+    return;
   } finally {
     submitting = false;
   }
