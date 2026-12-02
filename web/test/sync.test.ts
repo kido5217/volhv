@@ -178,21 +178,29 @@ describe("frame handling", () => {
     expect(h.changes).toBe(2); // ...exactly once: the timer disarms
   });
 
-  test("a normal clear frame disarms the sweep; only TTL loss leaves it armed", async () => {
+  test("a normal clear frame disarms the sweep; only TTL loss leaves it armed", () => {
     // The sweep must not outlive its purpose: a clear frame already
     // repainted via the handler, so the poll has nothing left to detect.
     // (onChange fires either way — the disarm invariant is the timer.)
+    // The store stamps entry timestamps from Date.now at set/delete,
+    // and wall time — even with a pause — cannot guarantee a strictly
+    // newer tombstone stamp (a clock step can move it backward; same
+    // hazard doc.rs documents), so the test supplies a strictly
+    // increasing clock for exactly the two stamping calls. The stub is
+    // restored before the client applies the frames, and every entry
+    // here carries a 60 s TTL, so TTL expiry math never sees the fake
+    // stamps: the sweep's own keys() check runs on real time and real
+    // empty-ness.
+    const realNow = Date.now;
+    let fake = realNow.call(Date);
+    Date.now = () => ++fake;
     const h = harness();
     const local = new EphemeralStore(60_000);
     const snapshot: Uint8Array[] = [];
     local.subscribeLocalUpdates((data) => snapshot.push(data));
     local.set("turn:P1", "streamed");
-    // The delete must carry a STRICTLY newer stamp than the set: the
-    // client's LWW apply silently drops a tombstone sharing the SET's
-    // millisecond (the same-ms hazard DocService::end_turn guards), so
-    // back-date it deterministically with a real-ms pause.
-    await new Promise((r) => setTimeout(r, 5));
     local.delete("turn:P1");
+    Date.now = realNow;
     local.destroy();
     const timer = () => (h.client as unknown as { sweepTimer: unknown }).sweepTimer;
     h.client.start();
