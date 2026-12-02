@@ -34,9 +34,12 @@ jobs:
         working-directory: web
         run: |
           nix develop --command pnpm install --frozen-lockfile
-          # Guard first: its failure message ("the pair is broken") must be
-          # the first thing a human sees. pnpm test -- <files> pins the order.
-          nix develop --command pnpm test run test/guard.test.ts test/sync.test.ts
+          # Guard first, in its own run: its failure message ("the pair is
+          # broken") must be the first thing a human sees. Vitest runs files
+          # in parallel workers, so the order is pinned by sequencing the two
+          # runs — not by argument order.
+          nix develop --command pnpm test test/guard.test.ts
+          nix develop --command pnpm test test/sync.test.ts
 
       - name: Web build
         working-directory: web

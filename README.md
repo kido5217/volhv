@@ -35,6 +35,6 @@ Planning work: `openspec list` (active changes) and `openspec validate --specs`.
 
 > **CI note:** `.github/workflows/ci.yml` runs the full gate (cargo
 > build/clippy/test, loro lockstep guard, web tests/build, CDN scan,
-> openspec validate). `web/dist/` is committed so the server build is
-> complete from a bare clone; rebuild it with `pnpm build` after any
-> `web/src` change and commit the output.
+> openspec validate). `web/dist/` is **not** committed — CI's web-build
+> job builds it. Locally, run `pnpm build` in `web/` before `volhv
+> serve`, or point `--dist` at wherever the build output lands.

@@ -129,7 +129,13 @@ async fn ws_handler(
                 .into_response();
         }
     }
-    ws.on_upgrade(move |socket| run_peer(socket, state.service.clone()))
+    ws.on_upgrade(move |socket| {
+        run_peer(
+            socket,
+            state.service.clone(),
+            state.shutdown_signal(),
+        )
+    })
 }
 
 /// `scheme://authority` Origin vs the request Host authority, with default
@@ -183,7 +189,11 @@ fn split_authority(authority: &[u8], default: u16) -> (&[u8], u16) {
 /// One peer's whole life: handshake, catch-up, then two cooperative tasks
 /// (a single writer owns the sink; a reader that sees any peer-authored
 /// frame severs through the writer, so err-before-close ordering holds).
-async fn run_peer(mut socket: WebSocket, service: Arc<crate::doc::DocService>) {
+async fn run_peer(
+    mut socket: WebSocket,
+    service: Arc<crate::doc::DocService>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let first = match timeout(HELLO_TIMEOUT, socket.recv()).await {
         Ok(Some(Ok(WsMessage::Binary(bytes)))) => bytes,
         Ok(Some(Ok(_))) | Ok(Some(Err(_))) | Ok(None) => {
@@ -301,8 +311,14 @@ async fn run_peer(mut socket: WebSocket, service: Arc<crate::doc::DocService>) {
     let (tx, mut control) = mpsc::channel::<PeerControl>(4);
 
     let writer = tokio::spawn(async move {
+        let mut shutdown = shutdown;
         loop {
             tokio::select! {
+                // Drain window elapsed (or the server state is gone): cut
+                // this replica. Post-upgrade hyper ignores graceful_shutdown,
+                // so this watch arm is the only thing that lets `serve`
+                // return with a browser tab open.
+                _ = shutdown.changed() => break,
                 msg = control.recv() => match msg {
                     Some(PeerControl::Sever { code, reason }) => {
                         let _ = sink.send(WsMessage::Binary(err_frame(code, &reason).into())).await;

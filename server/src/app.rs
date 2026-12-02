@@ -32,6 +32,11 @@ pub struct AppState {
     /// D6 "one turn in flight": every submission path that starts a turn
     /// must win this compare-exchange or commit nothing.
     busy: AtomicBool,
+    /// Drain-window cut for upgraded WS peers: hyper's `graceful_shutdown`
+    /// is a no-op once a connection is upgraded (hyper 1.13.0,
+    /// `UpgradeableConnection::graceful_shutdown`), so the server needs its
+    /// own signal to stop replicas when the drain window elapses.
+    shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 impl AppState {
@@ -43,6 +48,7 @@ impl AppState {
             store,
             provider,
             busy: AtomicBool::new(false),
+            shutdown: tokio::sync::watch::channel(false).0,
         }
     }
 
@@ -57,7 +63,20 @@ impl AppState {
             store,
             provider,
             busy: AtomicBool::new(false),
+            shutdown: tokio::sync::watch::channel(false).0,
         })
+    }
+
+    /// Drain elapsed: tell every upgraded WS peer to go. Replicas
+    /// reconnect elsewhere — cutting them is what lets `serve` return while
+    /// a browser tab is open.
+    pub fn begin_shutdown(&self) {
+        let _ = self.shutdown.send(true);
+    }
+
+    /// One peer's subscription to the drain-window cut.
+    pub fn shutdown_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown.subscribe()
     }
 
     /// The whole server surface: JSON API + WS relay, no assets.

@@ -18,6 +18,12 @@ type Peer = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 /// The real `volhv serve` binary on a chosen port: full-process e2e.
 /// (The library-level serve path is serve_e2e's restart coverage.)
 async fn spawn_server(dir: &TempDir) -> (SocketAddr, tokio::process::Child) {
+    spawn_server_with(dir, &[]).await
+}
+
+/// Same, with extra `serve` argv (e.g. `("--abort-at", "3")`): flags are
+/// only truly covered when a test drives the real binary with real argv.
+async fn spawn_server_with(dir: &TempDir, extra: &[&str]) -> (SocketAddr, tokio::process::Child) {
     let db = dir.path().join("sig.db");
     let config = dir.path().join("volhv.toml");
     // Grab a free port, release it, and hand it to the child via config.
@@ -35,6 +41,7 @@ async fn spawn_server(dir: &TempDir) -> (SocketAddr, tokio::process::Child) {
     .unwrap();
     let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_volhv"))
         .args(["--config", config.to_str().unwrap(), "serve"])
+        .args(extra)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -256,4 +263,47 @@ async fn mismatched_peer_rejected_before_any_update() {
             Some(Err(_)) => break,
         }
     }
+}
+
+#[tokio::test]
+async fn serve_abort_at_flag_broadcasts_code_three_over_the_process() {
+    // Round-7 F7: the --abort-at plumbing (main → serve → provider) was only
+    // covered at provider and AppState level — an argv rename would have
+    // passed CI. This test spawns the real binary with the real flag.
+    let dir = TempDir::new().unwrap();
+    let (addr, _server) = spawn_server_with(&dir, &["--abort-at", "3"]).await;
+    let doc = LoroDoc::new();
+    let mut peer = join_peer(addr, loro::LORO_VERSION, &doc).await;
+
+    let (status, body) = http(addr, "POST", "/turn", r#"{"text":"kill me"}"#).await;
+    assert_eq!(status, 202, "accepted, got {status} {body}");
+    let prompt_id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The code-3 survivor frame naming the dead turn reaches a real peer.
+    let mut err: Option<(u8, String)> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while err.is_none() && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(5), peer.next()).await {
+            Ok(Some(Ok(Message::Binary(b)))) if b[0] == server::sync::TAG_ERR => {
+                err = Some((b[1], String::from_utf8_lossy(&b[2..]).to_string()));
+            }
+            Ok(Some(Ok(Message::Binary(_)))) => {} // ephemeral en route
+            _ => break,                            // socket death or timeout
+        }
+    }
+    assert_eq!(
+        err,
+        Some((server::sync::ERR_TURN_FAILURE, prompt_id.clone())),
+        "the process-level abort must broadcast code 3 with the prompt id"
+    );
+
+    // Nothing committed: the history holds only the prompt.
+    let (status, body) = http(addr, "GET", "/blocks", "").await;
+    assert_eq!(status, 200);
+    let history: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(history.len(), 1, "aborted turn commits no response: {body}");
+    assert_eq!(history[0]["id"], serde_json::json!(prompt_id));
 }

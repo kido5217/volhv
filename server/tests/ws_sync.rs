@@ -495,3 +495,41 @@ async fn concurrent_joins_never_miss_a_commit() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn begin_shutdown_cuts_open_ws_peers() {
+    // Round-7 F1: hyper's graceful_shutdown is a no-op once a connection is
+    // upgraded, so the drain-end watch is the only thing that stops `serve`
+    // with a browser tab open. This peer IS the tab: after begin_shutdown
+    // its stream must end without the peer closing anything itself.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let service = Arc::new(DocService::open(store.clone()).await.unwrap());
+    let state = Arc::new(server::app::AppState::new(
+        service,
+        store,
+        Arc::new(server::provider::ScriptedProvider::new("unused")),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = server::sync::router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut ws = connect(addr).await;
+    let replica = loro::LoroDoc::new();
+    send_hello(&mut ws, loro::LORO_VERSION, &replica).await;
+    let (tag, _) = next_frame(&mut ws).await.expect("catch-up frame");
+    assert_eq!(tag, TAG_UPDATE);
+
+    // The drain window elapsed. The cut must reach this open peer; the
+    // timeout keeps a regression a failure instead of a hang.
+    state.begin_shutdown();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), next_frame(&mut ws)).await;
+    assert!(
+        matches!(ended, Ok(None)),
+        "drain-end cut must sever an open peer (got {ended:?})"
+    );
+    server.abort();
+}

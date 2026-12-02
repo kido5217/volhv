@@ -59,7 +59,7 @@ pub async fn run(
         tracing::warn!(target: "volhv", dist = %dist.display(), "no client build to serve (run pnpm build in web/)");
     }
     axum::serve(listener, state.router_with_web(Some(dist)))
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(shutdown(state.clone()))
         .await
         .map_err(|e| format!("server error: {e}"))
 }
@@ -99,11 +99,15 @@ pub async fn bind_listen(listen: &str) -> Result<TcpListener, String> {
     bound.ok_or_else(|| format!("cannot bind any address for {listen}"))
 }
 
-async fn shutdown() {
+async fn shutdown(state: Arc<AppState>) {
     // One Ctrl-C starts the stop; the process owns no half-written state
     // (every commit was a completed transaction).
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!(target: "volhv", "shutdown signal received; draining");
     tokio::time::sleep(DRAIN_WINDOW).await;
     tracing::info!(target: "volhv", "drain window elapsed; closing");
+    // The cut the log line promises: hyper's graceful_shutdown is a no-op
+    // on upgraded connections (hyper 1.13.0, UpgradeableConnection), so
+    // without this the open tab would hold the process forever.
+    state.begin_shutdown();
 }

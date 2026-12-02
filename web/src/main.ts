@@ -72,14 +72,19 @@ function failedCard(promptId: string): HTMLElement {
 
 function render(): void {
   blocksEl.replaceChildren();
-  // Failed turns render right after their prompt card; hide once a real
-  // response for that prompt shows up (server retried and committed).
+  // A failed card describes that prompt's dead turn: once the branch
+  // continues below the prompt — any committed child, the retry's prompt
+  // block or a response — the failure is superseded and the card hides.
+  const continued = new Set<string>();
+  for (const block of client.blocks.values()) {
+    if (block.parent !== null) continued.add(block.parent);
+  }
   for (const id of client.committedOrder()) {
     const block = client.blocks.get(id);
     if (!block) continue;
     blocksEl.append(blockCard(block));
     // A turn killed by code 3 shows its failed state under the prompt.
-    if (client.failedTurns.has(id)) blocksEl.append(failedCard(id));
+    if (client.failedTurns.has(id) && !continued.has(id)) blocksEl.append(failedCard(id));
     // In-flight turn answering this prompt: transient. Presence of the
     // ephemeral key IS the in-flight signal; the server clears the key
     // right after broadcasting the committed response (D3 order), so a
@@ -114,4 +119,23 @@ formEl.addEventListener("submit", async (ev) => {
           : `error: ${result.detail}`;
 });
 
-void client.load().then(() => client.start());
+// Initial load can fail (server restarting under an open tab, transient
+// error). The WS side already retries; the read surface must not die on an
+// unhandled rejection instead of booting.
+async function boot(): Promise<void> {
+  let retrying = false;
+  for (;;) {
+    try {
+      await client.load();
+      if (retrying) bannerEl.classList.add("hidden");
+      client.start();
+      return;
+    } catch {
+      retrying = true;
+      bannerEl.textContent = "cannot reach the server — retrying…";
+      bannerEl.classList.remove("hidden");
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+}
+void boot();
