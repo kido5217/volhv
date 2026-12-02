@@ -18,7 +18,7 @@
 use crate::store::{Block, BlockDraft, BlockStore, StoreError};
 use loro::awareness::EphemeralStore;
 use loro::{LoroDoc, LoroError, Subscription};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
@@ -50,6 +50,11 @@ pub const EPHEMERAL_TTL_MS: i64 = 60_000;
 
 /// Sweep period for `remove_outdated` (Rust has no auto-expiry timer).
 const SWEEP_PERIOD: Duration = Duration::from_secs(1);
+
+/// How many recent code-3 failures a join replays (see
+/// `DocService::replayable_failures`): bounded memory and bounded per-join
+/// cost; the client's committed-child suppression handles older history.
+const RECENT_FAILURES_CAP: usize = 32;
 
 use std::time::Duration;
 
@@ -89,6 +94,12 @@ pub struct DocService {
     /// Coalescing window for `batch_set` (design D3: ~100 ms batches): a
     /// burst of token chunks becomes ONE set per key per flush tick.
     pending: Mutex<HashMap<String, String>>,
+    /// Recent code-3 turn failures (oldest at the front, deduplicated).
+    /// The live broadcast reaches only then-connected peers, and the join
+    /// ephemeral snapshot carries LIVE keys only — so a peer reconnecting
+    /// after a gap could otherwise render a dead turn as streaming with
+    /// no path to learn the failure (round-10 finding).
+    recent_failures: Mutex<VecDeque<String>>,
 }
 
 impl DocService {
@@ -154,6 +165,7 @@ impl DocService {
             _ephemeral_events: ephemeral_events,
             fanout,
             pending: Mutex::new(HashMap::new()),
+            recent_failures: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -303,9 +315,28 @@ impl DocService {
     /// is the caller's: clear first, then fail — peers must never see a
     /// failure for a key that is still growing.
     pub fn broadcast_turn_failure(&self, prompt_id: &str) {
+        // Record BEFORE the live send: a peer joining between this failure
+        // and any later one must replay it too (the client's code-3
+        // handler is idempotent, so double delivery costs nothing).
+        {
+            let mut failures = self.recent_failures.lock().unwrap();
+            if !failures.iter().any(|p| p == prompt_id) {
+                failures.push_back(prompt_id.to_string());
+                while failures.len() > RECENT_FAILURES_CAP {
+                    failures.pop_front();
+                }
+            }
+        }
         let _ = self.fanout.send(SyncFrame::TurnFailure {
             prompt_id: prompt_id.to_string(),
         });
+    }
+
+    /// The replayable recent failures in occurrence order (design D6
+    /// code-3, reason = prompt id), joined per `run_peer`: closes the
+    /// gap-failure blind spot for reconnecting replicas.
+    pub fn replayable_failures(&self) -> Vec<String> {
+        self.recent_failures.lock().unwrap().iter().cloned().collect()
     }
 
     /// A receiver for live sync frames. Prefer [`Self::join_snapshot`] for

@@ -321,6 +321,21 @@ async fn run_peer(
     {
         return;
     }
+    // Replay recent turn failures (round-10): a code-3 that fired during
+    // this peer's connection gap reached only the then-live peers — the
+    // ephemeral snapshot carries live keys, never missed tombstones — so
+    // without this a reconnecting tab renders a dead turn as streaming
+    // until unrelated activity repaints it. Idempotent client-side, so
+    // failures this peer already saw cost a no-op re-delivery.
+    for prompt_id in service.replayable_failures() {
+        if socket
+            .send(WsMessage::Binary(err_frame(ERR_TURN_FAILURE, &prompt_id).into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
     let (mut sink, mut stream) = socket.split();
     let (tx, mut control) = mpsc::channel::<PeerControl>(4);
 

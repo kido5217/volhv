@@ -545,6 +545,132 @@ async fn begin_shutdown_cuts_open_ws_peers() {
     assert!(served.is_ok(), "serve must return once the cut severs the peer");
 }
 
+/// Raw HTTP helper (mirrors signature_e2e's): close-term, no library, so
+/// the client-side header the Content-Type gate demands is explicit.
+async fn http_req(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ctype = if body.is_empty() {
+        ""
+    } else {
+        "Content-Type: application/json\r\n"
+    };
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n{ctype}\r\n{body}",
+        body.len()
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("head");
+    let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .expect("status")
+        .parse()
+        .unwrap();
+    (
+        status,
+        String::from_utf8_lossy(&raw[split + 4..]).to_string(),
+    )
+}
+
+/// Poll an async predicate to truth (10 ms cadence) within a bound.
+async fn wait_until<F, Fut>(what: &str, f: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..1500 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("condition not reached within 15 s: {what}");
+}
+
+#[tokio::test]
+async fn failed_turn_fired_during_a_gap_is_replayed_on_join() {
+    // Round-10 F1: the code-3 broadcast reaches only then-live peers, and
+    // the join ephemeral snapshot carries live keys, not tombstones — a
+    // tab reconnecting after a gap must learn the failure from the bounded
+    // join replay, or it renders the dead turn as streaming forever.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let service = Arc::new(DocService::open(store.clone()).await.unwrap());
+    let provider = Arc::new(
+        server::provider::ScriptedProvider::new("some demo answer")
+            .chunk_size(4)
+            .abort_at(1),
+    );
+    let state = Arc::new(server::app::AppState::new(
+        service.clone(),
+        store,
+        provider,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, state.router()).await.unwrap();
+    });
+
+    // The whole turn lives and dies with NO peer connected.
+    let (status, body) = http_req(addr, "POST", "/turn", r#"{"text":"die once"}"#).await;
+    assert_eq!(status, 202, "turn accepted: {status} {body}");
+    let marker = "\"id\":\"";
+    let prompt_id =
+        body[body.find(marker).expect("id field") + marker.len()..]
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+    let svc = service.clone();
+    let pid = prompt_id.clone();
+    wait_until("failure recorded for replay", move || {
+        let svc = svc.clone();
+        let pid = pid.clone();
+        async move { svc.replayable_failures().iter().any(|p| p == &pid) }
+    })
+    .await;
+
+    // The gapped tab reconnects: catch-up update first, then the replayed
+    // code-3 naming the dead turn. (No ephemeral frame can precede: the
+    // server cleared the key before the failure.)
+    let mut ws = connect(addr).await;
+    let replica = loro::LoroDoc::new();
+    send_hello(&mut ws, loro::LORO_VERSION, &replica).await;
+    let (tag, _) = next_frame(&mut ws).await.expect("catch-up frame");
+    assert_eq!(tag, TAG_UPDATE);
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), next_frame(&mut ws))
+        .await
+        .expect("replayed failure frame arrives unprompted");
+    match frame {
+        Some((TAG_ERR, body)) => {
+            assert_eq!(body[0], server::sync::ERR_TURN_FAILURE);
+            assert_eq!(
+                String::from_utf8_lossy(&body[1..]),
+                prompt_id,
+                "replay names the failed prompt"
+            );
+        }
+        other => panic!("expected replayed code 3, got {other:?}"),
+    }
+
+    // The aborted turn committed nothing but the prompt; the doc order the
+    // catch-up carried includes it (the tab repaints prompt + failed card,
+    // and its stale live card is dropped by the client's eph.delete).
+    let (status, body) = http_req(addr, "GET", "/blocks", "").await;
+    assert_eq!(status, 200);
+    assert!(body.contains(&prompt_id), "prompt row present: {body}");
+    assert!(
+        !body.contains("\"response\""),
+        "aborted turn left no response row: {body}"
+    );
+    server.abort();
+}
+
 #[tokio::test]
 async fn joiner_arriving_after_the_cut_is_dropped_before_hello() {
     // The run_peer entry-check arm (subscribe-after-send race: this peer's

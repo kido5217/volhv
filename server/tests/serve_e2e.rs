@@ -16,6 +16,47 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 
+#[tokio::test]
+async fn corrupt_update_row_aborts_boot_before_any_bind() {
+    // The boot order is the contract (serve module docs: store → replay →
+    // bind), and the replay-error path existed without a witness: an update
+    // log that cannot replay must abort with NO port bound — a
+    // misconfigured or corrupt database never half-listens.
+    let dir = TempDir::new().unwrap();
+    let mut s = settings(&dir.path().join("corrupt.db"));
+    let store = BlockStore::open(&s).await.unwrap();
+    drop(store); // migrations done; plant the garbage row out of band
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&s.database.url)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO loro_update (payload) VALUES (?)")
+        .bind(vec![0xABu8; 64])
+        .execute(&pool)
+        .await
+        .unwrap();
+    drop(pool);
+
+    // A port nobody holds: if boot ever reached bind, this would listen.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    s.server.listen = addr.to_string();
+
+    let err = serve::run(&s, None, None)
+        .await
+        .expect_err("a corrupt update log must abort the boot");
+    assert!(
+        err.contains("doc replay failed"),
+        "named the failing stage: {err}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(addr).await.is_err(),
+        "no port may be bound when replay failed"
+    );
+}
+
 fn settings(path: &std::path::Path) -> Settings {
     Settings {
         llm: LlmSettings {

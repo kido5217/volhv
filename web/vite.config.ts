@@ -17,7 +17,9 @@ function scrubWasmSourceMaps(distDir: string): Plugin {
     name: "volhv-scrub-wasm-sourcemaps",
     apply: "build",
     closeBundle() {
-      const assets = new URL(distDir + "/assets/", import.meta.url).pathname;
+      // decodeURIComponent: .pathname is percent-encoded; a checkout under
+      // a path with spaces or non-ASCII would otherwise ENOENT here.
+      const assets = decodeURIComponent(new URL(distDir + "/assets/", import.meta.url).pathname);
       for (const f of readdirSync(assets)) {
         if (!f.endsWith(".wasm")) continue;
         const path = `${assets}/${f}`;

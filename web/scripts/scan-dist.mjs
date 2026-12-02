@@ -5,7 +5,9 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-const dist = new URL("../dist", import.meta.url).pathname;
+// decodeURIComponent: .pathname is percent-encoded; a checkout under a
+// path with spaces or non-ASCII would otherwise ENOENT here.
+const dist = decodeURIComponent(new URL("../dist", import.meta.url).pathname);
 const ALLOW_IN_WASM = /docs\.rs|rust-lang\.org/; // benign Rust panic strings
 
 function walk(dir) {
