@@ -22,3 +22,6 @@ volhv.toml
 # local db + secrets
 dev.db*
 .env
+
+# playwright mcp scratch (console logs, screenshots)
+.playwright-mcp/
