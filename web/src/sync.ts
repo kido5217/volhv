@@ -161,6 +161,7 @@ export class SyncClient {
         this.eph.apply(body.slice());
         this.hadLiveEphemeral = this.eph.keys().length > 0;
         if (this.hadLiveEphemeral) this.startExpirySweep();
+        else this.stopExpirySweep();
         this.handlers.onChange();
         break;
       case TAG_ERR: {
@@ -217,19 +218,26 @@ export class SyncClient {
   /** `GET /blocks` on load: the whole committed history, order included. */
   /**
    * Arm the expiry sweep on the first live ephemeral key; see the
-   * `hadLiveEphemeral` field. Idempotent, and disarms itself after the
-   * repaint — a client that never streams never holds a timer.
+   * `hadLiveEphemeral` field. Idempotent; disarming happens on either
+   * repaint path — TTL loss inside the sweep, a normal clear frame in
+   * the handler — so a page with no live turns holds no timer.
    */
   private startExpirySweep(): void {
     if (this.sweepTimer !== null) return;
     this.sweepTimer = setInterval(() => {
       if (this.hadLiveEphemeral && this.eph.keys().length === 0) {
         this.hadLiveEphemeral = false;
-        clearInterval(this.sweepTimer as ReturnType<typeof setInterval>);
-        this.sweepTimer = null;
+        this.stopExpirySweep();
         this.handlers.onChange();
       }
     }, 1000);
+  }
+
+  private stopExpirySweep(): void {
+    if (this.sweepTimer !== null) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
   }
 
   async load(): Promise<void> {

@@ -178,6 +178,29 @@ describe("frame handling", () => {
     expect(h.changes).toBe(2); // ...exactly once: the timer disarms
   });
 
+  test("a normal clear frame disarms the sweep; only TTL loss leaves it armed", () => {
+    // The sweep must not outlive its purpose: a clear frame already
+    // repainted via the handler, so the poll has nothing left to detect.
+    // (onChange fires either way — the disarm invariant is the timer.)
+    const h = harness();
+    const local = new EphemeralStore(60_000);
+    const snapshot: Uint8Array[] = [];
+    local.subscribeLocalUpdates((data) => snapshot.push(data));
+    local.set("turn:P1", "streamed");
+    local.delete("turn:P1");
+    local.destroy();
+    const timer = () => (h.client as unknown as { sweepTimer: unknown }).sweepTimer;
+    h.client.start();
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_EPHEMERAL, ...snapshot[0]!]).buffer,
+    });
+    expect(timer()).not.toBeNull(); // armed while the key is live
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_EPHEMERAL, ...snapshot[1]!]).buffer,
+    });
+    expect(timer()).toBeNull(); // clear frame disarms: no poll survives the turn
+  });
+
   test("concurrent fetchBlock reads for the same id share one request", async () => {
     const h = harness();
     await Promise.all([h.client.fetchBlock("B9"), h.client.fetchBlock("B9")]);
