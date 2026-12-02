@@ -365,9 +365,13 @@ async fn mid_stream_join_recovers_partial_then_growth() {
         .unwrap();
     service.end_turn(&turn_key);
 
-    // On the wire the committed update must arrive BEFORE the clear.
+    // On the wire the committed update must arrive BEFORE the real clear.
+    // The first ephemeral frame after the commit can be a tombstone the
+    // peer-side LWW drops (same-millisecond tie with the last SET — see
+    // DocService::end_turn), cleared only by the service's retry ms later,
+    // so keep reading until the key is genuinely gone.
     let mut saw_update = false;
-    for _ in 0..8 {
+    for _ in 0..16 {
         let (tag, bytes) = next_frame(&mut ws).await.expect("closing frames");
         match tag {
             TAG_UPDATE => {
@@ -375,9 +379,11 @@ async fn mid_stream_join_recovers_partial_then_growth() {
                 saw_update = true;
             }
             TAG_EPHEMERAL => {
-                assert!(saw_update, "clear must not overtake the commit");
                 client.apply(&bytes).unwrap();
-                break;
+                if client.get(&wire_key).is_none() {
+                    assert!(saw_update, "clear must not overtake the commit");
+                    break;
+                }
             }
             other => panic!("unexpected tag {other:#04x}"),
         }
@@ -388,6 +394,61 @@ async fn mid_stream_join_recovers_partial_then_growth() {
         "peers stop seeing the finished turn"
     );
     assert_eq!(replica.get_deep_value(), service.doc().get_deep_value());
+    server.abort();
+}
+
+#[tokio::test]
+async fn turn_cleared_in_its_last_flush_millisecond_still_reaches_peers() {
+    // Root cause of an intermittent CI failure: awareness LWW ignores a
+    // tombstone whose timestamp is <= the stored entry's, and
+    // _set_local_state stamps raw wall-clock ms — a SET and the turn's
+    // DELETE sharing one millisecond leave live peers dropping the clear
+    // until the TTL backstop. This drives the tightest flush -> end_turn
+    // sequence repeatedly (the tie window is hit often) and requires every
+    // turn's key to actually vanish from a live peer within ms. Without
+    // the retry-clear in DocService::end_turn the tie iteration starves:
+    // the bounded frame budget below ends with the Some(...) assert.
+    let dir = TempDir::new().unwrap();
+    let (addr, service, server) = spawn_server(open_store(&dir).await).await;
+    let mut ws = connect(addr).await;
+    let replica = loro::LoroDoc::new();
+    send_hello(&mut ws, loro::LORO_VERSION, &replica).await;
+    let (tag, _) = next_frame(&mut ws).await.expect("catch-up");
+    assert_eq!(tag, TAG_UPDATE);
+    let client = loro::awareness::EphemeralStore::new(60_000);
+
+    for i in 0..40u32 {
+        let pid = format!("same-ms-{i}");
+        let key = format!("turn:{pid}");
+        service.batch_turn_text(&pid, "x");
+        service.flush_ephemeral();
+        service.end_turn(&pid);
+        let mut saw_set = false;
+        for _ in 0..25 {
+            let (tag, bytes) = tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                next_frame(&mut ws),
+            )
+            .await
+            .expect("frame within 400 ms")
+            .expect("socket open");
+            if tag == TAG_EPHEMERAL {
+                client.apply(&bytes).unwrap();
+            } else {
+                replica.import(&bytes).unwrap();
+            }
+            saw_set |= client.get(&key).is_some();
+            if saw_set && client.get(&key).is_none() {
+                break;
+            }
+        }
+        assert!(saw_set, "set frame for iter {i} reached the peer");
+        assert_eq!(
+            client.get(&key),
+            None,
+            "same-millisecond turn clear must reach the peer: iter {i}"
+        );
+    }
     server.abort();
 }
 

@@ -94,6 +94,9 @@ pub struct DocService {
     /// Coalescing window for `batch_set` (design D3: ~100 ms batches): a
     /// burst of token chunks becomes ONE set per key per flush tick.
     pending: Mutex<HashMap<String, String>>,
+    /// Wall-clock millisecond of each key's most recent flush. Exists for
+    /// the same-millisecond LWW guard in `end_turn` — see there.
+    last_flush_ms: Mutex<HashMap<String, u64>>,
     /// Recent code-3 turn failures (oldest at the front, deduplicated).
     /// The live broadcast reaches only then-connected peers, and the join
     /// ephemeral snapshot carries LIVE keys only — so a peer reconnecting
@@ -165,6 +168,7 @@ impl DocService {
             _ephemeral_events: ephemeral_events,
             fanout,
             pending: Mutex::new(HashMap::new()),
+            last_flush_ms: Mutex::new(HashMap::new()),
             recent_failures: Mutex::new(VecDeque::new()),
         })
     }
@@ -256,8 +260,13 @@ impl DocService {
     /// cleared again within one window encodes exactly once.
     pub fn flush_ephemeral(&self) {
         let dirty = std::mem::take(&mut *self.pending.lock().unwrap());
+        if dirty.is_empty() {
+            return;
+        }
+        let now = now_ms();
         for (key, value) in dirty {
             self.ephemeral.set(&key, value);
+            self.last_flush_ms.lock().unwrap().insert(key, now);
         }
     }
 
@@ -271,6 +280,37 @@ impl DocService {
         let key = format!("{TURN_KEY_PREFIX}{prompt_id}");
         self.pending.lock().unwrap().remove(&key);
         self.ephemeral.delete(&key);
+        // Same-millisecond LWW guard. loro-internal 1.19.2 awareness.rs:
+        // `apply()` ignores an incoming state whose timestamp is <= the
+        // stored one, and `_set_local_state` stamps a raw wall-clock ms with
+        // no uniqueness bump — so a DELETE sharing its millisecond with the
+        // key's last SET is SILENTLY DROPPED by every live peer, which then
+        // renders the dead turn until the TTL backstop (a real collision
+        // surfaced as the intermittent ws_sync mid-stream test failure).
+        // When the recorded flush ms could share the delete's millisecond,
+        // re-delete just past the next ms boundary: the retry's strictly
+        // larger timestamp always wins LWW, turn keys are never reused so a
+        // redundant tombstone is inert, and the ±1 comparison is deliberately
+        // inclusive — a spurious retry costs one frame, a missed retry is a
+        // 60 s stale card. Outside a tokio runtime (tests that drive the
+        // service synchronously) the retry is skipped: no fan-out exists
+        // there to go stale anyway.
+        let deleted_ms = now_ms();
+        let may_tie = self
+            .last_flush_ms
+            .lock()
+            .unwrap()
+            .remove(&key)
+            .is_some_and(|set_ms| deleted_ms.saturating_sub(set_ms) <= 1);
+        if may_tie
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let eph = self.ephemeral.clone();
+            handle.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                eph.delete(&key);
+            });
+        }
     }
 
     /// Snapshot of all live ephemeral entries (D6: sent to a peer at join so
@@ -394,4 +434,14 @@ async fn replay_updates(doc: &LoroDoc, store: &BlockStore) -> Result<(), StoreEr
             .map_err(|e| StoreError::Document(e.to_string()))?;
     }
     Ok(())
+}
+
+/// Wall-clock ms since the epoch — the same quantity (and clock source class)
+/// loro-internal awareness stamps on entries and tombstones; `end_turn` uses
+/// it to judge a possible same-millisecond tie with the key's last flush.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
 }
