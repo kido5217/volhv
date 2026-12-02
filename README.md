@@ -19,9 +19,12 @@ nix develop          # or: direnv allow (needs nix-direnv host-side)
 ## Running the skeleton
 
 ```sh
-cargo run -p server -- serve            # API + WS on 127.0.0.1:8765
-cd web && pnpm install && pnpm build    # client -> web/dist
-cargo run -p server -- serve --dist web/dist   # ...same origin now serves the page
+cargo run -p server -- serve    # API + WS on 127.0.0.1:8765, API only
+
+# …or serve the page from the same origin. Subshell keeps this shell at
+# the repo root, where --dist web/dist resolves correctly:
+(cd web && pnpm install && pnpm build)    # client -> web/dist
+cargo run -p server -- serve --dist web/dist
 ```
 
 Client development runs Vite's dev server with proxies: `pnpm dev` in

@@ -139,15 +139,18 @@ async fn signature_full_loop_two_peers_and_restart() {
     let key = format!("turn:{prompt_id}");
     let eph_a = EphemeralStore::new(60_000);
     let eph_b = EphemeralStore::new(60_000);
-    let mut partial_seen = false;
+    let mut partial_seen_a = false;
+    let mut partial_seen_b = false;
     let mut committed_a = false;
     let mut committed_b = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while !(committed_a && committed_b) {
-        if tokio::time::Instant::now() > deadline {
-            panic!("no convergence within 15s");
-        }
         tokio::select! {
+            // Both sockets open but silent must FAIL at the deadline,
+            // not park the select forever (the top-of-loop check can
+            // only fire after a frame lands).
+            _ = tokio::time::sleep_until(deadline) =>
+                panic!("no convergence within 15s (deadline branch)"),
             msg = peer_a.next() => match msg.expect("peer_a open").expect("peer_a frame") {
                 Message::Binary(b) if b[0] == server::sync::TAG_EPHEMERAL => {
                     eph_a.apply(&b[1..]).unwrap();
@@ -155,7 +158,7 @@ async fn signature_full_loop_two_peers_and_restart() {
                         && !t.is_empty()
                         && t.chars().count() < text.chars().count()
                     {
-                        partial_seen = true;
+                        partial_seen_a = true;
                     }
                 }
                 Message::Binary(b) if b[0] == server::sync::TAG_UPDATE => {
@@ -170,6 +173,15 @@ async fn signature_full_loop_two_peers_and_restart() {
             msg = peer_b.next() => match msg.expect("peer_b open").expect("peer_b frame") {
                 Message::Binary(b) if b[0] == server::sync::TAG_EPHEMERAL => {
                     eph_b.apply(&b[1..]).unwrap();
+                    // Independent of peer A: B silently missing every
+                    // ephemeral frame while still importing doc updates
+                    // must fail THIS flag, not A's.
+                    if let Some(LoroValue::String(t)) = eph_b.get(&key)
+                        && !t.is_empty()
+                        && t.chars().count() < text.chars().count()
+                    {
+                        partial_seen_b = true;
+                    }
                 }
                 Message::Binary(b) if b[0] == server::sync::TAG_UPDATE => {
                     doc_b.import(&b[1..]).unwrap();
@@ -179,9 +191,12 @@ async fn signature_full_loop_two_peers_and_restart() {
             },
         }
     }
+    // Per-connection frame order (server broadcast-before-clear, ordered
+    // writer queue) makes each flag causally EARLIER than that peer's
+    // commit import, so both prove "partial before commit", per peer.
     assert!(
-        partial_seen,
-        "mid-stream partial must be visible before the commit (keys={:?}, val={:?})",
+        partial_seen_a && partial_seen_b,
+        "mid-stream partial must be visible on BOTH peers before the commit          (a={partial_seen_a}, b={partial_seen_b}, keys={:?}, val={:?})",
         eph_a.keys(),
         eph_a.get(&key),
     );

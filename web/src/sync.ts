@@ -93,6 +93,13 @@ export class SyncClient {
   readonly failedTurns = new Set<string>();
   private ws: WebSocket | null = null;
   private order: string[] = [];
+  // loro-crdt 1.19.1 exposes NO event surface for the ephemeral store
+  // (EphemeralStoreWasm in web/node_modules/loro-crdt/browser/loro_wasm.d.ts
+  // has no subscribe of any kind), so the TTL sweep's key removals cannot
+  // be pushed to the page. If the server dies mid-turn the streaming card
+  // would otherwise freeze past its key's expiry with nothing to repaint.
+  // The poll below is the stand-in for the missing notification.
+  private hadLiveEphemeral = false;
 
   constructor(
     private deps: Deps,
@@ -103,6 +110,7 @@ export class SyncClient {
   /** Committed trunk order straight from Loro (the placement opinion). */
   committedOrder(): string[] {
     return [...this.order];
+    this.startExpirySweep();
   }
 
   /** Cumulative text streamed so far for an in-flight prompt, if any. */
@@ -150,6 +158,7 @@ export class SyncClient {
         break;
       case TAG_EPHEMERAL:
         this.eph.apply(body.slice());
+        this.hadLiveEphemeral = this.eph.keys().length > 0;
         this.handlers.onChange();
         break;
       case TAG_ERR: {
@@ -204,6 +213,16 @@ export class SyncClient {
   }
 
   /** `GET /blocks` on load: the whole committed history, order included. */
+  /** Start the expiry sweep once; see the `hadLiveEphemeral` field. */
+  private startExpirySweep(): void {
+    setInterval(() => {
+      if (this.hadLiveEphemeral && this.eph.keys().length === 0) {
+        this.hadLiveEphemeral = false;
+        this.handlers.onChange();
+      }
+    }, 1000);
+  }
+
   async load(): Promise<void> {
     const res = await this.deps.fetch("/blocks");
     if (!res.ok) throw new Error(`GET /blocks -> ${res.status}`);
@@ -219,12 +238,33 @@ export class SyncClient {
     this.handlers.onChange();
   }
 
+  /**
+   * Best-effort block read with a small bounded retry. Callers
+   * fire-and-forget (`void this.fetchBlock(id)`), so this must never
+   * reject, and a transient 5xx or transport blip must not leave the
+   * block uncached until the next unrelated doc update.
+   */
   async fetchBlock(id: string): Promise<void> {
-    const res = await this.deps.fetch(`/blocks/${id}`);
-    if (res.ok) {
-      this.blocks.set(id, (await res.json()) as Block);
-      this.handlers.onChange();
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0) await this.retryWait(attempt);
+      try {
+        const res = await this.deps.fetch(`/blocks/${id}`);
+        if (res.ok) {
+          this.blocks.set(id, (await res.json()) as Block);
+          this.handlers.onChange();
+          return;
+        }
+        // A genuine 404 is not a transient state — no retry can fix it.
+        if (res.status === 404) return;
+      } catch {
+        // transport blip: fall through to the retry
+      }
     }
+    // Quiet give-up: refreshOrder on the next doc update retries.
+  }
+
+  private retryWait(attempt: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, 250 * attempt));
   }
 
   /** `POST /turn` with the D6 JSON shape; every rejection is surfaced. */
@@ -242,10 +282,21 @@ export class SyncClient {
       return { ok: false, kind: "error", detail: String(e) };
     }
     if (res.status === 202) {
-      const v = (await res.json()) as { id: string };
-      return { ok: true, id: v.id };
+      try {
+        const v = (await res.json()) as { id: string };
+        return { ok: true, id: v.id };
+      } catch (e) {
+        // The server ACCEPTED (the turn may well be running): report the
+        // unreadable body as an error but never tempt a resend.
+        return { ok: false, kind: "error", detail: `accepted, unreadable: ${String(e)}` };
+      }
     }
-    const body = await res.text();
+    let body = "";
+    try {
+      body = await res.text();
+    } catch {
+      // Body-less failure: the status alone still classifies below.
+    }
     if (res.status === 409) return { ok: false, kind: "busy", detail: body };
     if (res.status === 404) return { ok: false, kind: "unknown-parent", detail: body };
     if (res.status === 400) return { ok: false, kind: "invalid", detail: body };

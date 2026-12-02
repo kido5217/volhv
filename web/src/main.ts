@@ -96,16 +96,29 @@ function render(): void {
   }
 }
 
+// One in-flight submission: without this, a queued second click lands
+// AFTER the first turn ends, reuses the click-time parent, and the
+// server — no longer busy — commits a duplicate sibling prompt.
+let submitting = false;
 formEl.addEventListener("submit", async (ev) => {
   ev.preventDefault();
+  if (submitting) return;
   const text = inputEl.value.trim();
   if (text === "") {
     statusEl.textContent = "empty";
     return;
   }
-  const result: SubmitResult = await client.submit(text, trunkTip());
+  submitting = true;
+  let result: SubmitResult;
+  try {
+    result = await client.submit(text, trunkTip());
+  } finally {
+    submitting = false;
+  }
   if (result.ok) {
-    inputEl.value = "";
+    // Clear only what was actually sent: a second prompt typed while the
+    // request was in flight must survive the first one's success.
+    if (inputEl.value.trim() === text) inputEl.value = "";
     statusEl.textContent = "";
     render();
     return;

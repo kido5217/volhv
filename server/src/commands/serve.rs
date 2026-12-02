@@ -115,8 +115,22 @@ async fn shutdown(state: Arc<AppState>) {
         }
     }
     tracing::info!(target: "volhv", "shutdown signal received; draining");
-    tokio::time::sleep(DRAIN_WINDOW).await;
-    tracing::info!(target: "volhv", "drain window elapsed; closing");
+    // Stop CLAIMING new turns immediately (POST /turn → 503): during the
+    // window the listener is still up, and a turn accepted here would be
+    // cancelled half-streamed when the runtime drops — an orphan prompt
+    // with no response and no code-3.
+    state.set_draining();
+    // Give the in-flight turn (if any) the window to land its commit,
+    // bounded: a provider that ignores the clock must not outrun shutdown.
+    let deadline = tokio::time::Instant::now() + DRAIN_WINDOW;
+    while state.turn_in_flight() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    if state.turn_in_flight() {
+        tracing::warn!(target: "volhv", "drain window elapsed with a turn still in flight; cutting");
+    } else {
+        tracing::info!(target: "volhv", "drain complete; closing");
+    }
     // The cut the log line promises: hyper's graceful_shutdown is a no-op
     // on upgraded connections (hyper 1.13.0, UpgradeableConnection), so
     // without this the open tab would hold the process forever.

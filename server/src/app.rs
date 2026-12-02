@@ -32,6 +32,13 @@ pub struct AppState {
     /// D6 "one turn in flight": every submission path that starts a turn
     /// must win this compare-exchange or commit nothing.
     busy: AtomicBool,
+    /// Set the moment Ctrl-C arrives: the listener is still up for the
+    /// drain window, but the server stops CLAIMING new turns (POST /turn
+    /// → 503), so no turn can be spawned that the runtime shutdown would
+    /// cancel half-streamed (orphan prompt: row without response, no
+    /// code-3). Turns already in flight are waited for, bounded by the
+    /// drain window.
+    draining: AtomicBool,
     /// Drain-window cut for upgraded WS peers: hyper's `graceful_shutdown`
     /// is a no-op once a connection is upgraded (hyper 1.13.0,
     /// `UpgradeableConnection::graceful_shutdown`), so the server needs its
@@ -55,6 +62,7 @@ impl AppState {
             store,
             provider,
             busy: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             shutdown,
             _shutdown_anchor,
         }
@@ -72,6 +80,7 @@ impl AppState {
             store,
             provider,
             busy: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             shutdown,
             _shutdown_anchor,
         })
@@ -147,6 +156,23 @@ impl AppState {
     fn end_turn_slot(&self) {
         self.busy.store(false, Ordering::SeqCst);
     }
+
+    /// True once the shutdown drain has begun (see the `draining` field).
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Enter the drain: called by the shutdown sequence the instant
+    /// Ctrl-C lands, before the busy-slot wait.
+    pub fn set_draining(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a turn currently owns the single slot (drain wait observes
+    /// this).
+    pub fn turn_in_flight(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
 }
 
 type JsonRaw = RawValue;
@@ -213,6 +239,12 @@ async fn post_turn(
         }
     }
 
+    // Draining (post Ctrl-C): the socket is still up for the window, but
+    // claiming a turn now would spawn work the runtime drop cancels
+    // mid-stream — reject before anything is minted.
+    if state.is_draining() {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down");
+    }
     // D6: busy commits NOTHING — checked before the prompt block is minted.
     if !state.try_begin_turn() {
         return api_error(StatusCode::CONFLICT, "a turn is already in flight");
@@ -259,11 +291,7 @@ async fn post_turn(
         }
     });
     match rx.await {
-        Ok(Ok(id)) => (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "id": id })),
-        )
-            .into_response(),
+        Ok(Ok(id)) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "id": id }))).into_response(),
         Ok(Err(resp)) => resp,
         // Driver panicked: unwinding dropped its SlotRelease, so busy is
         // free again and the process stays usable.

@@ -67,6 +67,13 @@ The server SHALL process at most one generation turn at a time. A prompt submitt
 - **WHEN** a second prompt is submitted while a first turn is still streaming
 - **THEN** the second submission is rejected, no prompt block is committed for it, and the first turn continues uninterrupted
 
+### Requirement: Shutdown drain stops accepting turns before closing
+After the server receives its shutdown signal, while it still listens, `POST /turn` SHALL refuse new submissions with a shutdown indication and SHALL commit nothing; a turn already in flight SHALL be given until the end of the drain window to land its commit.
+
+#### Scenario: Submission during the drain window
+- **WHEN** a prompt is submitted after the shutdown signal but before the listener closes
+- **THEN** the submission is refused with a shutdown indication, no prompt block is committed for it, and a turn already in flight gets the window to commit its response
+
 ### Requirement: An accepted turn completes even if the submitter disconnects
 Once a `POST /turn` submission has claimed the single in-flight slot, the server SHALL commit the prompt block and run the turn to completion regardless of whether the submitting connection is still alive: neither the commit nor the release of the slot SHALL be placed on an execution path the client can cancel by disconnecting before the response is delivered.
 

@@ -354,9 +354,7 @@ impl DocService {
             .unwrap()
             .remove(&key)
             .is_some_and(|set_ms| deleted_ms.saturating_sub(set_ms) <= 1);
-        if may_tie
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
+        if may_tie && let Ok(handle) = tokio::runtime::Handle::try_current() {
             let eph = self.ephemeral.clone();
             handle.spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -428,7 +426,12 @@ impl DocService {
     /// code-3, reason = prompt id), joined per `run_peer`: closes the
     /// gap-failure blind spot for reconnecting replicas.
     pub fn replayable_failures(&self) -> Vec<String> {
-        self.recent_failures.lock().unwrap().iter().cloned().collect()
+        self.recent_failures
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// A receiver for live sync frames. Prefer [`Self::join_snapshot`] for

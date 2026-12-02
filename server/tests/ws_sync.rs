@@ -425,13 +425,11 @@ async fn turn_cleared_in_its_last_flush_millisecond_still_reaches_peers() {
         service.end_turn(&pid);
         let mut saw_set = false;
         for _ in 0..25 {
-            let (tag, bytes) = tokio::time::timeout(
-                std::time::Duration::from_millis(400),
-                next_frame(&mut ws),
-            )
-            .await
-            .expect("frame within 400 ms")
-            .expect("socket open");
+            let (tag, bytes) =
+                tokio::time::timeout(std::time::Duration::from_millis(400), next_frame(&mut ws))
+                    .await
+                    .expect("frame within 400 ms")
+                    .expect("socket open");
             if tag == TAG_EPHEMERAL {
                 client.apply(&bytes).unwrap();
             } else {
@@ -565,7 +563,12 @@ async fn concurrent_joins_never_miss_a_commit() {
                         replica.import(&bytes).unwrap();
                     }
                     Ok(Some((_tag, _))) => {}
-                    Ok(None) | Err(_) => {}
+                    // Stream ended: every further poll returns None at
+                    // once, so spinning to the deadline just burns a
+                    // worker — this joiner failed.
+                    Ok(None) => return false,
+                    // A recv timeout inside the deadline: keep waiting.
+                    Err(_) => {}
                 }
             }
         }));
@@ -625,7 +628,10 @@ async fn begin_shutdown_cuts_open_ws_peers() {
     // just the socket close: a cut that leaves any connection task alive
     // must fail here.
     let served = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
-    assert!(served.is_ok(), "serve must return once the cut severs the peer");
+    assert!(
+        matches!(served, Ok(Ok(()))),
+        "serve must RETURN (not panic) once the cut severs the peer, got {served:?}"
+    );
 }
 
 /// Raw HTTP helper (mirrors signature_e2e's): close-term, no library, so
@@ -688,11 +694,7 @@ async fn failed_turn_fired_during_a_gap_is_replayed_on_join() {
             .chunk_size(4)
             .abort_at(1),
     );
-    let state = Arc::new(server::app::AppState::new(
-        service.clone(),
-        store,
-        provider,
-    ));
+    let state = Arc::new(server::app::AppState::new(service.clone(), store, provider));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -703,12 +705,11 @@ async fn failed_turn_fired_during_a_gap_is_replayed_on_join() {
     let (status, body) = http_req(addr, "POST", "/turn", r#"{"text":"die once"}"#).await;
     assert_eq!(status, 202, "turn accepted: {status} {body}");
     let marker = "\"id\":\"";
-    let prompt_id =
-        body[body.find(marker).expect("id field") + marker.len()..]
-            .split('"')
-            .next()
-            .unwrap()
-            .to_string();
+    let prompt_id = body[body.find(marker).expect("id field") + marker.len()..]
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
     let svc = service.clone();
     let pid = prompt_id.clone();
     wait_until("failure recorded for replay", move || {
@@ -724,8 +725,24 @@ async fn failed_turn_fired_during_a_gap_is_replayed_on_join() {
     let mut ws = connect(addr).await;
     let replica = loro::LoroDoc::new();
     send_hello(&mut ws, loro::LORO_VERSION, &replica).await;
-    let (tag, _) = next_frame(&mut ws).await.expect("catch-up frame");
+    let (tag, catch_up) = next_frame(&mut ws).await.expect("catch-up frame");
     assert_eq!(tag, TAG_UPDATE);
+    // The placement must be IN the catch-up payload: the separate HTTP
+    // row proves the store has it, not that a joining replica ever learns
+    // it. Import, then check the doc — the failure replay that follows
+    // lands on a replica that actually has the turn.
+    replica.import(&catch_up).unwrap();
+    let placed = (0..)
+        .map_while(|i| replica.get_movable_list("order").get(i))
+        .filter_map(|v| v.into_value().ok())
+        .any(|val| match val {
+            loro::LoroValue::String(s) => *s == prompt_id,
+            _ => false,
+        });
+    assert!(
+        placed,
+        "catch-up export must carry the failed turn's placement"
+    );
     let frame = tokio::time::timeout(std::time::Duration::from_secs(5), next_frame(&mut ws))
         .await
         .expect("replayed failure frame arrives unprompted");
@@ -825,7 +842,9 @@ async fn recorded_failures_do_not_survive_restart() {
     match tokio::time::timeout(std::time::Duration::from_millis(300), next_frame(&mut ws)).await {
         Err(_elapsed) => {}
         Ok(Some((tag, body))) => {
-            panic!("unexpected frame after restart catch-up: tag {tag}, {prompt_id} unknown: {body:?}")
+            panic!(
+                "unexpected frame after restart catch-up: tag {tag}, {prompt_id} unknown: {body:?}"
+            )
         }
         Ok(None) => panic!("socket closed after restart catch-up"),
     }
@@ -863,6 +882,37 @@ async fn joiner_arriving_after_the_cut_is_dropped_before_hello() {
             Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None)
         ),
         "post-cut joiner must be dropped before hello (got {ended:?})"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn hello_with_trailing_bytes_is_refused_before_any_catchup() {
+    // Framing is exact both ways (CodeRabbit minor): a well-formed hello
+    // followed by junk is a framing violation, not a parseable prefix —
+    // honouring the prefix would export catch-up against a state vector
+    // the server never actually saw in full.
+    let dir = TempDir::new().unwrap();
+    let (addr, _service, server) = spawn_server(open_store(&dir).await).await;
+    let mut ws = connect(addr).await;
+    let replica = loro::LoroDoc::new();
+    let vv = replica
+        .frontiers_to_vv(&replica.state_frontiers())
+        .unwrap_or_default()
+        .encode();
+    let mut payload = hello_payload(loro::LORO_VERSION, &vv);
+    payload.push(0xAA);
+    ws.send(Message::Binary(frame(TAG_HELLO, &payload).into()))
+        .await
+        .unwrap();
+    let (tag, bytes) = next_frame(&mut ws)
+        .await
+        .expect("err frame for the oversized hello");
+    assert_eq!(tag, TAG_ERR);
+    assert_eq!(bytes[0], ERR_PROTOCOL);
+    assert!(
+        next_frame(&mut ws).await.is_none(),
+        "socket must close after the framing sever"
     );
     server.abort();
 }

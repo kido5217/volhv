@@ -46,6 +46,36 @@ pub const ERR_TURN_FAILURE: u8 = 3;
 /// client's WASM first load races this clock.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Cap on ONE websocket write. A peer that stopped reading (full TCP
+/// buffers, half-open socket) must never pin `run_peer` — and with it
+/// `serve`'s return — to an unbounded `send().await`: the drain cut
+/// cannot fire while a write is pending, so every write is capped and
+/// exceeding the cap counts the peer dead. Two seconds bounds the
+/// worst-case post-drain tail at one cap per in-flight write, at
+/// skeleton-scale frame sizes (KB-class catch-up, LAN doctrine).
+const WRITE_CAP: Duration = Duration::from_secs(2);
+
+/// Sever a not-yet-split socket with an err code: capped send, capped
+/// close. Uncapped, either await can hang on a peer that stopped
+/// reading — sever paths must never themselves become the hang.
+async fn sever(mut socket: WebSocket, code: u8, reason: &str) {
+    let _ = timeout(
+        WRITE_CAP,
+        socket.send(WsMessage::Binary(err_frame(code, reason).into())),
+    )
+    .await;
+    let _ = timeout(WRITE_CAP, socket.close()).await;
+}
+
+/// Capped data write on a not-yet-split socket: true when delivered
+/// within the cap.
+async fn send_capped(socket: &mut WebSocket, bytes: Vec<u8>) -> bool {
+    matches!(
+        timeout(WRITE_CAP, socket.send(WsMessage::Binary(bytes.into()))).await,
+        Ok(Ok(()))
+    )
+}
+
 /// One tagged wire frame (D6): tag byte then payload, nothing between.
 pub fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
     frame_for(tag, payload)
@@ -89,10 +119,12 @@ pub fn parse_hello(payload: &[u8]) -> Option<(&str, &[u8])> {
         return None;
     }
     let vv_len = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
-    let vv = rest.get(4..4 + vv_len)?;
-    if vv.len() != vv_len {
+    // Exact length both ways: a declared vv followed by trailing bytes (or
+    // short of them) is a framing violation — the prefix never parses on.
+    if rest[4..].len() != vv_len {
         return None;
     }
+    let vv = &rest[4..];
     Some((version, vv))
 }
 
@@ -129,13 +161,7 @@ async fn ws_handler(
                 .into_response();
         }
     }
-    ws.on_upgrade(move |socket| {
-        run_peer(
-            socket,
-            state.service.clone(),
-            state.shutdown_signal(),
-        )
-    })
+    ws.on_upgrade(move |socket| run_peer(socket, state.service.clone(), state.shutdown_signal()))
 }
 
 /// `scheme://authority` Origin vs the request Host authority, with default
@@ -212,21 +238,11 @@ async fn run_peer(
         Ok(Some(Ok(WsMessage::Binary(bytes)))) => bytes,
         Ok(Some(Ok(_))) | Ok(Some(Err(_))) | Ok(None) => {
             // Text/invalid/closed first frame: hello never arrived as binary.
-            let _ = socket
-                .send(WsMessage::Binary(
-                    err_frame(ERR_PROTOCOL, "hello required").into(),
-                ))
-                .await;
-            let _ = socket.close().await;
+            sever(socket, ERR_PROTOCOL, "hello required").await;
             return;
         }
         Err(_) => {
-            let _ = socket
-                .send(WsMessage::Binary(
-                    err_frame(ERR_PROTOCOL, "hello timeout").into(),
-                ))
-                .await;
-            let _ = socket.close().await;
+            sever(socket, ERR_PROTOCOL, "hello timeout").await;
             return;
         }
     };
@@ -234,31 +250,16 @@ async fn run_peer(
     let (tag, payload) = match first.split_first() {
         Some((t, p)) => (*t, p),
         None => {
-            let _ = socket
-                .send(WsMessage::Binary(
-                    err_frame(ERR_PROTOCOL, "empty frame").into(),
-                ))
-                .await;
-            let _ = socket.close().await;
+            sever(socket, ERR_PROTOCOL, "empty frame").await;
             return;
         }
     };
     if tag != TAG_HELLO {
-        let _ = socket
-            .send(WsMessage::Binary(
-                err_frame(ERR_PROTOCOL, "hello must be first").into(),
-            ))
-            .await;
-        let _ = socket.close().await;
+        sever(socket, ERR_PROTOCOL, "hello must be first").await;
         return;
     }
     let Some((version, vv_bytes)) = parse_hello(payload) else {
-        let _ = socket
-            .send(WsMessage::Binary(
-                err_frame(ERR_PROTOCOL, "malformed hello").into(),
-            ))
-            .await;
-        let _ = socket.close().await;
+        sever(socket, ERR_PROTOCOL, "malformed hello").await;
         return;
     };
     // D5 version gate: identical release strings only, exact equality. An
@@ -266,21 +267,11 @@ async fn run_peer(
     // before any decode work or doc data can leak.
     if version != loro::LORO_VERSION {
         let reason = format!("server loro is {}", loro::LORO_VERSION);
-        let _ = socket
-            .send(WsMessage::Binary(
-                err_frame(ERR_VERSION_MISMATCH, &reason).into(),
-            ))
-            .await;
-        let _ = socket.close().await;
+        sever(socket, ERR_VERSION_MISMATCH, &reason).await;
         return;
     }
     let Ok(peer_vv) = VersionVector::decode(vv_bytes) else {
-        let _ = socket
-            .send(WsMessage::Binary(
-                err_frame(ERR_PROTOCOL, "undecodable state vector").into(),
-            ))
-            .await;
-        let _ = socket.close().await;
+        sever(socket, ERR_PROTOCOL, "undecodable state vector").await;
         return;
     };
 
@@ -289,12 +280,12 @@ async fn run_peer(
     // placements no block row backs. The HTTP read surface stays exact —
     // the log is the authority.
     if service.recovery_required() {
-        let _ = socket
-            .send(WsMessage::Binary(
-                err_frame(ERR_PROTOCOL, "server needs recovery: restart required").into(),
-            ))
-            .await;
-        let _ = socket.close().await;
+        sever(
+            socket,
+            ERR_PROTOCOL,
+            "server needs recovery: restart required",
+        )
+        .await;
         return;
     }
 
@@ -308,31 +299,28 @@ async fn run_peer(
     let (mut live, ephemeral, catch_up) = match service.join_snapshot(&peer_vv).await {
         Ok(join) => join,
         Err(_) => {
-            let _ = socket
-                .send(WsMessage::Binary(
-                    err_frame(ERR_PROTOCOL, "catch-up export failed").into(),
-                ))
-                .await;
-            let _ = socket.close().await;
+            sever(socket, ERR_PROTOCOL, "catch-up export failed").await;
             return;
         }
     };
     // The ephemeral snapshot goes first (None when idle: no frame, no
     // apply cost for the common idle join), then everything the peer's
     // declared vv does not cover as ONE update frame.
+    // Capped writes with the cut re-checked between frames: a peer that
+    // stops reading here can cost at most one WRITE_CAP of shutdown,
+    // never an unbounded stall past the drain window.
+    if *shutdown.borrow_and_update() {
+        return;
+    }
     if let Some(snapshot) = ephemeral
-        && socket
-            .send(WsMessage::Binary(frame(TAG_EPHEMERAL, &snapshot).into()))
-            .await
-            .is_err()
+        && !send_capped(&mut socket, frame(TAG_EPHEMERAL, &snapshot)).await
     {
         return;
     }
-    if socket
-        .send(WsMessage::Binary(frame(TAG_UPDATE, &catch_up).into()))
-        .await
-        .is_err()
-    {
+    if *shutdown.borrow_and_update() {
+        return;
+    }
+    if !send_capped(&mut socket, frame(TAG_UPDATE, &catch_up)).await {
         return;
     }
     // Replay recent turn failures (round-10): a code-3 that fired during
@@ -342,11 +330,7 @@ async fn run_peer(
     // until unrelated activity repaints it. Idempotent client-side, so
     // failures this peer already saw cost a no-op re-delivery.
     for prompt_id in service.replayable_failures() {
-        if socket
-            .send(WsMessage::Binary(err_frame(ERR_TURN_FAILURE, &prompt_id).into()))
-            .await
-            .is_err()
-        {
+        if !send_capped(&mut socket, err_frame(ERR_TURN_FAILURE, &prompt_id)).await {
             return;
         }
     }
@@ -364,7 +348,11 @@ async fn run_peer(
                 _ = shutdown.changed() => break,
                 msg = control.recv() => match msg {
                     Some(PeerControl::Sever { code, reason }) => {
-                        let _ = sink.send(WsMessage::Binary(err_frame(code, &reason).into())).await;
+                        let _ = timeout(
+                            WRITE_CAP,
+                            sink.send(WsMessage::Binary(err_frame(code, &reason).into())),
+                        )
+                        .await;
                         break;
                     }
                     Some(PeerControl::Bye) | None => break,
@@ -383,8 +371,10 @@ async fn run_peer(
                                 err_frame(ERR_TURN_FAILURE, &prompt_id)
                             }
                         };
-                        if sink.send(WsMessage::Binary(out.into())).await.is_err() {
-                            break; // socket dead
+                        let sent =
+                            timeout(WRITE_CAP, sink.send(WsMessage::Binary(out.into()))).await;
+                        if !matches!(sent, Ok(Ok(()))) {
+                            break; // socket dead or stalled past the cap
                         }
                     }
                     // A lagged consumer is a dead consumer: disconnect it
@@ -395,7 +385,7 @@ async fn run_peer(
                 },
             }
         }
-        let _ = sink.close().await;
+        let _ = timeout(WRITE_CAP, sink.close()).await;
     });
 
     let reader = tokio::spawn(async move {

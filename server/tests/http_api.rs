@@ -105,6 +105,25 @@ fn ghost_id() -> String {
 
 // ------------------------------------------------------------ POST /turn
 
+/// Follow-up POST after a COMPLETED turn, tolerant of the narrow window
+/// between the response row landing and the turn task dropping its slot
+/// guard: retry only 409 (the busy slot), fail everything else
+/// immediately, give up loudly if the slot never frees.
+async fn post_accepted(state: &Arc<AppState>, body: String) -> Response {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let res = post(state, body.clone()).await;
+        if res.status() != StatusCode::CONFLICT {
+            return res;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the busy slot never released after the turn completed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn client_disconnect_mid_commit_still_delivers_the_turn() {
     // CodeRabbit Major: `commit_with` used to run inline in the handler
@@ -120,16 +139,27 @@ async fn client_disconnect_mid_commit_still_delivers_the_turn() {
     let state = app_await(ScriptedProvider::new("answer"), store.clone()).await;
     let late = tokio::time::timeout(
         Duration::ZERO,
-        post(&state, serde_json::json!({ "text": "hello cancel" }).to_string()),
+        post(
+            &state,
+            serde_json::json!({ "text": "hello cancel" }).to_string(),
+        ),
     )
     .await;
     assert!(late.is_err(), "handler must park at the commit await");
     // The driver delivers anyway: prompt, then response.
     let hist = wait_for_history(&store, 2).await;
-    assert!(hist.iter().any(|b| b.kind == server::store::BlockKind::Prompt));
-    assert!(hist.iter().any(|b| b.kind == server::store::BlockKind::Response));
+    assert!(
+        hist.iter()
+            .any(|b| b.kind == server::store::BlockKind::Prompt)
+    );
+    assert!(
+        hist.iter()
+            .any(|b| b.kind == server::store::BlockKind::Response)
+    );
     // The slot is free again: the next turn is accepted and completes.
-    let res = post(&state, serde_json::json!({ "text": "second" }).to_string()).await;
+    // (post_accepted absorbs only the legitimate 409 window between the
+    // response row and the guard drop; a leaked slot still fails here.)
+    let res = post_accepted(&state, serde_json::json!({ "text": "second" }).to_string()).await;
     assert_eq!(res.status(), StatusCode::ACCEPTED);
     wait_for_history(&store, 4).await;
 }
@@ -240,7 +270,7 @@ async fn existing_parent_links_the_prompt() {
     let root_id = first["id"].as_str().unwrap().to_string();
     wait_for_history(&store, 2).await;
 
-    let second = post(
+    let second = post_accepted(
         &state,
         format!(r#"{{"parent": "{root_id}", "text": "reply"}}"#),
     )
@@ -282,6 +312,16 @@ async fn read_surface_returns_exact_bytes_and_history_order() {
         })
         .await
         .unwrap();
+    // A second row makes this an ORDER test: a handler reversing the
+    // history passes a one-row list, nothing passes this.
+    store
+        .append(server::store::BlockDraft {
+            parent_id: None,
+            kind: server::store::BlockKind::Response,
+            payload: r#"{"text":"second"}"#.to_string(),
+        })
+        .await
+        .unwrap();
     let state = app_await(ScriptedProvider::new("y"), store.clone()).await;
 
     let res = get(&state, "/blocks".into()).await;
@@ -299,11 +339,22 @@ async fn read_surface_returns_exact_bytes_and_history_order() {
     );
 
     let list: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
-    assert_eq!(list.len(), 1);
+    assert_eq!(list.len(), 2);
     assert_eq!(list[0]["kind"], "prompt");
     assert_eq!(list[0]["parent"], serde_json::Value::Null);
+    assert_eq!(list[1]["kind"], "response");
 
     let id = list[0]["id"].as_str().unwrap().to_string();
+    let second_id = list[1]["id"].as_str().unwrap().to_string();
+    let (first_stored, second_stored) = {
+        let h = store.history().await.unwrap();
+        (h[0].id.to_string(), h[1].id.to_string())
+    };
+    assert_eq!(
+        (id.as_str(), second_id.as_str()),
+        (first_stored.as_str(), second_stored.as_str()),
+        "/blocks must return history (rowid) order, not reversed"
+    );
     let single = get(&state, format!("/blocks/{id}")).await;
     assert_eq!(single.status(), StatusCode::OK);
     let one_bytes = axum::body::to_bytes(single.into_body(), usize::MAX)
@@ -592,4 +643,29 @@ async fn reqwestish(
         StatusCode::from_u16(status).expect("status code"),
         raw[split + 4..].to_vec(),
     )
+}
+
+#[tokio::test]
+async fn draining_server_refuses_new_turns_with_service_unavailable() {
+    // The drain window keeps the listener up; a turn CLAIMED there would
+    // be cancelled half-streamed when the runtime drops — an orphan
+    // prompt row with no response and no code-3. Once the shutdown
+    // sequence marks the state draining, the endpoint refuses claims:
+    // 503, nothing minted. (The bounded wait for an in-flight slot lives
+    // on serve's shutdown path, which needs a real process — see
+    // signature_e2e for the process-level complements.)
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let state = app_await(ScriptedProvider::new("never"), store.clone()).await;
+    state.set_draining();
+    let res = post(
+        &state,
+        serde_json::json!({ "text": "too late" }).to_string(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        store.history().await.unwrap().is_empty(),
+        "a drained claim must commit nothing"
+    );
 }

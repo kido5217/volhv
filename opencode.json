@@ -5,8 +5,10 @@
       "playwright": {
         "type": "local",
         // no --user-data-dir: playwright-mcp 0.0.83 rejects it in isolated mode
-        "command": ["playwright-mcp"],
-        "enabled": true
+        // no "enabled": the V2 local-server schema (opencode.ai/config.json,
+        // Mcp.LocalConfigEncoded) has no such key — servers connect unless
+        // "disabled": true says otherwise.
+        "command": ["playwright-mcp"]
       }
     }
   }

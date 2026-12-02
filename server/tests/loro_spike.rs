@@ -26,12 +26,28 @@ const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/l
 
 fn write_fixtures(prefix: &str, blobs: &[Vec<u8>]) {
     std::fs::create_dir_all(FIXTURE_DIR).unwrap();
+    // Blocking advisory lock over the WHOLE sweep+write: two overlapping
+    // runs of this binary (or a web guard reading the dir mid-sweep) can
+    // no longer interleave one run's cleanup with another's writes.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(std::path::Path::new(FIXTURE_DIR).join(".fixtures.lock"))
+        .unwrap();
+    lock.lock().unwrap();
     // Sweep this prefix's stale files first: a run that captures fewer
     // updates than the previous one must not leave orphan NNN slots behind.
     for entry in std::fs::read_dir(FIXTURE_DIR).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with(prefix) && name.ends_with(".bin") {
-            std::fs::remove_file(entry.path()).unwrap();
+            // NotFound tolerated: belt-and-braces for any sweep racing the
+            // lock (the lock itself serializes the normal case).
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("fixture sweep failed: {e}"),
+            }
         }
     }
     for (i, bytes) in blobs.iter().enumerate() {
@@ -41,6 +57,7 @@ fn write_fixtures(prefix: &str, blobs: &[Vec<u8>]) {
         )
         .unwrap();
     }
+    lock.unlock().unwrap();
 }
 
 /// Task 1.2 (policy half): the server-side stamp the /ws handshake compares
