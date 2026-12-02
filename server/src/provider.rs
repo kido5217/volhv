@@ -1,4 +1,4 @@
-//! Turn providers (walking-skeleton design D1/D6, task 6.1).
+//! Turn providers (walking-skeleton design D4, task 6.1).
 //!
 //! The skeleton talks to a scripted provider only — canned text replayed in
 //! chunks. The trait exists so change 3 can drop a real LLM client in

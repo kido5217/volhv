@@ -195,7 +195,7 @@ async fn post_turn(
         None => None,
         // A syntactically bogus id is a malformed submission (400); a
         // well-formed id that does not exist is unknown (404). Ids are
-        // ULID text (server-block-store D1), so ULID syntax is the shape
+        // ULID text (server-block-store D4), so ULID syntax is the shape
         // check: a non-ULID can never name a block, malformed beats 404.
         Some(raw) => match raw.parse::<ulid::Ulid>() {
             Ok(_) => Some(raw.to_string()),
