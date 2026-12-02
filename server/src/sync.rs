@@ -298,8 +298,22 @@ async fn run_peer(
     // idempotent and ephemeral entries are LWW, so overlap converges.
     let (mut live, ephemeral, catch_up) = match service.join_snapshot(&peer_vv).await {
         Ok(join) => join,
-        Err(_) => {
-            sever(socket, ERR_PROTOCOL, "catch-up export failed").await;
+        // The flag can flip WHILE we waited for the commits guard (a commit
+        // failing its rewind sets it under that same guard): re-export from
+        // a poisoned doc is exactly what the entry check above exists to
+        // prevent, so the check inside join_snapshot is the one that
+        // closes the race — this arm makes the outcome a code-2 sever.
+        Err(crate::doc::JoinError::RecoveryRequired) => {
+            sever(
+                socket,
+                ERR_PROTOCOL,
+                "server needs recovery: restart required",
+            )
+            .await;
+            return;
+        }
+        Err(e @ crate::doc::JoinError::Export(_)) => {
+            sever(socket, ERR_PROTOCOL, &e.to_string()).await;
             return;
         }
     };

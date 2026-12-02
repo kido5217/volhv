@@ -450,14 +450,26 @@ impl DocService {
     /// still roll back. The receiver may already buffer frames newer than
     /// the export; import is idempotent-convergent and ephemeral entries
     /// are re-emitted LWW, so overlap is a no-op in both directions.
+    ///
+    /// The recovery flag is checked INSIDE the guard, not only by the
+    /// caller: a commit can fail its rewind and set the flag while a join
+    /// waits for this very guard, so the entry check upstream is racy by
+    /// construction. Under the guard, flag-false proves no double-failure
+    /// commit is live — the flag is only ever set while holding it.
     pub async fn join_snapshot(
         &self,
         peer_vv: &loro::VersionVector,
-    ) -> Result<(broadcast::Receiver<SyncFrame>, Option<Vec<u8>>, Vec<u8>), loro::LoroError> {
+    ) -> Result<(broadcast::Receiver<SyncFrame>, Option<Vec<u8>>, Vec<u8>), JoinError> {
         let live = self.subscribe_frames();
         let _guard = self.commits.lock().await;
+        if self.recovery_required() {
+            return Err(JoinError::RecoveryRequired);
+        }
         let ephemeral = self.ephemeral_snapshot();
-        let catch_up = self.doc().export(loro::ExportMode::updates(peer_vv))?;
+        let catch_up = self
+            .doc()
+            .export(loro::ExportMode::updates(peer_vv))
+            .map_err(JoinError::Export)?;
         Ok((live, ephemeral, catch_up))
     }
 
@@ -466,13 +478,34 @@ impl DocService {
     pub fn doc(&self) -> LoroDoc {
         self.doc.lock().unwrap().clone()
     }
-
     /// Encoded state frontiers of the live doc — the restart-convergence
     /// witness used by the boot test.
     pub fn state_frontiers(&self) -> Vec<u8> {
         self.doc().state_frontiers().encode()
     }
 }
+
+/// Why [`DocService::join_snapshot`] refused a join. The distinction is
+/// wire-visible: recovery is a terminal server state (restart required),
+/// an export failure is this peer's version vector being garbage.
+#[derive(Debug)]
+pub enum JoinError {
+    /// The doc surface is frozen pending restart — never export from it.
+    RecoveryRequired,
+    /// The catch-up export failed against the declared version vector.
+    Export(loro::LoroEncodeError),
+}
+
+impl std::fmt::Display for JoinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RecoveryRequired => write!(f, "recovery required, restart the server"),
+            Self::Export(e) => write!(f, "catch-up export failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for JoinError {}
 
 /// Boot replay: import every persisted update in sequence order.
 ///

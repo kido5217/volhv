@@ -82,3 +82,7 @@ If recovering the live document from a failed commit itself fails, the server SH
 #### Scenario: Join attempt against a recovery-required server
 - **WHEN** the server is in the recovery-required state and a peer completes a hello handshake
 - **THEN** the peer receives a code `2` `err` frame and the connection closes, and no catch-up update is sent
+
+#### Scenario: Server enters recovery while a join is queued
+- **WHEN** a peer's join is waiting behind an in-flight commit and that commit enters the recovery-required state before the join proceeds
+- **THEN** the join is refused exactly like a join against an already-frozen server (code `2` `err`, close), and the untrusted document is never exported

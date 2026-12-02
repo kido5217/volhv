@@ -431,3 +431,72 @@ async fn recovery_required_is_sticky_and_leaves_the_log_readable() {
         .unwrap();
     assert_eq!(store.history().await.unwrap().len(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_join_queued_behind_the_commits_guard_refuses_after_the_flag_flips() {
+    // The CodeRabbit-reopened race: an entry check BEFORE the guard is
+    // racy by construction — a commit failing its rewind sets the recovery
+    // flag UNDER the guard, exactly while a joiner waits to acquire it, and
+    // the joiner must then refuse rather than export a doc that may hold
+    // placements no row backs. Pinned here as the exact sequence: the flag
+    // flips while the joiner is provably queued on the guard.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let service = Arc::new(DocService::open(store.clone()).await.unwrap());
+    service
+        .commit_with(prompt(None, "healthy"), |doc, id| {
+            place(doc, &id.to_string(), None)
+        })
+        .await
+        .unwrap();
+
+    // Positive control: a join on the healthy doc succeeds (so the refusal
+    // below cannot pass by being unconditional).
+    let fresh = loro::LoroDoc::new();
+    let vv = fresh
+        .frontiers_to_vv(&fresh.state_frontiers())
+        .unwrap_or_default();
+    assert!(service.join_snapshot(&vv).await.is_ok());
+
+    // The committer parks INSIDE `place` — which runs with the commits
+    // guard held — so the guard is provably busy from `started` onward.
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let flag_svc = service.clone();
+    let committer = tokio::spawn(async move {
+        flag_svc
+            .clone()
+            .commit_with(prompt(None, "failing"), move |doc, id| {
+                place(doc, &id.to_string(), None)?;
+                started_tx.send(()).unwrap();
+                // Park until released; flip the flag exactly where the
+                // double-failure unwind does it: under the guard, before
+                // releasing it.
+                let _ = release_rx.recv();
+                flag_svc.set_recovery_required();
+                Ok(())
+            })
+            .await
+    });
+    started_rx.recv().unwrap(); // guard held from here on
+
+    let join_svc = service.clone();
+    let joiner = tokio::spawn(async move {
+        let peer = loro::LoroDoc::new();
+        let peer_vv = peer
+            .frontiers_to_vv(&peer.state_frontiers())
+            .unwrap_or_default();
+        join_svc.join_snapshot(&peer_vv).await
+    });
+    // Let the joiner reach the guard before the flip and the release.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(release_tx); // flag flips, then the guard frees for the joiner
+
+    let joined = joiner.await.unwrap();
+    assert!(
+        matches!(joined, Err(server::doc::JoinError::RecoveryRequired)),
+        "a join queued while the flag flipped under the guard must be refused, not served the doc"
+    );
+    committer.await.unwrap().unwrap(); // the emulated commit itself lands
+    assert!(service.recovery_required());
+}
