@@ -16,6 +16,7 @@ use server::settings::{
 };
 use server::store::BlockStore;
 use server::sync::{ERR_TURN_FAILURE, TAG_ERR, TAG_HELLO, frame, hello_payload};
+use sqlx::Connection as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -137,6 +138,21 @@ async fn client_disconnect_mid_commit_still_delivers_the_turn() {
     let dir = TempDir::new().unwrap();
     let store = open_store(&dir).await;
     let state = app_await(ScriptedProvider::new("answer"), store.clone()).await;
+    // Deterministic park: hold SQLite's write lock for the cancel window.
+    // Under CI contention the driver's commit used to settle inside a
+    // single poll, so the ZERO timeout raced the very state it demands
+    // (the handler answered, failing the premise). With the lock held the
+    // commit CANNOT complete, and it resumes the moment we drop it.
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(dir.path().join("test.db"))
+        .create_if_missing(true);
+    let mut blocker = sqlx::sqlite::SqliteConnection::connect_with(&opts)
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut blocker)
+        .await
+        .unwrap();
     let late = tokio::time::timeout(
         Duration::ZERO,
         post(
@@ -146,6 +162,7 @@ async fn client_disconnect_mid_commit_still_delivers_the_turn() {
     )
     .await;
     assert!(late.is_err(), "handler must park at the commit await");
+    drop(blocker); // releases the write lock: the parked commit proceeds
     // The driver delivers anyway: prompt, then response.
     let hist = wait_for_history(&store, 2).await;
     assert!(
