@@ -186,10 +186,16 @@ export class SyncClient {
   }
 
   private refreshOrder(): void {
-    this.order = this.doc
+    // The doc's movable list is authoritative whenever it carries
+    // anything. While the doc is still empty — before the WS catch-up
+    // lands, or if the upgrade never completes — the order seeded by
+    // load() (SQLite history order, the same trunk sequence) keeps the
+    // committed list renderable instead of blank.
+    const docOrder = this.doc
       .getMovableList<string>("order")
       .toArray()
       .map(String);
+    if (docOrder.length > 0) this.order = docOrder;
     // Pull committed content for ids we do not have yet (read surface is
     // SQLite, never the sync stream — D6).
     for (const id of this.order) {
@@ -203,9 +209,12 @@ export class SyncClient {
     if (!res.ok) throw new Error(`GET /blocks -> ${res.status}`);
     const list = (await res.json()) as Block[];
     for (const block of list) this.blocks.set(block.id, block);
-    // The doc order arrives via the WS catch-up; the HTTP list is the
-    // content source, the order list decides rendering sequence, with the
-    // HTTP history order as the tie-breaker for ids the doc lacks.
+    // The HTTP list is the content source; the doc's order (WS catch-up)
+    // is the authoritative sequence. Seed the render order with the SQLite
+    // history order here so the committed list paints before any catch-up
+    // frame lands — refreshOrder() replaces the seed as soon as the doc
+    // carries an order of its own.
+    this.order = list.map((b) => b.id);
     this.refreshOrder();
     this.handlers.onChange();
   }

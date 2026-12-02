@@ -544,3 +544,38 @@ async fn begin_shutdown_cuts_open_ws_peers() {
     let served = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
     assert!(served.is_ok(), "serve must return once the cut severs the peer");
 }
+
+#[tokio::test]
+async fn joiner_arriving_after_the_cut_is_dropped_before_hello() {
+    // The run_peer entry-check arm (subscribe-after-send race: this peer's
+    // watch receiver would subscribe AFTER begin_shutdown and could never
+    // observe a change). Plain serve, no graceful wiring: the entry-check
+    // alone must drop this joiner at once, before any hello exchange.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let service = Arc::new(DocService::open(store.clone()).await.unwrap());
+    let state = Arc::new(server::app::AppState::new(
+        service,
+        store,
+        Arc::new(server::provider::ScriptedProvider::new("unused")),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = server::sync::router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    state.begin_shutdown();
+
+    let mut ws = connect(addr).await;
+    // No hello is ever sent: the server must end the connection on its own.
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await;
+    assert!(
+        matches!(
+            ended,
+            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None)
+        ),
+        "post-cut joiner must be dropped before hello (got {ended:?})"
+    );
+    server.abort();
+}

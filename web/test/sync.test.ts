@@ -209,6 +209,15 @@ describe("frame handling", () => {
 });
 
 describe("read + submit wiring", () => {
+  test("load() seeds the render order so history paints before catch-up", async () => {
+    const h = harness();
+    await h.client.load();
+    // No WS frame ever arrived: the SQLite history order keeps the list
+    // renderable while the doc stays empty (catch-up never landed, or the
+    // upgrade never completes).
+    expect(h.client.committedOrder()).toEqual(["B1"]);
+    expect(h.client.blocks.get("B1")?.payload.text).toBe("stored");
+  });
   test("load() fetches the history into the block cache", async () => {
     const h = harness();
     await h.client.load();

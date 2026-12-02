@@ -37,18 +37,26 @@ pub struct AppState {
     /// `UpgradeableConnection::graceful_shutdown`), so the server needs its
     /// own signal to stop replicas when the drain window elapses.
     shutdown: tokio::sync::watch::Sender<bool>,
+    /// A `watch::Sender::send` with NO live receivers does not store the
+    /// value (the `SendError` carries it back). This anchor receiver keeps
+    /// the channel permanently subscribed so `begin_shutdown` always
+    /// records the cut — a later joiner's entry-check then sees `true`
+    /// even when no peer was connected at shutdown time.
+    _shutdown_anchor: tokio::sync::watch::Receiver<bool>,
 }
 
 impl AppState {
     /// Explicit assembly (tests assemble a DocService with custom ephemeral
     /// timing before wiring the surface).
     pub fn new(service: Arc<DocService>, store: Arc<BlockStore>, provider: SharedProvider) -> Self {
+        let (shutdown, _shutdown_anchor) = tokio::sync::watch::channel(false);
         Self {
             service,
             store,
             provider,
             busy: AtomicBool::new(false),
-            shutdown: tokio::sync::watch::channel(false).0,
+            shutdown,
+            _shutdown_anchor,
         }
     }
 
@@ -58,12 +66,14 @@ impl AppState {
         provider: SharedProvider,
     ) -> Result<Self, StoreError> {
         let service = Arc::new(DocService::open(store.clone()).await?);
+        let (shutdown, _shutdown_anchor) = tokio::sync::watch::channel(false);
         Ok(Self {
             service,
             store,
             provider,
             busy: AtomicBool::new(false),
-            shutdown: tokio::sync::watch::channel(false).0,
+            shutdown,
+            _shutdown_anchor,
         })
     }
 
@@ -71,6 +81,8 @@ impl AppState {
     /// reconnect elsewhere — cutting them is what lets `serve` return while
     /// a browser tab is open.
     pub fn begin_shutdown(&self) {
+        // The anchor receiver keeps this send always storing the value for
+        // later subscribers, so it cannot fail while `self` is alive.
         let _ = self.shutdown.send(true);
     }
 

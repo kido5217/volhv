@@ -119,13 +119,21 @@ async fn client_is_served_from_the_server_origin() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.windows(6).any(|w| w == b"1.19.1"));
-    let (status, _, wasm) = grab(
+    let (status, headers, wasm) = grab(
         state.router_with_web(Some(dist.clone())),
         "/assets/loro-test.wasm",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(wasm.len(), 4096, "wasm bytes intact");
+    // Browsers refuse to instantiate a WebAssembly.Response whose MIME type
+    // is not application/wasm — the wasm file name must drive the header.
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "content-type" && v.starts_with("application/wasm")),
+        "wasm must serve as application/wasm, got {headers:?}"
+    );
 
     // SPA fallback: deep paths answer with the entry (the client owns routing).
     let (status, _, body) = grab(state.router_with_web(Some(dist.clone())), "/deep/block/1").await;
