@@ -1,7 +1,7 @@
 // Stub page (walking-skeleton task 7.3): the committed-blocks list from
 // the read surface, in Loro trunk order, with in-flight turns rendered
 // transiently and replaced by their committed block at stream end. The
-// full canvas (Vue Flow) is change 3; this page proves the skeleton.
+// full canvas (Vue Flow) is change 4; this page proves the skeleton.
 
 import { LORO_VERSION, SyncClient, type SubmitResult } from "./sync";
 
