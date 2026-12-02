@@ -86,12 +86,13 @@ function render(): void {
     // A turn killed by code 3 shows its failed state under the prompt.
     if (client.failedTurns.has(id) && !continued.has(id)) blocksEl.append(failedCard(id));
     // In-flight turn answering this prompt: transient. Presence of the
-    // ephemeral key IS the in-flight signal; the server clears the key
-    // right after broadcasting the committed response (D3 order), so a
-    // live card can shadow the response card for one event-loop tick at
-    // stream end and then disappears — the settled state has no duplicate.
+    // ephemeral key IS the in-flight signal — but the end-of-turn clear can
+    // lose a same-millisecond LWW tie (design D2), leaving the key until
+    // the TTL sweep. The render settles independently of the key: once the
+    // prompt has a committed child, its turn is over and the live card
+    // hides, so a duplicate never renders regardless of the tie.
     const partial = client.turnText(id);
-    if (partial !== undefined) blocksEl.append(liveCard(id, partial));
+    if (partial !== undefined && !continued.has(id)) blocksEl.append(liveCard(id, partial));
   }
 }
 
@@ -119,6 +120,11 @@ formEl.addEventListener("submit", async (ev) => {
           : `error: ${result.detail}`;
 });
 
+// The trunk tip is unknown until the first load resolves — submitting in
+// that window would silently commit a root block detached from the branch
+// it visually followed. The form waits for the first successful load.
+inputEl.disabled = true;
+
 // Initial load can fail (server restarting under an open tab, transient
 // error). The WS side already retries; the read surface must not die on an
 // unhandled rejection instead of booting.
@@ -128,6 +134,7 @@ async function boot(): Promise<void> {
     try {
       await client.load();
       if (retrying) bannerEl.classList.add("hidden");
+      inputEl.disabled = false;
       client.start();
       return;
     } catch {

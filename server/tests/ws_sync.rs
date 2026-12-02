@@ -513,8 +513,15 @@ async fn begin_shutdown_cuts_open_ws_peers() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = server::sync::router(state.clone());
+    // Mirror production stop wiring (serve.rs) minus the signal and the
+    // wall-clock window: the same watch drives the graceful stop, so this
+    // pins the WHOLE chain — cut fired → serve returns.
+    let stopping = state.clone();
     let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { stopping.wait_shutdown().await })
+            .await
+            .unwrap();
     });
 
     let mut ws = connect(addr).await;
@@ -531,5 +538,9 @@ async fn begin_shutdown_cuts_open_ws_peers() {
         matches!(ended, Ok(None)),
         "drain-end cut must sever an open peer (got {ended:?})"
     );
-    server.abort();
+    // The user-visible failure was `serve` never returning — pin THAT, not
+    // just the socket close: a cut that leaves any connection task alive
+    // must fail here.
+    let served = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    assert!(served.is_ok(), "serve must return once the cut severs the peer");
 }

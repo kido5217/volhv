@@ -192,9 +192,23 @@ fn split_authority(authority: &[u8], default: u16) -> (&[u8], u16) {
 async fn run_peer(
     mut socket: WebSocket,
     service: Arc<crate::doc::DocService>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let first = match timeout(HELLO_TIMEOUT, socket.recv()).await {
+    // A peer whose upgrade resolves after begin_shutdown subscribes to a
+    // watch whose value is ALREADY true — changed() would never resolve and
+    // the connection would hold serve() forever (round-7's hang class,
+    // subscribe-after-send variant). Check the value on entry, and select
+    // on the signal through hello: no gap between the two states.
+    if *shutdown.borrow_and_update() {
+        return; // drain underway: drop quietly, replicas are disposable
+    }
+    let hello = tokio::select! {
+        r = timeout(HELLO_TIMEOUT, socket.recv()) => r,
+        // Cut before hello lands: sever now rather than wait out
+        // HELLO_TIMEOUT with the sink idle while the server stops.
+        _ = shutdown.changed() => return,
+    };
+    let first = match hello {
         Ok(Some(Ok(WsMessage::Binary(bytes)))) => bytes,
         Ok(Some(Ok(_))) | Ok(Some(Err(_))) | Ok(None) => {
             // Text/invalid/closed first frame: hello never arrived as binary.

@@ -79,6 +79,16 @@ impl AppState {
         self.shutdown.subscribe()
     }
 
+    /// Resolves once the drain cut has fired. The value is checked before
+    /// waiting because a receiver subscribing AFTER `begin_shutdown` never
+    /// sees a change (watch marks the current value as seen at subscribe).
+    pub async fn wait_shutdown(&self) {
+        let mut rx = self.shutdown_signal();
+        if !*rx.borrow_and_update() {
+            let _ = rx.changed().await;
+        }
+    }
+
     /// The whole server surface: JSON API + WS relay, no assets.
     pub fn router(self: &Arc<Self>) -> Router {
         self.router_with_web(None)
