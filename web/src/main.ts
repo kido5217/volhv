@@ -3,7 +3,7 @@
 // transiently and replaced by their committed block at stream end. The
 // full canvas (Vue Flow) is change 4; this page proves the skeleton.
 
-import { LORO_VERSION, SyncClient, type SubmitResult } from "./sync";
+import { LORO_VERSION, SyncClient, submitWithDeadline, type SubmitResult } from "./sync";
 
 const blocksEl = document.getElementById("blocks")!;
 const bannerEl = document.getElementById("banner")!;
@@ -116,12 +116,7 @@ formEl.addEventListener("submit", async (ev) => {
     // dead. On timeout the guard releases, but the server may already
     // have accepted the turn — say so, and never auto-resend (the
     // one-turn-at-a-time rule makes a blind resend a 409 or a duplicate).
-    result = await Promise.race([
-      client.submit(text, trunkTip()),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("submit-timeout")), 30_000),
-      ),
-    ]);
+    result = await submitWithDeadline(() => client.submit(text, trunkTip()));
   } catch {
     statusEl.textContent = "no answer from the server — it may have accepted this prompt; check before resending";
     return;

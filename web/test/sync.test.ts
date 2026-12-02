@@ -16,6 +16,8 @@ import {
   decodeErr,
   decodeFrame,
   encodeHello,
+  SUBMIT_DEADLINE_MS,
+  submitWithDeadline,
   type Deps,
   type SubmitResult,
 } from "../src/sync";
@@ -332,5 +334,110 @@ describe("read + submit wiring", () => {
     >;
     expect(r.ok).toBe(false);
     expect(r.kind).toBe("busy");
+  });
+});
+
+describe("submit deadline", () => {
+  test("a hung submit rejects at exactly the 30 s deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const p = submitWithDeadline(() => new Promise<SubmitResult>(() => {}));
+      const settled = vi.fn();
+      p.catch(() => settled("rejected"));
+      await vi.advanceTimersByTimeAsync(SUBMIT_DEADLINE_MS - 1);
+      expect(settled).not.toHaveBeenCalled(); // not early
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(p).rejects.toThrow(/submit-timeout/);
+      expect(settled).toHaveBeenCalledWith("rejected");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a resolved submit wins the race and the timer cannot bite after", async () => {
+    vi.useFakeTimers();
+    try {
+      const later: { r?: SubmitResult } = {};
+      const p = submitWithDeadline(async () => {
+        await new Promise((r) => setTimeout(r, 10_000));
+        return (later.r ??= { ok: true, id: "P1" });
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(p).resolves.toEqual({ ok: true, id: "P1" });
+      // A settled submit stays settled far past the deadline, and the
+      // timer is cleared at settlement instead of staying armed for the
+      // rest of the deadline as a bare Promise.race would (race attaches
+      // its own handlers to the timeout input, so its stray rejection
+      // is suppressed — the leak there is the armed timer, not noise).
+      // The listener below is belt-and-braces: nothing should reject.
+      const unhandled = vi.fn();
+      process.on("unhandledRejection", unhandled);
+      try {
+        await vi.advanceTimersByTimeAsync(SUBMIT_DEADLINE_MS * 3);
+      } finally {
+        process.off("unhandledRejection", unhandled);
+      }
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a submit that itself rejects propagates unchanged, timer cleared", async () => {
+    vi.useFakeTimers();
+    try {
+      const p = submitWithDeadline(async () => {
+        throw new Error("network down");
+      });
+      await expect(p).rejects.toThrow("network down");
+      const unhandled = vi.fn();
+      process.on("unhandledRejection", unhandled);
+      try {
+        await vi.advanceTimersByTimeAsync(SUBMIT_DEADLINE_MS * 2);
+      } finally {
+        process.off("unhandledRejection", unhandled);
+      }
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a synchronous throw rejects without ever arming the deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const p = submitWithDeadline((() => {
+        throw new Error("boom");
+      }) as () => Promise<SubmitResult>);
+      await expect(p).rejects.toThrow("boom");
+      // The timer arms only after submit() returns, so nothing was left
+      // running: advancing past the deadline changes no outcome and
+      // surfaces no rejection.
+      const unhandled = vi.fn();
+      process.on("unhandledRejection", unhandled);
+      try {
+        await vi.advanceTimersByTimeAsync(SUBMIT_DEADLINE_MS * 2);
+      } finally {
+        process.off("unhandledRejection", unhandled);
+      }
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("an explicit timeoutMs overrides the default deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const p = submitWithDeadline(() => new Promise<SubmitResult>(() => {}), 5);
+      const settled = vi.fn();
+      p.catch(() => settled("rejected"));
+      await vi.advanceTimersByTimeAsync(4);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(p).rejects.toThrow(/submit-timeout/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
