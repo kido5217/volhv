@@ -336,3 +336,45 @@ function sameOriginWsUrl(): string {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${location.host}/ws`;
 }
+
+/** Whole-submit deadline (headers AND body): a hung request must not
+ * pin the one-submit-in-flight guard forever. */
+export const SUBMIT_DEADLINE_MS = 30_000;
+
+/**
+ * Run a submit with a hard deadline. On expiry the promise rejects with
+ * a `submit-timeout` Error — the caller must NOT auto-resend (the turn
+ * may already be accepted server-side). Unlike a bare `Promise.race`,
+ * the timer is cleared once the submit settles, so nothing stays armed
+ * past the outcome (a bare race leaves its timeout timer running for
+ * the full deadline after the submit wins). The timer arms only after
+ * `submit()` returns, so even a synchronous throw cannot leak one.
+ */
+export function submitWithDeadline(
+  submit: () => Promise<SubmitResult>,
+  timeoutMs: number = SUBMIT_DEADLINE_MS,
+): Promise<SubmitResult> {
+  return new Promise<SubmitResult>((resolve, reject) => {
+    let started: Promise<SubmitResult>;
+    try {
+      started = submit();
+    } catch (e) {
+      reject(e as Error); // never armed the timer — nothing to clear
+      return;
+    }
+    const timer = setTimeout(
+      () => reject(new Error("submit-timeout")),
+      timeoutMs,
+    );
+    started.then(
+      (r) => {
+        clearTimeout(timer);
+        resolve(r);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
