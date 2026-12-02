@@ -23,10 +23,40 @@ tracing-panic = "0.1.4"
 # carry no TLS provider; `migrate!` needs macros+migrate, `json` binds json
 # types. sqlite stays bundled — never sqlite-unbundled.
 sqlx = { version = "0.9.1", features = ["sqlite", "runtime-tokio"] }
-tokio = { version = "1.54.1", features = ["rt", "macros", "time"] }
+tokio = { version = "1.54.1", features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "time",
+    "net",
+    "io-util",
+    "sync",
+    "signal",
+    # process spawn for the full-binary e2e test (signature_e2e)
+    "process",
+] }
+# pinned per openspec/changes/walking-skeleton (crates.io + npm checked 2026-12-02):
+# loro and npm loro-crdt must be the IDENTICAL release pair (design D5) —
+# 1.19 binary updates hard-fail 1.18 readers, no compat policy exists.
+# The pair version is recorded at repo root as LORO_PAIR_VERSION; CI guard
+# (tasks 8.1) fails if Cargo.lock and web/pnpm-lock.yaml disagree.
+loro = "1.19.1"
+# crates.io checked 2026-12-02; `ws` feature for the /ws sync endpoint (D1)
+axum = { version = "0.8.9", features = ["ws"] }
 # v3 Generator API (MonotonicUlid is the removed 1.x type)
 ulid = "3.0.0"
-serde_json = "1.0.154"
+# split/sink combinators for the /ws relay (axum 0.8 sinks are futures-based)
+futures-util = "0.3.34"
+# raw_value: GET /blocks embeds stored JSON bytes verbatim (design D6)
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+# fs + set-header: the web/dist static mount with cache-suppressed entry (D6)
+tower-http = { version = "0.6", features = ["fs", "set-header", "util"] }
+# ServiceExt::layer for the static mount (the test-only `tower` entry predates this use)
+tower = "0.5"
 
 [dev-dependencies]
+# raw log-planting for the corrupt-replay boot test (serve_e2e)
+sqlx = { version = "0.9.1", features = ["sqlite", "runtime-tokio"] }
 tempfile = "3.27.0"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake", "connect"] }
+tower = "0.5"

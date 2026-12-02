@@ -83,6 +83,10 @@ pub enum StoreError {
     /// first repeated id. `ancestors` refuses rather than loop forever or
     /// truncate silently.
     AncestryCycle(BlockId),
+    /// A Loro document operation failed (import of a persisted update, or a
+    /// placement mutation) — the doc service's boundary into Loro. Names the
+    /// Loro error's message; BLOB bytes are never echoed.
+    Document(String),
     /// A store (SQLite/sqlx) failure on the migration path of `open`.
     Migration(sqlx::migrate::MigrateError),
     /// Any store (SQLite/sqlx) failure. Read paths return `Result` so a
@@ -102,12 +106,16 @@ impl fmt::Display for StoreError {
                 write!(f, "malformed JSON payload: {detail}")
             }
             StoreError::UnknownKind(kind) => {
-                write!(f, "unknown block kind `{kind}`: expected \"prompt\" or \"response\"")
+                write!(
+                    f,
+                    "unknown block kind `{kind}`: expected \"prompt\" or \"response\""
+                )
             }
             StoreError::AncestryCycle(id) => write!(
                 f,
                 "ancestry cycle at block `{id}`: the parent chain revisits a block (out-of-band edit?)"
             ),
+            StoreError::Document(detail) => write!(f, "document failure: {detail}"),
             StoreError::Migration(e) => write!(f, "block store migration failure: {e}"),
             StoreError::Database(e) => write!(f, "block store failure: {e}"),
         }

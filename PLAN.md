@@ -8,18 +8,21 @@ against ecosystem practice 2026-12-01 (survey notes at the bottom).
 
 Done: `settings` (defaults < file resolve ladder, fail-fast), `logging`
 (tracing facade, stderr + opt-in file sink), CLI skeleton (`volhv` with
-`settings` subcommand, `--config`).
+`settings` subcommand, `--config`), (1) `server-block-store` (append-only
+SQLite spine, test-proven), (2) `walking-skeleton` (HTTP + WS sync, pinned
+WASM serving, scripted turn end to end, stub page).
 
-Not yet built: HTTP server, block storage, CRDT sync, LLM client, frontend.
+Not yet built: real LLM provider (change 3), Vue Flow canvas (change 4),
+branching/graft depth (change 5).
 
 ## Sequence
 
 ```
  settings + logging (done)
         |
- (1) server-block-store ......... SQLite spine, test-proven, no HTTP
+ (1) server-block-store (done) .. SQLite spine, test-proven, no HTTP
         |
- (2) walking-skeleton ........... one thin line through every component
+ (2) walking-skeleton (done) .... one thin line through every component
         |
         +------------------------+
         v                        v
@@ -98,5 +101,5 @@ parallel terminals, no coordination cost.
 
 - Provider wire format for change 3 (OpenAI-compatible vs native Anthropic
   vs other) — must be settled before change 3 starts.
-- Repo layout when the frontend arrives at change 2: `server/` crate +
-  `web/` pnpm workspace at root, dev proxy — confirm at change 2 kickoff.
+- Repo layout when the frontend arrives at change 2 — RESOLVED as built:
+  `server/` crate + `web/` pnpm workspace at root, Vite dev proxy.

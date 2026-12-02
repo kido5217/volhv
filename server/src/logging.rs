@@ -246,6 +246,9 @@ mod tests {
             database: crate::settings::DatabaseSettings {
                 url: "sqlite:///test/dev.db".into(),
             },
+            server: crate::settings::ServerSettings {
+                listen: crate::settings::DEFAULT_LISTEN.into(),
+            },
         }
     }
 

@@ -2,7 +2,9 @@
 //! through the lib target, and the DB's own refusal of what the API never
 //! offers. One temp database per test.
 
-use server::settings::{DatabaseSettings, LlmSettings, LogSettings, Settings};
+use server::settings::{
+    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ServerSettings, Settings,
+};
 use server::store::{BlockDraft, BlockKind, BlockStore, StoreError};
 use std::path::Path;
 use std::str::FromStr;
@@ -18,6 +20,9 @@ fn db_settings(path: &Path) -> Settings {
         log: LogSettings::default(),
         database: DatabaseSettings {
             url: format!("sqlite://{}", path.display()),
+        },
+        server: ServerSettings {
+            listen: DEFAULT_LISTEN.into(),
         },
     }
 }
@@ -125,7 +130,10 @@ fn unknown_kind_string_is_rejected_naming_the_kind() {
     assert!(matches!(err, StoreError::UnknownKind(k) if k == "zebra"));
     // The defined set round-trips.
     assert_eq!(BlockKind::from_str("prompt").unwrap(), BlockKind::Prompt);
-    assert_eq!(BlockKind::from_str("response").unwrap(), BlockKind::Response);
+    assert_eq!(
+        BlockKind::from_str("response").unwrap(),
+        BlockKind::Response
+    );
     assert_eq!(BlockKind::Prompt.as_str(), "prompt");
     assert_eq!(BlockKind::Response.as_str(), "response");
     // Empty and case variants are outside the set.
@@ -142,7 +150,12 @@ async fn rapid_appends_yield_strictly_increasing_ids() {
         ids.push(store.append(draft(None, "{}")).await.unwrap().id);
     }
     for w in ids.windows(2) {
-        assert!(w[0] < w[1], "ids must strictly increase: {} !< {}", w[0], w[1]);
+        assert!(
+            w[0] < w[1],
+            "ids must strictly increase: {} !< {}",
+            w[0],
+            w[1]
+        );
     }
     assert_eq!(ids.len(), 200);
 }
@@ -179,7 +192,11 @@ async fn append_then_get_is_byte_identical_for_nasty_payloads() {
         committed.push(block);
     }
     for block in &committed {
-        let fetched = store.get(&block.id).await.unwrap().expect("must be present");
+        let fetched = store
+            .get(&block.id)
+            .await
+            .unwrap()
+            .expect("must be present");
         assert_eq!(&fetched, block, "read-your-write, field-for-field");
         assert_eq!(
             fetched.payload, block.payload,
@@ -192,7 +209,13 @@ async fn append_then_get_is_byte_identical_for_nasty_payloads() {
 async fn get_unknown_id_is_none() {
     let tmp = TempDir::new().unwrap();
     let store = open_store(&tmp).await;
-    assert!(store.get("01HZY000000000000000000000").await.unwrap().is_none());
+    assert!(
+        store
+            .get("01HZY000000000000000000000")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -256,7 +279,10 @@ async fn chain_of_three_ancestors_are_returned_deepest_to_root() {
 
     let chain = store.ancestors(&leaf.id).await.unwrap();
     let got: Vec<&str> = chain.iter().map(|b| b.id.as_str()).collect();
-    assert_eq!(got, vec![leaf.id.as_str(), mid.id.as_str(), root.id.as_str()]);
+    assert_eq!(
+        got,
+        vec![leaf.id.as_str(), mid.id.as_str(), root.id.as_str()]
+    );
 
     // Mid sees only its own tail; the root's chain is just itself.
     let mid_chain = store.ancestors(&mid.id).await.unwrap();
@@ -266,7 +292,13 @@ async fn chain_of_three_ancestors_are_returned_deepest_to_root() {
     assert_eq!(root_chain[0].id, root.id);
 
     // Unknown id is an empty vec, not an error.
-    assert!(store.ancestors("01HZY000000000000000000000").await.unwrap().is_empty());
+    assert!(
+        store
+            .ancestors("01HZY000000000000000000000")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -279,7 +311,10 @@ async fn two_root_chains_coexist_and_walk_independently() {
 
     let a_chain = store.ancestors(&a2.id).await.unwrap();
     assert_eq!(a_chain.len(), 2);
-    assert!(a_chain.iter().all(|blk| blk.id != b.id), "a's chain must not see b");
+    assert!(
+        a_chain.iter().all(|blk| blk.id != b.id),
+        "a's chain must not see b"
+    );
     let b_chain = store.ancestors(&b.id).await.unwrap();
     assert_eq!(b_chain.len(), 1);
 
@@ -335,7 +370,11 @@ async fn raw_update_is_refused_with_content_rowid_and_position_intact() {
         "trigger message expected: {err}"
     );
 
-    let block = store.get(&only.id).await.unwrap().expect("block must survive");
+    let block = store
+        .get(&only.id)
+        .await
+        .unwrap()
+        .expect("block must survive");
     assert_eq!(block.payload, r#"{"keep":"me"}"#, "payload intact");
     assert_eq!(rowid_of(&store, &only.id).await, rowid, "rowid unmoved");
     let history = store.history().await.unwrap();
@@ -348,7 +387,10 @@ async fn raw_delete_is_refused_with_content_rowid_and_position_intact() {
     let tmp = TempDir::new().unwrap();
     let store = open_store(&tmp).await;
     let first = store.append(draft(None, "{}")).await.unwrap();
-    let second = store.append(draft(Some(first.id.clone()), "{}")).await.unwrap();
+    let second = store
+        .append(draft(Some(first.id.clone()), "{}"))
+        .await
+        .unwrap();
     let rowid = rowid_of(&store, &first.id).await;
 
     let err = sqlx::query("DELETE FROM block WHERE id = ?")
@@ -358,7 +400,10 @@ async fn raw_delete_is_refused_with_content_rowid_and_position_intact() {
         .expect_err("raw DELETE must be refused");
     assert!(err.to_string().contains("append-only"), "{err}");
 
-    assert!(store.get(&first.id).await.unwrap().is_some(), "block must survive");
+    assert!(
+        store.get(&first.id).await.unwrap().is_some(),
+        "block must survive"
+    );
     assert_eq!(rowid_of(&store, &first.id).await, rowid, "rowid unmoved");
     let history = store.history().await.unwrap();
     assert_eq!(history.len(), 2, "no row removed");
@@ -369,7 +414,10 @@ async fn raw_delete_is_refused_with_content_rowid_and_position_intact() {
 async fn insert_or_replace_cannot_swap_a_block() {
     let tmp = TempDir::new().unwrap();
     let store = open_store(&tmp).await;
-    let block = store.append(draft(None, r#"{"original":true}"#)).await.unwrap();
+    let block = store
+        .append(draft(None, r#"{"original":true}"#))
+        .await
+        .unwrap();
     let rowid = rowid_of(&store, &block.id).await;
 
     // The sharpest attack: REPLACE deletes the conflicting row during
@@ -386,11 +434,23 @@ async fn insert_or_replace_cannot_swap_a_block() {
     .expect_err("INSERT OR REPLACE must be refused");
     assert!(err.to_string().contains("append-only"), "{err}");
 
-    let after = store.get(&block.id).await.unwrap().expect("block must survive");
+    let after = store
+        .get(&block.id)
+        .await
+        .unwrap()
+        .expect("block must survive");
     assert_eq!(after.payload, r#"{"original":true}"#, "payload intact");
     assert_eq!(after.kind, BlockKind::Prompt, "kind intact");
-    assert_eq!(rowid_of(&store, &block.id).await, rowid, "same rowid: REPLACE never ran");
-    assert_eq!(store.history().await.unwrap().len(), 1, "single history position");
+    assert_eq!(
+        rowid_of(&store, &block.id).await,
+        rowid,
+        "same rowid: REPLACE never ran"
+    );
+    assert_eq!(
+        store.history().await.unwrap().len(),
+        1,
+        "single history position"
+    );
 }
 
 #[tokio::test]
@@ -407,7 +467,10 @@ async fn insert_or_replace_with_explicit_rowid_cannot_evict_a_block() {
         .fetch_one(store.pool())
         .await
         .unwrap();
-    assert_eq!(pragma, 1, "pool must run every connection with recursive_triggers ON");
+    assert_eq!(
+        pragma, 1,
+        "pool must run every connection with recursive_triggers ON"
+    );
 
     let first = store.append(draft(None, r#"{"keep":1}"#)).await.unwrap();
     let second = store.append(draft(None, r#"{"keep":2}"#)).await.unwrap();
@@ -431,13 +494,28 @@ async fn insert_or_replace_with_explicit_rowid_cannot_evict_a_block() {
         "delete trigger's message expected: {err}"
     );
 
-    let survivor = store.get(&first.id).await.unwrap().expect("block must survive");
+    let survivor = store
+        .get(&first.id)
+        .await
+        .unwrap()
+        .expect("block must survive");
     assert_eq!(survivor.payload, r#"{"keep":1}"#, "payload intact");
-    assert_eq!(rowid_of(&store, &first.id).await, first_rowid, "rowid unmoved");
-    assert!(store.get(&fresh).await.unwrap().is_none(), "attacker row not committed");
+    assert_eq!(
+        rowid_of(&store, &first.id).await,
+        first_rowid,
+        "rowid unmoved"
+    );
+    assert!(
+        store.get(&fresh).await.unwrap().is_none(),
+        "attacker row not committed"
+    );
     let history = store.history().await.unwrap();
     let ids: Vec<&str> = history.iter().map(|blk| blk.id.as_str()).collect();
-    assert_eq!(ids, vec![first.id.as_str(), second.id.as_str()], "history intact");
+    assert_eq!(
+        ids,
+        vec![first.id.as_str(), second.id.as_str()],
+        "history intact"
+    );
 }
 
 #[tokio::test]
@@ -456,7 +534,10 @@ async fn self_parent_insert_is_refused_by_the_schema() {
     .await
     .expect_err("a self-parent row must be refused");
     assert!(err.to_string().contains("own parent"), "{err}");
-    assert!(store.get("SELF").await.unwrap().is_none(), "nothing committed");
+    assert!(
+        store.get("SELF").await.unwrap().is_none(),
+        "nothing committed"
+    );
 }
 
 #[tokio::test]
@@ -510,13 +591,28 @@ async fn restart_preserves_blocks_rowid_monotonicity_and_triggers() {
         .append(draft(Some(first.id.clone()), r#"{"gen":1}"#))
         .await
         .unwrap();
-    let rowids = (rowid_of(&store1, &first.id).await, rowid_of(&store1, &second.id).await);
+    let rowids = (
+        rowid_of(&store1, &first.id).await,
+        rowid_of(&store1, &second.id).await,
+    );
     drop(store1);
 
     let store2 = BlockStore::open(&settings).await.unwrap();
-    assert_eq!(store2.get(&first.id).await.unwrap().unwrap(), first, "block 1 survives");
-    assert_eq!(store2.get(&second.id).await.unwrap().unwrap(), second, "block 2 survives");
-    assert_eq!(rowid_of(&store2, &first.id).await, rowids.0, "rowids stable across restart");
+    assert_eq!(
+        store2.get(&first.id).await.unwrap().unwrap(),
+        first,
+        "block 1 survives"
+    );
+    assert_eq!(
+        store2.get(&second.id).await.unwrap().unwrap(),
+        second,
+        "block 2 survives"
+    );
+    assert_eq!(
+        rowid_of(&store2, &first.id).await,
+        rowids.0,
+        "rowids stable across restart"
+    );
     assert_eq!(rowid_of(&store2, &second.id).await, rowids.1);
 
     let third = store2
@@ -524,11 +620,17 @@ async fn restart_preserves_blocks_rowid_monotonicity_and_triggers() {
         .await
         .unwrap();
     let third_rowid = rowid_of(&store2, &third.id).await;
-    assert!(third_rowid > rowids.0.max(rowids.1), "post-restart append keeps rowid monotonic");
+    assert!(
+        third_rowid > rowids.0.max(rowids.1),
+        "post-restart append keeps rowid monotonic"
+    );
 
     let history = store2.history().await.unwrap();
     let ids: Vec<&str> = history.iter().map(|blk| blk.id.as_str()).collect();
-    assert_eq!(ids, vec![first.id.as_str(), second.id.as_str(), third.id.as_str()]);
+    assert_eq!(
+        ids,
+        vec![first.id.as_str(), second.id.as_str(), third.id.as_str()]
+    );
     let chain = store2.ancestors(&third.id).await.unwrap();
     assert_eq!(chain.len(), 3, "ancestor walk survives restart");
 
@@ -547,5 +649,8 @@ async fn restart_preserves_blocks_rowid_monotonicity_and_triggers() {
         .await
         .expect_err("delete trigger must survive restart");
     assert!(err.to_string().contains("append-only"), "{err}");
-    assert!(store2.get(&second.id).await.unwrap().is_some(), "block survives");
+    assert!(
+        store2.get(&second.id).await.unwrap().is_some(),
+        "block survives"
+    );
 }

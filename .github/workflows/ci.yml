@@ -1,0 +1,67 @@
+name: CI
+
+# The repo's full gate (walking-skeleton task 8.4): build, lint, tests,
+# the loro lockstep guard, the web build + unit tests, the CDN scan of
+# served assets, and openspec validation of every active change.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32.1.0
+
+      - name: Cargo build
+        run: nix develop --command cargo build --workspace
+
+      - name: Clippy (deny warnings)
+        run: nix develop --command cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo tests
+        run: nix develop --command cargo test --workspace
+
+      - name: Loro lockstep guard
+        run: nix develop --command ./scripts/check-loro-pair.sh
+
+      - name: Web unit tests (cross-language decode guard first)
+        working-directory: web
+        run: |
+          nix develop --command pnpm install --frozen-lockfile
+          # Guard first, in its own run: when the pinned pair stops decoding,
+          # that fixture-decode failure must surface on its own, not buried
+          # in the sync suite's output. Vitest runs files in parallel
+          # workers, so the order is pinned by sequencing the two runs — not
+          # by argument order.
+          nix develop --command pnpm test test/guard.test.ts
+          nix develop --command pnpm test test/sync.test.ts
+
+      - name: Web build
+        working-directory: web
+        run: nix develop --command pnpm build
+
+      - name: Served assets carry no third-party CDN URLs
+        working-directory: web
+        run: |
+          set -o pipefail
+          # Fail closed: an empty scan set must not pass the guard vacuously.
+          test "$(find dist -name '*.wasm' | wc -l)" -ge 1 || { echo "no wasm in dist"; exit 1; }
+          test "$(find dist -name '*.js' | wc -l)" -ge 1 || { echo "no js in dist"; exit 1; }
+          if grep -Er "unpkg|jsdelivr|cdn\." dist --include="*.js" --include="*.css" --include="*.html"; then
+            echo "CDN reference in text assets"; exit 1
+          fi
+          if strings dist/assets/*.wasm | grep -E "https?://" | grep -vE "docs\.rs|rust-lang\.org"; then
+            echo "fetchable URL in wasm"; exit 1
+          fi
+
+      - name: OpenSpec validate (active changes + live specs)
+        run: |
+          npm install -g @fission-ai/openspec@2.2.0
+          openspec validate --changes --strict
+          openspec validate --specs --strict
