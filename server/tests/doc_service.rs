@@ -480,23 +480,38 @@ async fn a_join_queued_behind_the_commits_guard_refuses_after_the_flag_flips() {
     });
     started_rx.recv().unwrap(); // guard held from here on
 
-    let join_svc = service.clone();
-    let joiner = tokio::spawn(async move {
-        let peer = loro::LoroDoc::new();
-        let peer_vv = peer
-            .frontiers_to_vv(&peer.state_frontiers())
-            .unwrap_or_default();
-        join_svc.join_snapshot(&peer_vv).await
-    });
-    // Let the joiner reach the guard before the flip and the release.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    drop(release_tx); // flag flips, then the guard frees for the joiner
+    // The join future is driven by THIS task and polled with a noop waker:
+    // its first poll must park — the only await point inside `join_snapshot`
+    // is the commits guard — so `Pending` proves the joiner waits ON THE
+    // GUARD before the flag flips. No sleeps, no inferred scheduling.
+    use std::future::Future;
+    let peer = loro::LoroDoc::new();
+    let peer_vv = peer
+        .frontiers_to_vv(&peer.state_frontiers())
+        .unwrap_or_default();
+    let join_fut = service.join_snapshot(&peer_vv);
+    let mut join_fut = std::pin::pin!(join_fut);
+    let waker = futures_util::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(
+        matches!(join_fut.as_mut().poll(&mut cx), std::task::Poll::Pending),
+        "joiner must be parked on the commits guard while the committer holds it"
+    );
 
-    let joined = joiner.await.unwrap();
+    // Queued-before-the-flip is now proven, not timed: release the
+    // committer — the flag flips under the guard, then the guard frees.
+    drop(release_tx);
+    committer.await.unwrap().unwrap(); // emulated commit lands; guard free
+
+    // Drive it to completion: it must resolve as the refusal. An
+    // entry-check-only implementation serves the healthy doc right here.
+    let joined = match join_fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(r) => r,
+        std::task::Poll::Pending => panic!("join must resolve once the guard is released"),
+    };
     assert!(
         matches!(joined, Err(server::doc::JoinError::RecoveryRequired)),
         "a join queued while the flag flipped under the guard must be refused, not served the doc"
     );
-    committer.await.unwrap().unwrap(); // the emulated commit itself lands
     assert!(service.recovery_required());
 }

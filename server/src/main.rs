@@ -86,7 +86,7 @@ async fn run(cli: Cli) -> i32 {
         }
     };
     let _guard = guard;
-    tracing::info!(command = cli.command.name(), "volhv start");
+    tracing::info!(target: "volhv", command = cli.command.name(), "volhv start");
     match cli.command {
         Command::Settings(command) => {
             commands::settings_show::run(command, &settings);
