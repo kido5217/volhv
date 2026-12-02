@@ -101,8 +101,19 @@ pub async fn bind_listen(listen: &str) -> Result<TcpListener, String> {
 
 async fn shutdown(state: Arc<AppState>) {
     // One Ctrl-C starts the stop; the process owns no half-written state
-    // (every commit was a completed transaction).
-    let _ = tokio::signal::ctrl_c().await;
+    // (every commit was a completed transaction). A handler-registration
+    // failure must NOT fall through into the drain — a server that
+    // self-stops 5 s after boot behind honest-looking log lines is worse
+    // than one that keeps serving; retry until the handler lands.
+    loop {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => break,
+            Err(e) => {
+                tracing::error!(target: "volhv", error = %e, "cannot register Ctrl-C handler; retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
     tracing::info!(target: "volhv", "shutdown signal received; draining");
     tokio::time::sleep(DRAIN_WINDOW).await;
     tracing::info!(target: "volhv", "drain window elapsed; closing");

@@ -54,6 +54,10 @@
 - [x] 8.3 Add the mismatched-peer integration test: peer with a wrong `loro_version` is rejected at handshake before any update frame (spec scenario end-to-end at protocol level)
 - [x] 8.4 Create the repository's CI workflow (none exists today; GitHub Actions per the origin remote) and wire the full gate into it: `cargo build`, `cargo clippy -- -D warnings`, full `cargo test`, the 8.1 lockstep guard, `pnpm build` + web unit tests, and `openspec validate --changes --strict` (bulk-validates every active change, so the gate survives this change's own archiving; verified flag: `openspec validate --help` on 2026-12-02) — verify with one green workflow run on the final tree
 
+## Review-gate follow-through
+
+- [x] Round-10 finding (a turn failure during a peer's WS gap was unlearnable): record each code-3 broadcast in a bounded in-memory ring (32, deduped) and replay it after every join's catch-up update; verified with `ws_sync::failed_turn_fired_during_a_gap_is_replayed_on_join` and the ring dedup/eviction test in `doc_service` (spec: Turn failures during a peer's gap are replayed at join)
+
 ## Workflow follow-up
 
 - Sync delta specs into main specs before the merge gate certifies the final tree — the change directory ships inside the PR, so archiving before the merge would fork the artifacts from what lands on main.

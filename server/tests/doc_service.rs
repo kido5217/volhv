@@ -27,6 +27,25 @@ fn db_settings(path: &std::path::Path) -> Settings {
     }
 }
 
+#[tokio::test]
+async fn replayable_failures_dedup_and_evict_at_cap() {
+    // The join-replay ring (round-10 fix): a repeat broadcast for the same
+    // prompt never doubles, and the bounded window keeps the most recent
+    // 32 distinct failures in occurrence order.
+    let dir = TempDir::new().unwrap();
+    let service = DocService::open(open_store(&dir).await).await.unwrap();
+    service.broadcast_turn_failure("A");
+    service.broadcast_turn_failure("A");
+    assert_eq!(service.replayable_failures(), vec!["A".to_string()]);
+    for i in 0..40u32 {
+        service.broadcast_turn_failure(&format!("P{i:02}"));
+    }
+    let ring = service.replayable_failures();
+    assert_eq!(ring.len(), 32, "cap holds after a 41-distinct burst");
+    assert_eq!(ring.first().unwrap(), "P08", "oldest aged out, A included");
+    assert_eq!(ring.last().unwrap(), "P39", "newest kept");
+}
+
 async fn open_store(dir: &TempDir) -> Arc<BlockStore> {
     Arc::new(
         BlockStore::open(&db_settings(&dir.path().join("test.db")))

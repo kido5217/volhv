@@ -43,6 +43,17 @@ After catch-up, the server SHALL push every subsequent locally-produced document
 - **WHEN** a connected peer sends a frame carrying a document update
 - **THEN** the server applies nothing and closes that peer's connection
 
+### Requirement: Turn failures during a peer's gap are replayed at join
+The server SHALL record each turn-failure notification (design D6 code `3`) in memory as it broadcasts it, keeping at least the 32 most recent distinct prompt ids, and SHALL replay every recorded failure as a code `3` frame to each peer that completes the handshake, immediately after that peer's catch-up update frame. The replay window is bounded and in-memory: a server restart clears it, and no failure notification is promised beyond the window.
+
+#### Scenario: Reconnecting peer learns a missed failure
+- **WHEN** a turn fails while a peer is disconnected and that peer then completes a fresh handshake
+- **THEN** the peer receives its catch-up update followed by a code `3` frame naming the failed turn's prompt block id, without any further client action
+
+#### Scenario: The window is bounded, not durable
+- **WHEN** a server that had recorded failures restarts and a peer joins
+- **THEN** the join replays no earlier failures, and only failures broadcast after the restart are replayed to later joins
+
 ### Requirement: Document updates survive restart
 Every document update the server produces from a block commit SHALL be persisted in the same database transaction as the block row it accompanies, and SHALL be replayed into the document when the server starts. A restarted server SHALL hand joining peers a document state identical to the one the pre-restart server held.
 

@@ -34,9 +34,11 @@ Run the server and open **two** browser tabs at `http://127.0.0.1:8765/`.
    design D4 keeps this a test-time CLI flag, not user-facing config).
    Open the page, submit. Expect: the streaming card is replaced by a red
    `failed` card under the prompt in BOTH tabs (code-3 broadcast); the
-   prompt itself stays; a new submit works. (A reload that lands before
-   the failure frame arrives shows no failed card — code-3 is a live
-   notification and replicas are disposable.)
+   prompt itself stays; a new submit works. (A reload at any point after
+   the failure shows the failed card too: the server replays its last 32
+   turn failures at join. The replay window is in-memory only — after a
+   server restart it is empty, and a reloaded tab repaints the prompt
+   with no failed marker.)
 4. **Version mismatch** — tamper the build-time constant: edit
    `web/package.json` -> `loro-crdt` to any other version string,
    `pnpm install && pnpm build`, restore package.json, serve the tampered
