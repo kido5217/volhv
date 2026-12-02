@@ -226,41 +226,70 @@ async fn post_turn(
         kind: BlockKind::Prompt,
         payload: json_text(&req.text),
     };
-    let prompt = match state
-        .service
-        .commit_with(draft, |doc, id| place_block(doc, id, doc_parent.as_deref()))
-        .await
-    {
-        Ok(block) => block,
-        Err(e) => {
-            state.end_turn_slot();
-            return map_commit_error(e);
-        }
-    };
-
-    let prompt_id = prompt.id.to_string();
+    // From here the commit-and-turn is a SERVER-side commitment: axum drops
+    // a handler future the moment the client disconnects, and a cancel at
+    // the commit await would leak `busy` for the life of the process (every
+    // later POST /turn 409) and could interrupt commit_with between the
+    // speculative doc mutation and its row. So the whole sequence runs in a
+    // task the connection cannot cancel, with the slot guard created before
+    // that task's first .await; the handler exists only to report back.
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let held = state.clone();
-    tokio::spawn(run_turn(held, prompt_id, req.text));
-    (
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "id": prompt.id.to_string() })),
-    )
-        .into_response()
+    let prompt_text = req.text;
+    tokio::spawn(async move {
+        let _slot = SlotRelease(held.clone());
+        match held
+            .service
+            .commit_with(draft, |doc, id| place_block(doc, id, doc_parent.as_deref()))
+            .await
+        {
+            Ok(prompt) => {
+                let prompt_id = prompt.id.to_string();
+                // The waiting client is served here; the turn continues
+                // whether or not that wait is still alive.
+                let _ = tx.send(Ok(prompt_id.clone()));
+                run_turn(held, prompt_id, prompt_text).await;
+            }
+            Err(e) => {
+                // Release before answering: a client retrying after the
+                // error must not race the guard drop into a spurious 409.
+                drop(_slot);
+                let _ = tx.send(Err(map_commit_error(e)));
+            }
+        }
+    });
+    match rx.await {
+        Ok(Ok(id)) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "id": id })),
+        )
+            .into_response(),
+        Ok(Err(resp)) => resp,
+        // Driver panicked: unwinding dropped its SlotRelease, so busy is
+        // free again and the process stays usable.
+        Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "turn driver died"),
+    }
+}
+
+/// Releases the busy-turn slot when the turn's driver exits — Drop runs on
+/// panic unwinding too. Owned by `post_turn`'s driver task for the whole
+/// commit+run_turn lifetime.
+struct SlotRelease(Arc<AppState>);
+
+impl Drop for SlotRelease {
+    fn drop(&mut self) {
+        self.0.end_turn_slot();
+    }
 }
 
 /// The provider stream's whole lifecycle (design D3 commit order): chunks
 /// batch into ephemeral text; at stream end flush, commit the response
 /// (block+placement+update atomically), then clear the turn key; a failed
-/// stream commits nothing, clears the key, and broadcasts code-3.
+/// stream commits nothing, clears the key, and broadcasts code-3. Runs
+/// inside `post_turn`'s driver task, which holds the busy-slot guard for the
+/// whole commit+turn lifetime — a client disconnect can reach neither this
+/// future nor the prompt commit before it.
 async fn run_turn(state: Arc<AppState>, prompt_id: String, prompt_text: String) {
-    struct SlotRelease(Arc<AppState>);
-    impl Drop for SlotRelease {
-        fn drop(&mut self) {
-            self.0.end_turn_slot();
-        }
-    }
-    let _slot = SlotRelease(state.clone());
-
     let mut stream = state.provider.generate(&prompt_text);
     let mut cumulative = String::new();
     let mut tick = tokio::time::interval(BATCH_PERIOD);

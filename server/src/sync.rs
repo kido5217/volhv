@@ -284,6 +284,20 @@ async fn run_peer(
         return;
     };
 
+    // A failed rewind poisons the live doc for the life of the process
+    // (doc.rs `recovery_required`): refuse the join rather than export
+    // placements no block row backs. The HTTP read surface stays exact —
+    // the log is the authority.
+    if service.recovery_required() {
+        let _ = socket
+            .send(WsMessage::Binary(
+                err_frame(ERR_PROTOCOL, "server needs recovery: restart required").into(),
+            ))
+            .await;
+        let _ = socket.close().await;
+        return;
+    }
+
     // Mid-stream join recovery (design D6) + catch-up (D1), composed
     // atomically: the live subscription registers BEFORE the catch-up
     // export, and the export is composed under the commits guard — so a

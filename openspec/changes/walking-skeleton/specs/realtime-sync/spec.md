@@ -75,3 +75,10 @@ The server SHALL start through a `serve` command that resolves settings, opens t
 #### Scenario: Unusable store fails boot
 - **WHEN** `serve` starts with a database that cannot be opened or migrated
 - **THEN** startup fails with an error and no port is bound
+
+### Requirement: Joins are refused while the document needs recovery
+If recovering the live document from a failed commit itself fails, the server SHALL treat the document as untrusted until the process restarts: it SHALL refuse sync handshakes that complete (severing with a code `2` `err` frame) and refuse further block commits, and it SHALL NOT export updates from a document that could carry placements no block row backs. HTTP block reads SHALL continue to answer from the persisted log exactly.
+
+#### Scenario: Join attempt against a recovery-required server
+- **WHEN** the server is in the recovery-required state and a peer completes a hello handshake
+- **THEN** the peer receives a code `2` `err` frame and the connection closes, and no catch-up update is sent

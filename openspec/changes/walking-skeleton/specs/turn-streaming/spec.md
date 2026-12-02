@@ -66,3 +66,10 @@ The server SHALL process at most one generation turn at a time. A prompt submitt
 #### Scenario: Concurrent prompt rejected
 - **WHEN** a second prompt is submitted while a first turn is still streaming
 - **THEN** the second submission is rejected, no prompt block is committed for it, and the first turn continues uninterrupted
+
+### Requirement: An accepted turn completes even if the submitter disconnects
+Once a `POST /turn` submission has claimed the single in-flight slot, the server SHALL commit the prompt block and run the turn to completion regardless of whether the submitting connection is still alive: neither the commit nor the release of the slot SHALL be placed on an execution path the client can cancel by disconnecting before the response is delivered.
+
+#### Scenario: Disconnect during prompt commit
+- **WHEN** the submitting client disconnects while the prompt's commit is still in progress and another client then submits a prompt
+- **THEN** the first prompt is committed and its turn completes, and the second submission is accepted rather than rejected busy

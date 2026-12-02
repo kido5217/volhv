@@ -58,6 +58,8 @@
 
 - [x] Round-10 finding (a turn failure during a peer's WS gap was unlearnable): record each code-3 broadcast in a bounded in-memory ring (32, deduped) and replay it after every join's catch-up update; verified with `ws_sync::failed_turn_fired_during_a_gap_is_replayed_on_join` and the ring dedup/eviction test in `doc_service` (spec: Turn failures during a peer's gap are replayed at join)
 
+- CodeRabbit post-gate review (2 Majors, fixed): (a) a client disconnect during the prompt commit could leak the in-flight slot forever and interrupt the commit mid-await — commit+turn moved to a connection-detached driver task owning the slot guard before its first await; pinned by `http_api::client_disconnect_mid_commit_still_delivers_the_turn` (verified red against the pre-fix handler). (b) when recovery from a failed commit itself failed, the commits guard released with speculative placements live — the doc surface (commits + joins) now enters a sticky recovery-required state until restart; pinned by `doc_service::recovery_required_is_sticky_and_leaves_the_log_readable` and `ws_sync::recovery_required_server_severs_joining_peers`. (spec: An accepted turn completes even if the submitter disconnects; Joins are refused while the document needs recovery; design D3/D6 notes)
+
 ## Workflow follow-up
 
 - Sync delta specs into main specs before the merge gate certifies the final tree — the change directory ships inside the PR, so archiving before the merge would fork the artifacts from what lands on main.

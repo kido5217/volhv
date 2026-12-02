@@ -377,3 +377,57 @@ async fn replay_persists_every_update_row_and_order() {
     let reopened = DocService::open(store).await.unwrap();
     assert_eq!(reopened.doc().get_deep_value(), before);
 }
+
+#[tokio::test]
+async fn recovery_required_is_sticky_and_leaves_the_log_readable() {
+    // The failed-rewind state a double persist/replay failure sets (sticky
+    // marker in doc.rs, round: CodeRabbit Major): once set, no further
+    // commit may mutate the live doc, attempts do not clear the flag, and
+    // the log reads HTTP answers from stay exact. Only restart recovers
+    // (boot replays from the log).
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let service = DocService::open(store.clone()).await.unwrap();
+    service
+        .commit_with(prompt(None, "healthy"), |doc, id| {
+            place(doc, &id.to_string(), None)
+        })
+        .await
+        .unwrap();
+    assert!(!service.recovery_required());
+
+    service.set_recovery_required();
+    let err = service
+        .commit_with(prompt(None, "blocked"), |doc, id| {
+            place(doc, &id.to_string(), None)
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("recovery required"), "{err}");
+
+    // Repeated attempts stay refused; the state is sticky, not one-shot.
+    assert!(service.recovery_required());
+    assert!(
+        service
+            .commit_with(prompt(None, "still blocked"), |_, _| Ok(()))
+            .await
+            .is_err()
+    );
+    assert!(service.recovery_required());
+    // The log (the authority restarts replay from) is untouched by the
+    // refused attempts.
+    let history = store.history().await.unwrap();
+    assert_eq!(history.len(), 1);
+
+    // Recovery IS restart: a fresh service on the same log serves commits.
+    drop(service);
+    let reopened = DocService::open(store.clone()).await.unwrap();
+    assert!(!reopened.recovery_required());
+    reopened
+        .commit_with(prompt(None, "after restart"), |doc, id| {
+            place(doc, &id.to_string(), None)
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.history().await.unwrap().len(), 2);
+}

@@ -453,6 +453,28 @@ async fn turn_cleared_in_its_last_flush_millisecond_still_reaches_peers() {
 }
 
 #[tokio::test]
+async fn recovery_required_server_severs_joining_peers() {
+    // A failed rewind makes the live doc untrusted (doc.rs
+    // recovery_required, CodeRabbit Major): join must refuse with a code-2
+    // err rather than export placements no block row backs.
+    let dir = TempDir::new().unwrap();
+    let (addr, service, server) = spawn_server(open_store(&dir).await).await;
+    service.set_recovery_required();
+    let mut ws = connect(addr).await;
+    send_hello(&mut ws, loro::LORO_VERSION, &loro::LoroDoc::new()).await;
+    let (tag, bytes) = next_frame(&mut ws)
+        .await
+        .expect("err frame before any catch-up");
+    assert_eq!(tag, TAG_ERR);
+    assert_eq!(bytes[0], ERR_PROTOCOL);
+    assert!(
+        next_frame(&mut ws).await.is_none(),
+        "socket must close after the recovery sever"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn gap_reconnect_covers_exactly_the_missing_range() {
     let dir = TempDir::new().unwrap();
     let (addr, service, server) = spawn_server(open_store(&dir).await).await;

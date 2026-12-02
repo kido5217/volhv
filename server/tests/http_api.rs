@@ -106,6 +106,35 @@ fn ghost_id() -> String {
 // ------------------------------------------------------------ POST /turn
 
 #[tokio::test]
+async fn client_disconnect_mid_commit_still_delivers_the_turn() {
+    // CodeRabbit Major: `commit_with` used to run inline in the handler
+    // after the busy slot was claimed — axum drops the handler future on
+    // client disconnect, so cancelling at that await leaked `busy` for the
+    // life of the process (every later POST /turn 409) and could strand the
+    // doc half-speculative. The commit+turn now runs in a detached driver
+    // task. timeout(ZERO, ..) polls the handler exactly once: it claims the
+    // slot and spawns the driver synchronously, then parks at the commit
+    // await and is dropped — the wire-level disconnect.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let state = app_await(ScriptedProvider::new("answer"), store.clone()).await;
+    let late = tokio::time::timeout(
+        Duration::ZERO,
+        post(&state, serde_json::json!({ "text": "hello cancel" }).to_string()),
+    )
+    .await;
+    assert!(late.is_err(), "handler must park at the commit await");
+    // The driver delivers anyway: prompt, then response.
+    let hist = wait_for_history(&store, 2).await;
+    assert!(hist.iter().any(|b| b.kind == server::store::BlockKind::Prompt));
+    assert!(hist.iter().any(|b| b.kind == server::store::BlockKind::Response));
+    // The slot is free again: the next turn is accepted and completes.
+    let res = post(&state, serde_json::json!({ "text": "second" }).to_string()).await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    wait_for_history(&store, 4).await;
+}
+
+#[tokio::test]
 async fn root_prompt_accepted_then_commits_prompt_and_response() {
     let dir = TempDir::new().unwrap();
     let store = open_store(&dir).await;

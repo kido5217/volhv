@@ -19,6 +19,7 @@ use crate::store::{Block, BlockDraft, BlockStore, StoreError};
 use loro::awareness::EphemeralStore;
 use loro::{LoroDoc, LoroError, Subscription};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
@@ -97,6 +98,13 @@ pub struct DocService {
     /// Wall-clock millisecond of each key's most recent flush. Exists for
     /// the same-millisecond LWW guard in `end_turn` — see there.
     last_flush_ms: Mutex<HashMap<String, u64>>,
+    /// Sticky fatal marker for a failed rewind: set when a speculative doc
+    /// mutation cannot be undone because replaying the persisted log failed
+    /// too (the double-failure path in `commit_with`). From then on the live
+    /// doc may carry placements whose block rows never committed, so commits
+    /// and new joins stay blocked for the life of the process — the log is
+    /// the authority, and a restart replays from it.
+    recovery_required: AtomicBool,
     /// Recent code-3 turn failures (oldest at the front, deduplicated).
     /// The live broadcast reaches only then-connected peers, and the join
     /// ephemeral snapshot carries LIVE keys only — so a peer reconnecting
@@ -169,6 +177,7 @@ impl DocService {
             fanout,
             pending: Mutex::new(HashMap::new()),
             last_flush_ms: Mutex::new(HashMap::new()),
+            recovery_required: AtomicBool::new(false),
             recent_failures: Mutex::new(VecDeque::new()),
         })
     }
@@ -208,6 +217,7 @@ impl DocService {
         place: impl FnOnce(&LoroDoc, &crate::store::BlockId) -> Result<(), LoroError>,
     ) -> Result<Block, StoreError> {
         let _guard = self.commits.lock().await;
+        self.recovery_ok()?;
         // Mint + validate first: `place` must reference the id, and a bad
         // payload fails here with the doc untouched (no rewind needed).
         let block = self.store.prepare(&draft)?;
@@ -218,8 +228,15 @@ impl DocService {
         self.captured.lock().unwrap().clear();
         let doc = self.doc.lock().unwrap().clone();
         if let Err(e) = place(&doc, &block.id) {
-            // Nothing was written; rewind the doc to the log's state.
-            self.reload_locked().await?;
+            // Nothing was written; rewind the doc to the log's state. If the
+            // rewind itself fails, the doc is untrusted from here on.
+            if let Err(r) = self.reload_locked().await {
+                self.set_recovery_required();
+                return Err(StoreError::Document(format!(
+                    "placement failed ({e}) and the doc could not be rewound ({r}): \
+                     recovery required, restart the server"
+                )));
+            }
             return Err(StoreError::Document(e.to_string()));
         }
         // Flush the placement ops into ONE committed local update, delivered
@@ -231,8 +248,16 @@ impl DocService {
         doc.commit();
         let updates = std::mem::take(&mut *self.captured.lock().unwrap());
         if let Err(e) = self.store.commit_prepared(&block, &updates).await {
-            // Speculative mutation must not outlive its row.
-            self.reload_locked().await?;
+            // Speculative mutation must not outlive its row. If the rewind
+            // fails too, the live doc keeps placements no row backs — block
+            // every further doc-facing operation until restart.
+            if let Err(r) = self.reload_locked().await {
+                self.set_recovery_required();
+                return Err(StoreError::Document(format!(
+                    "commit failed ({e}) and the doc could not be rewound ({r}): \
+                     recovery required, restart the server"
+                )));
+            }
             return Err(e);
         }
         for bytes in updates {
@@ -241,6 +266,33 @@ impl DocService {
             let _ = self.fanout.send(SyncFrame::Update(Arc::from(bytes)));
         }
         Ok(block)
+    }
+
+    // ---- recovery-required state (failed rewind) ----
+
+    /// Entry check for the commit path — see the `recovery_required` field.
+    fn recovery_ok(&self) -> Result<(), StoreError> {
+        if self.recovery_required.load(Ordering::SeqCst) {
+            return Err(StoreError::Document(
+                "recovery required: the live doc may carry unpersisted placements; \
+                 restart the server"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// True while doc-facing operations are blocked (failed rewind, or set
+    /// deliberately). The WS join path checks this BEFORE `join_snapshot` so
+    /// a poisoned doc is never exported to a peer.
+    pub fn recovery_required(&self) -> bool {
+        self.recovery_required.load(Ordering::SeqCst)
+    }
+
+    /// Test seam (and operator kill switch): force the sticky state that a
+    /// failed rewind sets, to exercise the commit/join block.
+    pub fn set_recovery_required(&self) {
+        self.recovery_required.store(true, Ordering::SeqCst);
     }
 
     // ---- ephemeral turn channel (design D3/D6, tasks 5.2–5.3) ----
