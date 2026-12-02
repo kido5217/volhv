@@ -2,7 +2,7 @@
 
 The stub workspace page: committed blocks in trunk order, live streaming
 turns, failed-turn states, and the prompt form. The full Vue Flow canvas
-replaces this page in change 3 (PLAN.md) — everything here is the
+replaces this page in change 4 (PLAN.md) — everything here is the
 walking skeleton proving the sync plane end to end.
 
 ## Dev loop

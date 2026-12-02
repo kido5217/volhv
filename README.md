@@ -31,10 +31,12 @@ Production is just `volhv serve` — the server ships its own client and
 its own CRDT WASM (never a CDN; the handshake rejects version-skewed
 peers — see `LORO_PAIR_VERSION`).
 
-Planning work: `openspec list` (active changes) and `openspec validate --specs`.
+Planning work: `openspec list` (active changes) and `openspec validate
+--specs` — the CLI is not in the dev shell; install it with
+`npm install -g @fission-ai/openspec@2.2.0`.
 
 > **CI note:** `.github/workflows/ci.yml` runs the full gate (cargo
 > build/clippy/test, loro lockstep guard, web tests/build, CDN scan,
 > openspec validate). `web/dist/` is **not** committed — CI's web-build
-> job builds it. Locally, run `pnpm build` in `web/` before `volhv
+> step builds it. Locally, run `pnpm build` in `web/` before `volhv
 > serve`, or point `--dist` at wherever the build output lands.
