@@ -163,7 +163,18 @@ export class SyncClient {
         } else if (err.code === ERR_TURN_FAILURE) {
           this.failedTurns.add(err.reason);
           this.eph.delete(turnKey(err.reason));
+          if (!this.order.includes(err.reason)) {
+            // A failure frame can land before the join catch-up carries the
+            // prompt's order entry; register it now (the committed order
+            // list accepts it idempotently later) so main.ts can render
+            // the failed card right under its prompt card.
+            this.order.push(err.reason);
+            if (!this.blocks.has(err.reason)) void this.fetchBlock(err.reason);
+          }
           this.handlers.onTurnFailure(err.reason);
+          // A code 3 with no order change must still paint (the failed
+          // card lives under the prompt card): notify explicitly.
+          this.handlers.onChange();
         }
         // Code 2 (protocol) targets a misbehaving connection; the server
         // closes right after — the plain reconnect path covers it.

@@ -29,11 +29,14 @@ Run the server and open **two** browser tabs at `http://127.0.0.1:8765/`.
 2. **Busy** — submit again while an answer streams. Expect the amber
    notice "one turn at a time — wait for the answer"; no new card, no
    error toast.
-3. **Abort failure** — run the failing-provider harness:
-   `cargo run -p server --example abort_turn` (turns die at chunk 6,
-   150 ms apart), open the page, submit. Expect: the streaming card is
-   replaced by a red `failed` card under the prompt in BOTH tabs (code-3
-   broadcast); the prompt itself stays; a new submit works.
+3. **Abort failure** — run the server with the scripted provider set to
+   die mid-stream: `volhv serve --abort-at 6` (the turn fails at chunk 6;
+   design D4 keeps this a test-time CLI flag, not user-facing config).
+   Open the page, submit. Expect: the streaming card is replaced by a red
+   `failed` card under the prompt in BOTH tabs (code-3 broadcast); the
+   prompt itself stays; a new submit works. (A reload that lands before
+   the failure frame arrives shows no failed card — code-3 is a live
+   notification and replicas are disposable.)
 4. **Version mismatch** — tamper the build-time constant: edit
    `web/package.json` -> `loro-crdt` to any other version string,
    `pnpm install && pnpm build`, restore package.json, serve the tampered

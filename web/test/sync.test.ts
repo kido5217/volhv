@@ -156,8 +156,24 @@ describe("frame handling", () => {
       data: Uint8Array.from([TAG_ERR, ERR_TURN_FAILURE, ...t.encode("P9")]).buffer,
     });
     expect(h.failurePrompt).toBe("P9");
-    expect(h.client.failedTurns.has("P9")).toBe(true);
+    expect(h.client.failedTurns.has("P9").toString()).toBe("true");
     expect(h.client.turnText("P9")).toBeUndefined();
+  });
+
+  test("err code 3 before the prompt's order entry still surfaces the prompt", () => {
+    const h = harness();
+    h.client.start();
+    const changesBefore = h.changes;
+    // The race the browser smoke caught: code 3 lands before the join
+    // catch-up carries the prompt's order entry — the failed card needs
+    // the prompt registered in committed order or main.ts drops it.
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_ERR, ERR_TURN_FAILURE, ...t.encode("PX")]).buffer,
+    });
+    expect(h.client.committedOrder()).toContain("PX");
+    // And it must paint immediately: an onChange is fired even though no
+    // Loro update moved the order list.
+    expect(h.changes).toBeGreaterThan(changesBefore);
   });
 
   test("err code 1 stops reconnecting and reports stale client", () => {
