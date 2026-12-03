@@ -31,7 +31,7 @@ Design's one open question (live-smoke gating) is resolved here, simplified from
 ## 6. Live smoke and repo gates
 
 - [ ] 6.1 Add an `#[ignore]`d live smoke test driving one turn against the resolved `[llm]` endpoint; it self-skips cleanly when resolved settings carry no key (key-presence gating without an env-var contract); run `cargo test -p server -- --ignored` with a key present and record in the test docs whether the gateway sends the usage chunk (settles the null-tolerance assumption against the real dialect).
-- [ ] 6.2 Run the repo gates on the final tree with CI's exact invocations: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and the web suite (`pnpm test` in `web/`) as a no-regression guard (its fake transports never see the real endpoint; the widened read itself is covered server-side by 5.1); confirm `git diff` touches nothing under `web/` (no frontend change in this unit).
+- [ ] 6.2 Run the repo gates on the final tree — CI's own invocations `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `openspec validate --changes --strict` verbatim, plus local-convention extras `cargo fmt --check` and the web suite (`pnpm test` in `web/` — `vitest run` covers CI's two named test files — as a no-regression guard; its fake transports never see the real endpoint, and the widened read is covered server-side by 5.1); confirm `git diff` touches nothing under `web/` (no frontend change in this unit).
 
 ## Workflow follow-up
 
