@@ -55,14 +55,14 @@ If the provider response ends without a completion signal — transport drop, an
 - **THEN** the provider layer reports failure
 
 ### Requirement: Pre-stream retry with bounded backoff
-Before any text delta of a turn has been surfaced, a failed attempt SHALL be retried at most three times for a connection that cannot be established within the connect budget, or for rate-limit, timeout, and server-error responses, honoring a server-provided retry delay when present, and SHALL NOT be retried for client-error responses. Exhausting the attempts SHALL report failure.
+Before any text delta of a turn has been surfaced, a failed attempt SHALL be retried at most three times for a connection that cannot be established (refused, or not established within the connect budget), or for rate-limit, timeout, and server-error responses, honoring a server-provided retry delay when present, and SHALL NOT be retried for client-error responses other than rate-limit and timeout (429/408). Exhausting the attempts SHALL report failure.
 
 #### Scenario: Rate-limit response is retried after its delay
 - **WHEN** an attempt is rejected with a rate-limit status carrying a retry delay
 - **THEN** the request is repeated no sooner than that delay and, if the retry succeeds, the turn proceeds
 
 #### Scenario: Unreachable endpoint retries then fails
-- **WHEN** the endpoint cannot be connected to within the connect budget on every allowed attempt
+- **WHEN** the endpoint cannot be connected to — refused, or not established within the connect budget — on every allowed attempt
 - **THEN** the request is retried within the bounded count and the turn then reports failure
 
 #### Scenario: Authentication rejection is not retried

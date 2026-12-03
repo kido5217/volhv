@@ -60,7 +60,7 @@ pub struct CompletionMeta {
 
 Wire fields `prompt_tokens`/`completion_tokens` map to `input`/`output`; anything the dialect didn't send (usage chunk missing, absent `finish_reason`) is recorded as `null`, never guessed. The store persists the envelope as exact text under the same discipline as payload (no normalization, no key reordering). Chosen over column-per-field: nothing queries usage yet, and the envelope grows without migrations; when a query need appears, SQLite JSON functions reach into it. Prompt blocks keep `provenance: null` — provenance describes a generation, not a submission.
 
-**Read surface**: `GET /blocks`/`GET /blocks/:id` gain a sixth field, `provenance`, embedded from the stored text through the same `Box<JsonRaw>` discipline as `payload` — a JSON object embedded verbatim, never an escaped string — and serialized as `null` when unset. The field is always present, so the response shape is stable (today it is absent for every block; this is additive). The `realtime-sync` delta pins this behavior. Server-side tests cover the read (task 5.1); the web suite (task 6.2) runs as a no-regression guard — its fake transports never observe the real endpoint.
+**Read surface**: `GET /blocks`/`GET /blocks/:id` gain a sixth field, `provenance`, embedded from the stored text through the same `Box<JsonRaw>` discipline as `payload` — a JSON object embedded verbatim, never an escaped string — and serialized as `null` when unset. The field is always present, so the response shape is stable (today it is absent for every block; this is additive). The `web-client` delta pins this behavior. Server-side tests cover the read (task 5.1); the web suite (task 6.2) runs as a no-regression guard — its fake transports never observe the real endpoint.
 
 ### D5 — Key enforcement: refuse `POST /turn` before the prompt commits
 
@@ -74,7 +74,7 @@ Per the 2026 client-discussion consensus (inferenceacademy.com, docs.gloo.com, t
 |-------|-----------|--------|
 | Connect | no connection | `connect_timeout` 10 s; retry ≤ 3 |
 | Pre-stream | 429 / 5xx / 408 | retry ≤ 3: honor `Retry-After` when present (capped at 30 s), else exp backoff with jitter |
-| Pre-stream | 4xx (incl. 401) | never retry → `ProviderError` → code-3 path |
+| Pre-stream | other 4xx (incl. 401) | never retry → `ProviderError` → code-3 path (429/408 are 4xx but retryable per the row above) |
 | Waiting for first token | no delta within budget | TTFT budget 60 s **per attempt** → report failure; a breach is not a retryable status (a turn that starts three dead attempts is broken, not busy) → code-3 path |
 | Mid-stream | idle > 120 s between stream events (any parsed stream event, including keepalive comments, resets the idle clock), or transport drop, or `error` payload | fail, **never retry** → code-3 path (partial deltas already fanned out; a retry would double-stream) |
 | Terminal | `finish_reason: "length"` | not an error — record it in provenance |
@@ -88,8 +88,9 @@ The turn task's existing failure path handles every `Err` identically (no respon
 - **Compat-server dialect variance** (some servers omit the usage chunk or send nonstandard `finish_reason`) → tolerant parsing; `null`-tolerant envelope; contract tests cover both usage-chunk-present and usage-chunk-absent streams so `null` usage is a tested state, not a surprise.
 - **Gateway behavior unverified for streaming usage** (`include_usage` on `ai.kido.ws`) → task 6.1 runs the authenticated live smoke once a real client exists; nothing in CI depends on it.
 - **Mid-stream double-delivery** if retry logic ever reached the streaming phase → structurally prevented: the retry loop is only entered before the response stream is handed to the turn task (same guarantee `ScriptedProvider`'s scan already enforces on the abort side).
-- **`GET /blocks` response shape** — decided in D4: the `provenance` field grows from absent to present (embedded raw JSON, `null` when unset). Additive, pinned by the `realtime-sync` delta; the read is covered server-side (task 5.1) and the web suite runs as a no-regression guard (task 6.2).
+- **`GET /blocks` response shape** — decided in D4: the `provenance` field grows from absent to present (embedded raw JSON, `null` when unset). Additive, pinned by the `web-client` delta; the read is covered server-side (task 5.1) and the web suite runs as a no-regression guard (task 6.2).
 - **Busy-slot starvation under a slow provider** — retries happen while holding the slot. Worst case with the constants above is bounded by four attempts' connect (10 s) + TTFT (60 s) budgets plus three waits at the 30 s `Retry-After` cap with backoff — roughly six and a half minutes of held slot before the turn fails. Accepted: single-flight is already the invariant, and the client got a 202.
+- **Ctrl-C during a real turn** — the 5 s drain window is far shorter than a real generation: a turn cut after the drain is indistinguishable from a crash-restart (prompt row, no response; the failure-replay ring is in-memory). This is the walking skeleton's accepted trade-off, not a new state this change introduces — but with scripted turns finishing under a second, real turns make it routine, so operators should expect it.
 
 ## Migration Plan
 

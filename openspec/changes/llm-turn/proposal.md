@@ -6,9 +6,9 @@ Every turn today replays canned text from `ScriptedProvider`; the harness is not
 
 ## What Changes
 
-- The `Provider` trait yields structured stream events — text delta, terminal completion carrying usage and timing, failure — instead of bare `String` deltas. `ScriptedProvider` re-implements the new shape with synthetic usage/timing so every existing lifecycle test stays honest.
+- The `Provider` trait yields structured stream events — text delta, terminal completion carrying usage and finish reason, failure — instead of bare `String` deltas. `ScriptedProvider` re-implements the new shape with synthetic usage and a synthetic finish reason so every existing lifecycle test stays honest.
 - New HTTP provider speaking the **OpenAI Chat Completions dialect** (`POST {url}/chat/completions`) against `[llm] url`/`model_id`/`key`, with hand-rolled SSE parsing (no SDK crate, no SSE crate).
-- Timeout/retry policy on the request path: bounded pre-stream retry honoring server-provided retry delays on rate-limit/timeout/server-error responses (429/408/5xx); never retry 4xx; a first-token budget per attempt; an idle read timeout mid-stream. A mid-stream failure is never retried — it lands on the existing code-3 failure path (the prompt block stays; the user resubmits).
+- Timeout/retry policy on the request path: bounded pre-stream retry honoring server-provided retry delays on rate-limit/timeout/server-error responses (429/408/5xx) and on connection failures; never retry other 4xx; a first-token budget per attempt; an idle read timeout mid-stream. A mid-stream failure is never retried — it lands on the existing code-3 failure path (the prompt block stays; the user resubmits).
 - The response-block commit now writes a **provenance JSON envelope**: model, endpoint url, usage (input/output tokens), timing (time-to-first-token, total), `finish_reason`. No schema migration — the `provenance` column already exists. The HTTP read surface grows a `provenance` field carrying the exact stored text (`null` when unset).
 - `POST /turn` with no `[llm] key` configured is **refused before the prompt commits** (a missing key is a refusal, not an orphaned prompt plus a failure broadcast).
 - `volhv serve` boot swaps from the scripted demo provider to the HTTP provider built from resolved settings; `DEMO_TEXT` and the serve-level abort knob retire, leaving `ScriptedProvider` in tests only.
@@ -25,7 +25,7 @@ Every turn today replays canned text from `ScriptedProvider`; the harness is not
 
 - `turn-streaming`: a turn is driven by the configured provider instead of a scripted response; a submission with no configured key is refused pre-commit; the successful commit carries the provenance envelope. Provider transport failures flow through the existing no-commit failure path — no spec change, the existing requirement already covers it.
 - `block-store`: the provenance slot is no longer reserved-unset — an append may carry provenance text, persisted and returned exactly like the payload.
-- `realtime-sync`: HTTP block reads expose the stored provenance text as a response field (`null` when unset); all other response fields and the sync wire are untouched.
+- `web-client`: the committed-block read surface returns each block's stored provenance (`null` when unset, never interpreted); all other response fields are unchanged.
 
 ## Impact
 

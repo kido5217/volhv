@@ -7,7 +7,7 @@ Adapts the turn lifecycle to a real provider: the configured provider drives gen
 ## ADDED Requirements
 
 ### Requirement: A turn requires a configured API key
-A prompt submission received while no LLM API key is configured SHALL be refused with a service-unavailable indication naming the missing settings key (name only, never a value), and SHALL commit no block, claim no in-flight slot, notify no replica, and issue no provider request.
+A prompt submission received while no LLM API key is configured SHALL be refused, after request validation and before claiming the in-flight slot, with a service-unavailable indication naming the missing settings key (name only, never a value), and SHALL commit no block, claim no in-flight slot, notify no replica, and issue no provider request.
 
 #### Scenario: Keyless submission refused pre-commit
 - **WHEN** a prompt is submitted while settings carry no LLM key
@@ -16,6 +16,17 @@ A prompt submission received while no LLM API key is configured SHALL be refused
 #### Scenario: Refusal leaves the server idle
 - **WHEN** a submission is refused for the missing key, the operator adds the key to the configuration, and the server is restarted (settings resolve once at boot)
 - **THEN** a subsequent submission is accepted normally (the refusal left no slot claimed)
+
+### Requirement: The response commit carries generation provenance
+The committed response block SHALL carry a provenance record of the generation as JSON text: the model and endpoint that produced it, token usage, timing (time to first token and total duration), and finish reason. The server measures timing on every turn itself, recording the first-token time as null where the turn surfaced no delta; usage and finish reason SHALL be recorded as null where the provider did not report them. Prompt blocks SHALL carry no provenance.
+
+#### Scenario: Provenance records the generation
+- **WHEN** a turn completes against a provider that reported token usage and a finish reason
+- **THEN** the response block's provenance records the configured model and endpoint, the reported usage, measured first-token and total timing, and the reported finish reason
+
+#### Scenario: Provider silence recorded as null, not guessed
+- **WHEN** a turn completes against a provider that reported no usage and no finish reason
+- **THEN** the response block commits normally with those provenance fields null
 
 ## MODIFIED Requirements
 
@@ -31,7 +42,7 @@ The server SHALL accept a prompt submission carrying text and an optional parent
 - **THEN** the prompt commits as a root block and its response streams normally
 
 ### Requirement: Stream end commits one block atomically
-At successful stream end the server SHALL commit, in a single database transaction, the response block (full text, parented to the turn's prompt block) and the document update that places it, then broadcast the commit and clear the turn's ephemeral entries. The response block SHALL carry a provenance record of the generation as JSON text: the model and endpoint that produced it, token usage, timing (time to first token and total duration), and finish reason. The server measures timing on every turn itself, recording the first-token time as null where the turn surfaced no delta; usage and finish reason SHALL be recorded as null where the provider did not report them. Prompt blocks SHALL carry no provenance. Replicas SHALL thereafter render the response from the committed block, not the ephemeral stream; the committed update SHALL reach a replica before that turn's ephemeral entry is removed from it.
+At successful stream end the server SHALL commit, in a single database transaction, the response block (full text, parented to the turn's prompt block) and the document update that places it, then broadcast the commit and clear the turn's ephemeral entries. Replicas SHALL thereafter render the response from the committed block, not the ephemeral stream; the committed update SHALL reach a replica before that turn's ephemeral entry is removed from it.
 
 #### Scenario: Completed turn commits once
 - **WHEN** a provider response finishes streaming
@@ -40,11 +51,3 @@ At successful stream end the server SHALL commit, in a single database transacti
 #### Scenario: Committed text equals streamed text
 - **WHEN** a turn completes
 - **THEN** the committed response block's text equals the final cumulative text the ephemeral channel carried
-
-#### Scenario: Provenance records the generation
-- **WHEN** a turn completes against a provider that reported token usage and a finish reason
-- **THEN** the response block's provenance records the configured model and endpoint, the reported usage, measured first-token and total timing, and the reported finish reason
-
-#### Scenario: Provider silence recorded as null, not guessed
-- **WHEN** a turn completes against a provider that reported no usage and no finish reason
-- **THEN** the response block commits normally with those provenance fields null
