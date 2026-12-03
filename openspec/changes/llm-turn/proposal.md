@@ -13,7 +13,7 @@ Every turn today replays canned text from `ScriptedProvider`; the harness is not
 - `POST /turn` with no `[llm] key` configured is **refused before the prompt commits** (a missing key is a refusal, not an orphaned prompt plus a failure broadcast).
 - `volhv serve` boot swaps from the scripted demo provider to the HTTP provider built from resolved settings; `DEMO_TEXT` and the serve-level abort knob retire, leaving `ScriptedProvider` in tests only.
 - CI: contract tests drive a full turn against a fake OpenAI-compatible provider on loopback — `wiremock` canned SSE including the usage chunk, plus a raw loopback socket fake for behaviors wiremock cannot express (a forced mid-stream stall); the row must land with text equal to the streamed text **and** populated provenance. A live smoke test against the configured gateway is gated on key presence.
-- Out of scope: context assembly from the block tree (change 5), Anthropic/Responses dialects, cost accounting or usage query surfaces, any web/ change.
+- Out of scope: context assembly from the block tree (change 5), Anthropic/Responses dialects, cost accounting or usage query surfaces, any `web/` change — except the one doc repair 5.4 owes: `web/README.md` checklist step 3 moves off the retired `--abort-at` flag onto `server/examples/abort_turn`.
 
 ## Capabilities
 
@@ -23,13 +23,13 @@ Every turn today replays canned text from `ScriptedProvider`; the harness is not
 
 ### Modified Capabilities
 
-- `turn-streaming`: a turn is driven by the configured provider instead of a scripted response; a submission with no configured key is refused pre-commit; the successful commit carries the provenance envelope. Provider transport failures flow through the existing no-commit failure path — no spec change, the existing requirement already covers it.
+- `turn-streaming`: a turn is driven by the configured provider instead of a scripted response; a submission with no configured key is refused pre-commit; the successful commit carries the provenance envelope. Provider transport failures flow through the existing no-commit failure path — its body is unchanged; its scenario WHEN generalizes off the scripted-abort configuration.
 - `block-store`: the provenance slot is no longer reserved-unset — an append may carry provenance text, persisted and returned exactly like the payload.
 - `web-client`: the committed-block read surface returns each block's stored provenance (`null` when unset, never interpreted); all other response fields are unchanged.
 
 ## Impact
 
-- Code: `server/src/provider.rs` (event-shaped trait + HTTP provider), `server/src/app.rs` (turn task accumulates usage/timing and commits provenance; `BlockJson` read surface gains the field), `server/src/commands/serve.rs` (HTTP provider at boot, scripted demo path retires), `server/src/main.rs` (retired `--abort-at` flag — a user-visible help change), `server/src/store/` (append accepts provenance), `volhv.example.toml` (`[llm]` key-required comment). Settings resolution is unchanged — `[llm]` already exists.
+- Code: `server/src/provider.rs` (event-shaped trait + HTTP provider), `server/src/app.rs` (turn task accumulates usage/timing and commits provenance; `BlockJson` read surface gains the field), `server/src/commands/serve.rs` (HTTP provider at boot, scripted demo path retires), `server/src/main.rs` (retired `--abort-at` flag — a user-visible help change), `server/src/store/` (append accepts provenance), `volhv.example.toml` (`[llm]` key-required comment), `web/README.md` (checklist step 3 re-pointed to `server/examples/abort_turn`). Settings resolution is unchanged — `[llm]` already exists.
 - Wire: ephemeral frames, commit updates, and failure codes are unchanged. `GET /blocks`/`GET /blocks/:id` gain one field, `provenance`: the exact stored envelope text on newly committed response blocks, `null` on prompt blocks and blocks committed before this change (additive).
 - Dependencies: `reqwest` (rustls-tls, streaming) as a runtime dep; `wiremock` as a dev-dep. Deliberately no OpenAI SDK crate and no SSE-parsing crate.
 - Known risk: OpenAI-compatible dialects vary quietly across servers. Task 6.1 runs a live smoke against the configured gateway (`ai.kido.ws/v1`, routes verified 2026-12-03: `GET /models` 200, `POST /v1/chat/completions` OpenAI-shaped 400) to confirm `stream_options.include_usage` support; contract tests must not silently assume it.

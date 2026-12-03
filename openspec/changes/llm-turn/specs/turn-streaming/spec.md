@@ -55,3 +55,10 @@ At successful stream end the server SHALL commit, in a single database transacti
 #### Scenario: Committed text equals streamed text
 - **WHEN** a turn completes
 - **THEN** the committed response block's text equals the final cumulative text the ephemeral channel carried
+
+### Requirement: Failed streams commit no response block
+If the provider stream fails or is cancelled before completion, the server SHALL commit no response block, SHALL promptly remove the turn's ephemeral entries (TTL expiry is the backstop, not the mechanism), and SHALL notify every connected replica of the failure over the sync surface's failure notification, which names the failed turn's prompt block. The prompt block already committed SHALL remain (content is append-only).
+
+#### Scenario: Aborted stream leaves only the prompt
+- **WHEN** a provider stream fails mid-generation
+- **THEN** no response block exists, replicas stop seeing growth for that turn, and every connected replica has received a failure notification naming the turn's prompt block
