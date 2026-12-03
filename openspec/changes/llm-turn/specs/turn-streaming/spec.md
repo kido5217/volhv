@@ -1,4 +1,8 @@
-# Spec Delta
+# turn-streaming Specification (delta)
+
+## Purpose
+
+Adapts the turn lifecycle to a real provider: the configured provider drives generation, a keyless submission is refused before anything is committed, and the successful commit carries the generation's provenance record.
 
 ## ADDED Requirements
 
@@ -27,7 +31,7 @@ The server SHALL accept a prompt submission carrying text and an optional parent
 - **THEN** the prompt commits as a root block and its response streams normally
 
 ### Requirement: Stream end commits one block atomically
-At successful stream end the server SHALL commit, in a single database transaction, the response block (full text, parented to the turn's prompt block) and the document update that places it, then broadcast the commit and clear the turn's ephemeral entries. The response block SHALL carry a provenance record of the generation as JSON text: the model and endpoint that produced it, token usage, timing (time to first token and total duration), and finish reason. The server measures timing on every turn itself; usage and finish reason SHALL be recorded as null where the provider did not report them. Prompt blocks SHALL carry no provenance. Replicas SHALL thereafter render the response from the committed block, not the ephemeral stream; the committed update SHALL reach a replica before that turn's ephemeral entry is removed from it.
+At successful stream end the server SHALL commit, in a single database transaction, the response block (full text, parented to the turn's prompt block) and the document update that places it, then broadcast the commit and clear the turn's ephemeral entries. The response block SHALL carry a provenance record of the generation as JSON text: the model and endpoint that produced it, token usage, timing (time to first token and total duration), and finish reason. The server measures timing on every turn itself, recording the first-token time as null where the turn surfaced no delta; usage and finish reason SHALL be recorded as null where the provider did not report them. Prompt blocks SHALL carry no provenance. Replicas SHALL thereafter render the response from the committed block, not the ephemeral stream; the committed update SHALL reach a replica before that turn's ephemeral entry is removed from it.
 
 #### Scenario: Completed turn commits once
 - **WHEN** a provider response finishes streaming

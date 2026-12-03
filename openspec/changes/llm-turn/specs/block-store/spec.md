@@ -1,4 +1,8 @@
-# Spec Delta
+# block-store Specification (delta)
+
+## Purpose
+
+Activates the provenance slot of the immutable block log: an append may carry provenance text, and the store persists and returns it exactly, never interpreting it.
 
 ## MODIFIED Requirements
 
