@@ -28,6 +28,10 @@ The committed response block SHALL carry a provenance record of the generation a
 - **WHEN** a turn completes against a provider that reported no usage and no finish reason
 - **THEN** the response block commits normally with those provenance fields null
 
+#### Scenario: Zero-delta completion has no first-token time
+- **WHEN** a turn completes normally without surfacing any text delta
+- **THEN** the provenance records a null first-token time and the measured total duration
+
 ## MODIFIED Requirements
 
 ### Requirement: Prompt submission starts a turn
