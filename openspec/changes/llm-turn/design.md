@@ -96,7 +96,7 @@ The turn task's existing failure path handles every `Err` identically (no respon
 
 ## Migration Plan
 
-No database migration and no config change. Deploy = new binary; rollback = previous binary (committed envelopes are inert text the old code already reads as an opaque column). First run with a real key: one live smoke turn against `ai.kido.ws`, then the scripted demo path remains available in tests only.
+No database migration and no config change. Deploy = new binary; rollback = previous binary (committed envelopes are inert text the old code already reads as an opaque column). First run with a real key: one live smoke turn against `ai.kido.ws`, then the scripted demo path remains available outside the serve runtime (tests and examples, including `server/examples/abort_turn.rs` which the README checklist depends on) only.
 
 ## Open Questions
 
