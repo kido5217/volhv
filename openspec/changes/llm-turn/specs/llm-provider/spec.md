@@ -66,7 +66,7 @@ Before any text delta of a turn has been surfaced, a failed attempt SHALL be ret
 - **THEN** no further request is made and the turn reports failure
 
 ### Requirement: Stalled streams fail within bounded time
-The provider layer SHALL bound how long it waits for the first text delta and, once streaming starts, how long it tolerates silence between deltas; breaching either budget SHALL report failure. A stream that has already surfaced a delta SHALL never be re-requested.
+The provider layer SHALL bound how long it waits for the first text delta of an attempt and, once that attempt is streaming, how long it tolerates silence between stream events — any parsed event, including a provider keepalive, resets the idle clock; the first-delta budget is not charged for time spent waiting between attempts. Breaching either budget SHALL report failure. A stream that has already surfaced a delta SHALL never be re-requested.
 
 #### Scenario: First-delta budget breach fails the turn
 - **WHEN** a connected response produces no text delta within the first-delta budget

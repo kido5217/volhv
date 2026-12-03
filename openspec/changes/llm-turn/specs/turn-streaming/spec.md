@@ -10,7 +10,7 @@ A prompt submission received while no LLM API key is configured SHALL be refused
 - **THEN** the request is refused, the block store is unchanged, and connected replicas observe nothing for that submission
 
 #### Scenario: Refusal leaves the server idle
-- **WHEN** a submission is refused for the missing key and the configuration is later completed
+- **WHEN** a submission is refused for the missing key, the operator adds the key to the configuration, and the server is restarted (settings resolve once at boot)
 - **THEN** a subsequent submission is accepted normally (the refusal left no slot claimed)
 
 ## MODIFIED Requirements

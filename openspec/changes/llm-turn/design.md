@@ -60,6 +60,8 @@ pub struct CompletionMeta {
 
 Wire fields `prompt_tokens`/`completion_tokens` map to `input`/`output`; anything the dialect didn't send (usage chunk missing, absent `finish_reason`) is recorded as `null`, never guessed. The store persists the envelope as exact text under the same discipline as payload (no normalization, no key reordering). Chosen over column-per-field: nothing queries usage yet, and the envelope grows without migrations; when a query need appears, SQLite JSON functions reach into it. Prompt blocks keep `provenance: null` — provenance describes a generation, not a submission.
 
+**Read surface**: `GET /blocks`/`GET /blocks/:id` gain a sixth field, `provenance`, embedded from the stored text through the same `Box<JsonRaw>` discipline as `payload` — a JSON object embedded verbatim, never an escaped string — and serialized as `null` when unset. The field is always present, so the response shape is stable (today it is absent for every block; this is additive). The `realtime-sync` delta pins this behavior; the web suite covers the widened read (task 6.2).
+
 ### D5 — Key enforcement: refuse `POST /turn` before the prompt commits
 
 Missing `[llm].key` (absent or empty — settings already normalizes empty to absent) is a misconfiguration, so the submission is refused **before any commit**: no orphaned prompt, no failure broadcast, slot never claimed. HTTP shape: `503` with a body naming the missing key (`llm.key`) and nothing else — same key-names-never-values discipline as settings errors. `503` rather than `400`: the client cannot fix this; it is an operator action. Distinct from the shutdown refusal (which also indicates drain-window shutdown) by message. Alternative rejected: commit-then-code-3 — it burns the append-only log on a request that can never succeed and teaches replicas a failure that isn't a generation failure.
@@ -73,19 +75,21 @@ Per the 2026 client-discussion consensus (inferenceacademy.com, docs.gloo.com, t
 | Connect | no connection | `connect_timeout` 10 s; retry ≤ 3 |
 | Pre-stream | 429 / 5xx / 408 | retry ≤ 3: honor `Retry-After` when present (capped at 30 s), else exp backoff with jitter |
 | Pre-stream | 4xx (incl. 401) | never retry → `ProviderError` → code-3 path |
-| Waiting for first token | no delta within budget | TTFT budget 60 s → fail, no retry |
-| Mid-stream | idle > 120 s between events, or transport drop, or `error` payload | fail, **never retry** → code-3 path (partial deltas already fanned out; a retry would double-stream) |
+| Waiting for first token | no delta within budget | TTFT budget 60 s **per attempt** → report failure; a breach is not a retryable status (a turn that starts three dead attempts is broken, not busy) → code-3 path |
+| Mid-stream | idle > 120 s between stream events (any parsed stream event, including keepalive comments, resets the idle clock), or transport drop, or `error` payload | fail, **never retry** → code-3 path (partial deltas already fanned out; a retry would double-stream) |
 | Terminal | `finish_reason: "length"` | not an error — record it in provenance |
+
+Budgets are per-attempt timers, exactly like HTTP client timeouts conventionally are: the TTFT clock starts when an attempt's request is sent and is **not charged** for time spent waiting between attempts (`Retry-After`/backoff sleeps). A stream that has surfaced a delta is never retried, so the retry loop cannot interact with the idle budget.
 
 The turn task's existing failure path handles every `Err` identically (no response block, ephemeral removal, code-3 broadcast naming the prompt). The slot is held through pre-stream retries; that is correct — the turn was accepted and is in flight. These five numbers are named constants in the provider module, not settings keys: no knob earns a settings slot until an operator asks for it.
 
 ## Risks / Trade-offs
 
 - **Compat-server dialect variance** (some servers omit the usage chunk or send nonstandard `finish_reason`) → tolerant parsing; `null`-tolerant envelope; contract tests cover both usage-chunk-present and usage-chunk-absent streams so `null` usage is a tested state, not a surprise.
-- **Gateway behavior unverified for streaming usage** (`include_usage` on `ai.kido.ws`) → first implementation task is an authenticated live smoke; nothing in CI depends on it.
+- **Gateway behavior unverified for streaming usage** (`include_usage` on `ai.kido.ws`) → task 6.1 runs the authenticated live smoke once a real client exists; nothing in CI depends on it.
 - **Mid-stream double-delivery** if retry logic ever reached the streaming phase → structurally prevented: the retry loop is only entered before the response stream is handed to the turn task (same guarantee `ScriptedProvider`'s scan already enforces on the abort side).
-- **`GET /blocks` response shape** — if the `provenance` field is not currently serialized when null, the response grows a field; additive, but the web-client tests must be run to confirm nothing chokes.
-- **Busy-slot starvation under a slow provider** — retries happen while holding the slot (max ~30 s of `Retry-After` cap plus backoff); accepted: single-flight is already the invariant, and the client got a 202.
+- **`GET /blocks` response shape** — decided in D4: the `provenance` field grows from absent to present (embedded raw JSON, `null` when unset). Additive, pinned by the `realtime-sync` delta, and the web suite runs against the widened read (task 6.2).
+- **Busy-slot starvation under a slow provider** — retries happen while holding the slot. Worst case with the constants above is bounded by four attempts' connect (10 s) + TTFT (60 s) budgets plus three waits at the 30 s `Retry-After` cap with backoff — roughly six and a half minutes of held slot before the turn fails. Accepted: single-flight is already the invariant, and the client got a 202.
 
 ## Migration Plan
 
@@ -93,4 +97,4 @@ No database migration and no config change. Deploy = new binary; rollback = prev
 
 ## Open Questions
 
-- Whether live smoke tests should key off a settings file with a real key or a dedicated env var (`VOLHV_LIVE_TEST=1` + config key present, leaning env-var-gated `#[ignore]`-style test) — a task-level detail that changes neither specs nor approach.
+None. The one open question at design time (live-smoke gating) was resolved in tasks.md, simplified from the env-var lean recorded here originally: the smoke test self-skips when the resolved settings carry no key — key-presence gating with no new settings keys and no env-var contract.
