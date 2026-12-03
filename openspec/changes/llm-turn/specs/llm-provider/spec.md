@@ -44,7 +44,7 @@ At normal stream completion the provider layer SHALL report a completion carryin
 - **THEN** the completion reports that finish reason and the turn is treated as successful
 
 ### Requirement: A stream ending without completion is a failure
-If the provider response ends without a completion signal — transport drop, an error reported on the stream, or a close that never delivered a finish — the provider layer SHALL report failure, never a completion for the partial text.
+If the provider response ends without a completion signal — transport drop, an error reported on the stream, or a close that never delivered the terminal sentinel — the provider layer SHALL report failure, never a completion for the partial text. A terminal close that carried the sentinel without reporting a finish reason is a completion whose finish reason is simply absent.
 
 #### Scenario: Mid-stream drop fails
 - **WHEN** deltas were delivered and then the connection drops without a finish

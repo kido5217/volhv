@@ -2,24 +2,7 @@
 
 ## Purpose
 
-Widens the committed-block read surface to also serve each block's stored provenance, without interpreting it.
-
-## MODIFIED Requirements
-
-### Requirement: Committed block content comes from a server read surface
-The server SHALL expose committed block content for plain HTTP read from its own origin — the full list in stable append order, and lookup by block id — returning each block's exact stored payload text. Block content SHALL NOT be transported inside the document sync stream.
-
-#### Scenario: Fresh load retrieves content
-- **WHEN** a page loads against a store with committed blocks
-- **THEN** it retrieves every committed block's id, parent, kind, and payload text from the read surface, in order
-
-#### Scenario: Commit retrieves its block
-- **WHEN** a replica observes a turn's commit on the sync stream
-- **THEN** it fetches that block by id from the read surface and the payload text equals the final streamed text
-
-#### Scenario: Unknown block id
-- **WHEN** a read request names a block id the store does not have
-- **THEN** the response is a not-found error
+Widens the committed-block read surface to also serve each block's stored provenance, without interpreting it. The existing read-surface requirement is intentionally unchanged; the addition lands as a new requirement below it.
 
 ## ADDED Requirements
 
