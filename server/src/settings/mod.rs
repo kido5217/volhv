@@ -18,8 +18,8 @@ impl Secret {
         Self(value)
     }
 
-    /// The only plaintext accessor. Call sites: the (future) LLM client.
-    #[allow(dead_code)] // consumed by the first provider call (next change)
+    /// The only plaintext accessor. Call sites: the HTTP turn provider
+    /// (llm-turn) — request construction only, never logs or provenance.
     pub fn expose(&self) -> &str {
         &self.0
     }

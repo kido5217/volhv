@@ -49,6 +49,15 @@ ulid = "3.0.0"
 futures-util = "0.3.34"
 # raw_value: GET /blocks embeds stored JSON bytes verbatim (design D6)
 serde_json = { version = "1.0.154", features = ["raw_value"] }
+# pinned per openspec/changes/llm-turn (crates.io checked 2026-12-03):
+# the OpenAI-compatible turn provider. rustls (never openssl; 0.13 renamed
+# the feature from 0.12's `rustls-tls`), streaming response bodies for SSE;
+# `bytes` names the chunk type of bytes_stream.
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "rustls",
+    "stream",
+] }
+bytes = "1.10.1"
 # fs + set-header: the web/dist static mount with cache-suppressed entry (D6)
 tower-http = { version = "0.6", features = ["fs", "set-header", "util"] }
 # ServiceExt::layer for the static mount (the test-only `tower` entry predates this use)
@@ -60,3 +69,7 @@ sqlx = { version = "0.9.1", features = ["sqlite", "runtime-tokio"] }
 tempfile = "3.27.0"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake", "connect"] }
 tower = "0.5"
+# scripted upstreams for the provider contract tests (llm-turn 3.x/4.x);
+# its internal reqwest serves only the mock client, no type contact with
+# the provider's own reqwest.
+wiremock = "0.6.5"
