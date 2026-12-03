@@ -49,7 +49,7 @@ pub struct CompletionMeta {
 // generate now yields Result<ProviderEvent, ProviderError>
 ```
 
-`ScriptedProvider` re-implements the shape with synthetic `Done` (usage `None` or synthetic counts, `finish_reason: Some("stop")`) so every lifecycle test still drives the same trait. **Timing is measured by the turn task, not the provider**: one monotonic clock (`tokio::time::Instant`) started at `generate`, first-delta arrival gives `ttft_ms`, `Done` arrival gives `total_ms`. Alternative rejected: the provider emitting its own timing — it would split the clock across implementations and force `ScriptedProvider` to fake wall-clock behavior that tests don't need. A provider that ends the stream without `Done` is a transport failure (`ProviderError::Other`), not a zero-usage success.
+`ScriptedProvider` re-implements the shape with synthetic `Done` (usage `None` or synthetic counts, `finish_reason: Some("stop")`) so every lifecycle test still drives the same trait. **Timing is measured by the turn task, not the provider**: one monotonic clock (`tokio::time::Instant`) started at `generate`, first-delta arrival gives `ttft_ms`, `Done` arrival gives `total_ms`; `ttft_ms` is recorded as null when a turn completes without any delta (there was no first token to time), `total_ms` is always the measured value. Alternative rejected: the provider emitting its own timing — it would split the clock across implementations and force `ScriptedProvider` to fake wall-clock behavior that tests don't need. A provider that ends the stream without `Done` is a transport failure (`ProviderError::Other`), not a zero-usage success.
 
 ### D4 — Provenance: one JSON envelope in the reserved column
 
@@ -60,7 +60,7 @@ pub struct CompletionMeta {
 
 Wire fields `prompt_tokens`/`completion_tokens` map to `input`/`output`; anything the dialect didn't send (usage chunk missing, absent `finish_reason`) is recorded as `null`, never guessed. The store persists the envelope as exact text under the same discipline as payload (no normalization, no key reordering). Chosen over column-per-field: nothing queries usage yet, and the envelope grows without migrations; when a query need appears, SQLite JSON functions reach into it. Prompt blocks keep `provenance: null` — provenance describes a generation, not a submission.
 
-**Read surface**: `GET /blocks`/`GET /blocks/:id` gain a sixth field, `provenance`, embedded from the stored text through the same `Box<JsonRaw>` discipline as `payload` — a JSON object embedded verbatim, never an escaped string — and serialized as `null` when unset. The field is always present, so the response shape is stable (today it is absent for every block; this is additive). The `realtime-sync` delta pins this behavior; the web suite covers the widened read (task 6.2).
+**Read surface**: `GET /blocks`/`GET /blocks/:id` gain a sixth field, `provenance`, embedded from the stored text through the same `Box<JsonRaw>` discipline as `payload` — a JSON object embedded verbatim, never an escaped string — and serialized as `null` when unset. The field is always present, so the response shape is stable (today it is absent for every block; this is additive). The `realtime-sync` delta pins this behavior. Server-side tests cover the read (task 5.1); the web suite (task 6.2) runs as a no-regression guard — its fake transports never observe the real endpoint.
 
 ### D5 — Key enforcement: refuse `POST /turn` before the prompt commits
 
@@ -88,7 +88,7 @@ The turn task's existing failure path handles every `Err` identically (no respon
 - **Compat-server dialect variance** (some servers omit the usage chunk or send nonstandard `finish_reason`) → tolerant parsing; `null`-tolerant envelope; contract tests cover both usage-chunk-present and usage-chunk-absent streams so `null` usage is a tested state, not a surprise.
 - **Gateway behavior unverified for streaming usage** (`include_usage` on `ai.kido.ws`) → task 6.1 runs the authenticated live smoke once a real client exists; nothing in CI depends on it.
 - **Mid-stream double-delivery** if retry logic ever reached the streaming phase → structurally prevented: the retry loop is only entered before the response stream is handed to the turn task (same guarantee `ScriptedProvider`'s scan already enforces on the abort side).
-- **`GET /blocks` response shape** — decided in D4: the `provenance` field grows from absent to present (embedded raw JSON, `null` when unset). Additive, pinned by the `realtime-sync` delta, and the web suite runs against the widened read (task 6.2).
+- **`GET /blocks` response shape** — decided in D4: the `provenance` field grows from absent to present (embedded raw JSON, `null` when unset). Additive, pinned by the `realtime-sync` delta; the read is covered server-side (task 5.1) and the web suite runs as a no-regression guard (task 6.2).
 - **Busy-slot starvation under a slow provider** — retries happen while holding the slot. Worst case with the constants above is bounded by four attempts' connect (10 s) + TTFT (60 s) budgets plus three waits at the 30 s `Retry-After` cap with backoff — roughly six and a half minutes of held slot before the turn fails. Accepted: single-flight is already the invariant, and the client got a 202.
 
 ## Migration Plan

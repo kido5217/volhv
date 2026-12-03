@@ -7,7 +7,7 @@ Defines how the server talks to a real LLM provider: the wire dialect it speaks,
 ## ADDED Requirements
 
 ### Requirement: Provider call speaks the configured endpoint's chat-completions dialect
-Each generation turn SHALL be one self-contained HTTP completion request to the configured endpoint URL, naming the configured model id and carrying the turn's prompt text, authenticated with the configured API key. The call SHALL carry no conversation state that outlives it: request content SHALL depend only on this turn's inputs and the resolved settings, never on provider-side stored context.
+Each generation attempt SHALL be one self-contained HTTP completion request to the configured endpoint URL, naming the configured model id and carrying the turn's prompt text, authenticated with the configured API key. The call SHALL carry no conversation state that outlives it: request content SHALL depend only on this turn's inputs and the resolved settings, never on provider-side stored context.
 
 #### Scenario: Request carries settings and prompt
 - **WHEN** a turn starts with a resolved endpoint url, model id, and key

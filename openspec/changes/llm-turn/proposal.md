@@ -23,7 +23,7 @@ Every turn today replays canned text from `ScriptedProvider`; the harness is not
 
 ### Modified Capabilities
 
-- `turn-streaming`: a turn is driven by the configured provider instead of a scripted response; a submission with no configured key is refused pre-commit; the successful commit carries the provenance envelope; provider transport failures flow through the existing no-commit failure path.
+- `turn-streaming`: a turn is driven by the configured provider instead of a scripted response; a submission with no configured key is refused pre-commit; the successful commit carries the provenance envelope. Provider transport failures flow through the existing no-commit failure path — no spec change, the existing requirement already covers it.
 - `block-store`: the provenance slot is no longer reserved-unset — an append may carry provenance text, persisted and returned exactly like the payload.
 - `realtime-sync`: HTTP block reads expose the stored provenance text as a response field (`null` when unset); all other response fields and the sync wire are untouched.
 
