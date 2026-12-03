@@ -1,47 +1,89 @@
-//! Scripted provider unit tests (walking-skeleton task 6.1): chunk
-//! sequence, abort point, and the "nothing after the error" guarantee.
+//! Scripted provider unit tests (walking-skeleton design D4; llm-turn
+//! design D3): chunk order, inclusive abort — the Err arrives and nothing
+//! follows it, the terminal `Done` included — and a clean stream ending in
+//! a `Done` (synthetic meta: usage absent, finish reason "stop"). The same
+//! source compiles as `lifecycle.rs` (see that file's note).
 
 use futures_util::StreamExt;
-use server::provider::{Provider, ProviderError, ScriptedProvider};
+use server::provider::{CompletionMeta, Provider, ProviderError, ProviderEvent, ScriptedProvider};
 
-async fn collect(p: &ScriptedProvider) -> Vec<Result<String, ProviderError>> {
+async fn collect(p: &ScriptedProvider) -> Vec<Result<ProviderEvent, ProviderError>> {
     p.generate("ignored").collect().await
 }
 
-#[tokio::test]
-async fn chunks_replay_the_full_text_in_order() {
-    let p = ScriptedProvider::new("abcdefghij").chunk_size(4);
-    let chunks = collect(&p).await;
-    let texts: Vec<String> = chunks.into_iter().map(|r| r.unwrap()).collect();
-    assert_eq!(texts, ["abcd", "efgh", "ij"]);
-    assert_eq!(texts.concat(), "abcdefghij");
+fn deltas(items: &[Result<ProviderEvent, ProviderError>]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|r| match r.as_ref().ok() {
+            Some(ProviderEvent::Delta(t)) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
-async fn abort_emits_error_at_the_index_and_stops() {
-    let p = ScriptedProvider::new("abcdefghijklmnop")
-        .chunk_size(4)
-        .abort_at(2);
-    let chunks = collect(&p).await;
-    assert_eq!(chunks.len(), 3, "two oks, then the Err, then nothing");
-    assert_eq!(chunks[0].as_deref().unwrap(), "abcd");
-    assert_eq!(chunks[1].as_deref().unwrap(), "efgh");
-    assert_eq!(chunks[2], Err(ProviderError::Aborted));
-}
-
-#[tokio::test]
-async fn abort_at_zero_fails_immediately() {
-    let p = ScriptedProvider::new("anything").abort_at(0);
-    assert_eq!(collect(&p).await, vec![Err(ProviderError::Aborted)]);
-}
-
-#[tokio::test]
-async fn non_ascii_text_chunks_safely() {
-    let p = ScriptedProvider::new("привет").chunk_size(3);
-    let chunks = collect(&p).await;
-    let texts: String = chunks.into_iter().map(|r| r.unwrap()).collect();
+async fn replays_chunks_in_order_then_done() {
+    let p = ScriptedProvider::new("abcdefghijkl");
+    let items = collect(&p).await;
     assert_eq!(
-        texts, "привет",
-        "multibyte chars must not split mid-codepoint"
+        deltas(&items),
+        vec!["abcd".to_string(), "efgh".to_string(), "ijkl".to_string()]
     );
+    assert_eq!(
+        items.last(),
+        Some(&Ok(ProviderEvent::Done(CompletionMeta {
+            usage: None,
+            finish_reason: Some("stop".to_string()),
+        }))),
+        "a clean scripted stream ends with its terminal Done"
+    );
+}
+
+#[tokio::test]
+async fn non_ascii_text_is_chunked_on_char_boundaries() {
+    let p = ScriptedProvider::new("héllo wörld").chunk_size(5);
+    let rejoined: String = deltas(&collect(&p).await).concat();
+    assert_eq!(rejoined, "héllo wörld");
+}
+
+#[tokio::test]
+async fn abort_at_ends_stream_inclusively_with_no_done() {
+    let p = ScriptedProvider::new("abcdefghijkl").abort_at(2);
+    let items = collect(&p).await;
+    assert_eq!(
+        items,
+        vec![
+            Ok(ProviderEvent::Delta("abcd".into())),
+            Ok(ProviderEvent::Delta("efgh".into())),
+            Err(ProviderError::Aborted),
+        ],
+        "chunks after the abort point — the Done included — are never emitted"
+    );
+}
+
+#[tokio::test]
+async fn abort_at_zero_fails_before_any_delta() {
+    let p = ScriptedProvider::new("abc").chunk_size(2).abort_at(0);
+    let items = collect(&p).await;
+    assert_eq!(items, vec![Err(ProviderError::Aborted)]);
+}
+
+#[tokio::test]
+async fn abort_at_past_the_end_completes_normally() {
+    let p = ScriptedProvider::new("abc").chunk_size(2).abort_at(99);
+    let items = collect(&p).await;
+    assert_eq!(deltas(&items), vec!["ab", "c"]);
+    assert!(matches!(
+        items.last(),
+        Some(Ok(ProviderEvent::Done(_)))
+    ));
+}
+
+#[tokio::test]
+async fn scripted_provider_answers_accessors_with_synthetic_identity() {
+    // Test-only identity (D3 carrier ruling): fixed constants, ready true.
+    let p = ScriptedProvider::new("x");
+    assert_eq!(p.model(), "scripted");
+    assert_eq!(p.endpoint(), "scripted://test");
+    assert!(p.ready());
 }

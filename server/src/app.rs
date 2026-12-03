@@ -5,7 +5,7 @@
 //! never from the sync stream — the immutability boundary by architecture.
 
 use crate::doc::DocService;
-use crate::provider::{ProviderError, SharedProvider};
+use crate::provider::{ProviderError, ProviderEvent, SharedProvider};
 use crate::store::{Block, BlockDraft, BlockId, BlockKind, BlockStore, StoreError};
 use crate::sync;
 use axum::body::Bytes;
@@ -257,6 +257,8 @@ async fn post_turn(
         parent_id,
         kind: BlockKind::Prompt,
         payload: json_text(&req.text),
+        // Provenance describes a generation, not a submission (design D4).
+        provenance: None,
     };
     // From here the commit-and-turn is a SERVER-side commitment: axum drops
     // a handler future the moment the client disconnects, and a cancel at
@@ -325,16 +327,26 @@ async fn run_turn(state: Arc<AppState>, prompt_id: String, prompt_text: String) 
     let mut failure: Option<ProviderError> = None;
     loop {
         tokio::select! {
-            chunk = stream.next() => match chunk {
-                Some(Ok(delta)) => {
+            item = stream.next() => match item {
+                Some(Ok(ProviderEvent::Delta(delta))) => {
                     cumulative.push_str(&delta);
                     state.service.batch_turn_text(&prompt_id, &cumulative);
                 }
+                Some(Ok(ProviderEvent::Done(_))) => break,
                 Some(Err(e)) => {
                     failure = Some(e);
                     break;
                 }
-                None => break,
+                // A stream that ends with neither Done nor Err is a
+                // transport failure, not a happy end (design D3): the
+                // provider contract is Done-or-Err, so this is a broken
+                // provider, never a success.
+                None => {
+                    failure = Some(ProviderError::Other(
+                        "provider stream ended without a completion event".to_string(),
+                    ));
+                    break;
+                }
             },
             _ = tick.tick() => state.service.flush_ephemeral(),
         }
@@ -355,6 +367,7 @@ async fn run_turn(state: Arc<AppState>, prompt_id: String, prompt_text: String) 
         parent_id: Some(prompt_id.parse().expect("prompt id round-trips")),
         kind: BlockKind::Response,
         payload: json_text(&cumulative),
+        provenance: None,
     };
     match state
         .service

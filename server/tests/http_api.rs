@@ -326,6 +326,7 @@ async fn read_surface_returns_exact_bytes_and_history_order() {
             parent_id: None,
             kind: server::store::BlockKind::Prompt,
             payload: odd.clone(),
+            provenance: None,
         })
         .await
         .unwrap();
@@ -336,6 +337,7 @@ async fn read_surface_returns_exact_bytes_and_history_order() {
             parent_id: None,
             kind: server::store::BlockKind::Response,
             payload: r#"{"text":"second"}"#.to_string(),
+            provenance: None,
         })
         .await
         .unwrap();

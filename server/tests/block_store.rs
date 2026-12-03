@@ -32,6 +32,7 @@ fn draft(parent_id: Option<String>, payload: &str) -> BlockDraft {
         parent_id,
         kind: BlockKind::Prompt,
         payload: payload.to_string(),
+        provenance: None,
     }
 }
 
@@ -183,10 +184,11 @@ async fn append_then_get_is_byte_identical_for_nasty_payloads() {
                 parent_id: None,
                 kind: BlockKind::Response,
                 payload: payload.to_string(),
+                provenance: None,
             })
             .await
             .unwrap();
-        assert_eq!(block.provenance, None, "provenance exists but stays NULL");
+        assert_eq!(block.provenance, None, "appends without provenance stay unset");
         assert_eq!(block.kind, BlockKind::Response);
         assert!(block.created > 0);
         committed.push(block);
@@ -259,6 +261,74 @@ async fn malformed_payload_is_rejected_and_nothing_is_committed() {
         );
     }
     assert!(store.history().await.unwrap().is_empty());
+}
+
+// ---------- provenance slot (llm-turn block-store delta) ----------
+
+#[tokio::test]
+async fn provenance_round_trips_exact_text_whatever_its_shape() {
+    let tmp = TempDir::new().unwrap();
+    let store = open_store(&tmp).await;
+    // Key order, spacing, number forms, nesting, unicode, and even
+    // NON-JSON text: the store never interprets or validates the slot,
+    // so whatever rides in must ride back out byte-for-byte.
+    let fixtures = [
+        r#"{"model":"m","url":"https://x.test/v1"}"#,
+        r#"{ "z" : 1 , "a" : [ 3 , 2 , 1 ] }"#,
+        r#"{"v":1.0,"w":1e2}"#,
+        r#"{"usage":{"input":0,"output":0},"unicode":"✓ 世界"}"#,
+        "not even json",
+        r#""just a string""#,
+    ];
+    for (i, prov) in fixtures.iter().enumerate() {
+        let block = store
+            .append(BlockDraft {
+                parent_id: None,
+                kind: BlockKind::Response,
+                payload: format!(r#"{{"text":"p{i}"}}"#),
+                provenance: Some(prov.to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            block.provenance.as_deref(),
+            Some(*prov),
+            "append answer must carry the exact text"
+        );
+        let fetched = store.get(&block.id).await.unwrap().unwrap();
+        assert_eq!(
+            fetched.provenance.as_deref(),
+            Some(*prov),
+            "read-back must be byte-identical"
+        );
+    }
+    // history() carries it too — the same rows, the same exact text.
+    let history = store.history().await.unwrap();
+    for (i, row) in history.iter().enumerate() {
+        assert_eq!(row.provenance.as_deref(), Some(fixtures[i]));
+    }
+}
+
+#[tokio::test]
+async fn append_without_provenance_reads_back_unset() {
+    let tmp = TempDir::new().unwrap();
+    let store = open_store(&tmp).await;
+    let block = store.append(draft(None, r#"{"text":"hi"}"#)).await.unwrap();
+    assert_eq!(block.provenance, None, "append answer must read unset");
+    let fetched = store.get(&block.id).await.unwrap().unwrap();
+    assert_eq!(fetched.provenance, None, "get reads unset");
+    assert_eq!(
+        store.history().await.unwrap()[0].provenance,
+        None,
+        "history reads unset"
+    );
+    // The column really is NULL, not an empty-string stand-in.
+    let raw: Option<String> = sqlx::query_scalar("SELECT provenance FROM block WHERE id = ?")
+        .bind(&block.id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(raw, None);
 }
 
 // ---------- 3.4 ancestors / history ----------

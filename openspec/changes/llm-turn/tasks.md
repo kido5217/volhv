@@ -4,7 +4,7 @@ Design's one open question (live-smoke gating) is resolved here, simplified from
 
 ## 1. Store provenance slot
 
-- [ ] 1.1 Extend the block append path to carry an optional provenance text (draft/store API), persist exact text, return it unchanged, and unset reads back as unset; verify with store integration tests for both delta scenarios plus the existing block-store suite green (`cargo test -p server`).
+- [x] 1.1 Extend the block append path to carry an optional provenance text (draft/store API), persist exact text, return it unchanged, and unset reads back as unset; verify with store integration tests for both delta scenarios plus the existing block-store suite green (`cargo test -p server`).
 
 ## 2. Provider trait to events
 
