@@ -59,6 +59,7 @@ fn prompt(parent: Option<String>, text: &str) -> BlockDraft {
         parent_id: parent,
         kind: BlockKind::Prompt,
         payload: format!("{{\"text\": {text}}}", text = json_str(text)),
+        provenance: None,
     }
 }
 

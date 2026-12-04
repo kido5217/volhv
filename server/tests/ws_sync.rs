@@ -164,6 +164,7 @@ fn prompt(text: &str) -> BlockDraft {
         parent_id: None,
         kind: BlockKind::Prompt,
         payload: format!("{{\"text\": {:?}}}", text),
+        provenance: None,
     }
 }
 
@@ -355,6 +356,7 @@ async fn mid_stream_join_recovers_partial_then_growth() {
                 parent_id: Some(prompt.id),
                 kind: BlockKind::Response,
                 payload: r#"{"text": "Hello, world"}"#.into(),
+                provenance: None,
             },
             |doc, _id: &server::store::BlockId| {
                 doc.get_movable_list("order").push("a")?;

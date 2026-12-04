@@ -44,7 +44,7 @@ Resolved settings SHALL include an LLM section with `url` and `model_id`, each c
 - **THEN** resolution succeeds and the key is recorded as absent
 
 ### Requirement: Fail-fast validation
-At resolution time the server SHALL reject a `url` that is not an absolute http/https URL (empty fails), carries userinfo, or contains raw or escaped whitespace or control characters before parsing — per the scenarios below. It SHALL reject config keys the schema does not define, naming each — nested keys by dotted path (e.g. `log.kepp`). Validation SHALL fail startup listing every violated rule at once, without printing secret values.
+At resolution time the server SHALL reject a `url` that is not an absolute http/https URL (empty fails), carries userinfo, carries a query or fragment, or contains raw or escaped whitespace or control characters before parsing — per the scenarios below. It SHALL reject config keys the schema does not define, naming each — nested keys by dotted path (e.g. `log.kepp`). Validation SHALL fail startup listing every violated rule at once, without printing secret values.
 
 #### Scenario: Malformed URL fails startup
 - **WHEN** the config file gives `url = "not a url"`
@@ -53,6 +53,10 @@ At resolution time the server SHALL reject a `url` that is not an absolute http/
 #### Scenario: URL with credentials fails startup
 - **WHEN** the config file gives `url = "https://user:pw@x.test"`
 - **THEN** startup fails with an error identifying the `url` setting, and the error does not contain the credential
+
+#### Scenario: URL with a query or fragment fails startup
+- **WHEN** the config file gives `url = "http://127.0.0.1:9000/v1?tenant=x"` (or the same URL with a fragment)
+- **THEN** startup fails with an error identifying the `url` setting — the request path is appended to the URL whole, so a query would swallow the operation path and misroute every turn
 
 #### Scenario: URL with hidden whitespace or control characters fails startup
 - **WHEN** the config file gives a `url` containing a whitespace or control character, raw or escaped (e.g. `url = "https://a.test\n@evil.test/x"`)

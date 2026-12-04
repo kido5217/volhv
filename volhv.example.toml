@@ -1,13 +1,18 @@
 # volhv configuration — copy to `volhv.toml` (gitignored) and adjust.
-# PLACEHOLDER keys only in this file. Real API keys belong in volhv.toml,
-# never here, never in CLI arguments.
+# NO real API key ever lives in this file; the `[llm]` key ships commented
+# so a copy without one refuses every turn cleanly (503, key name only).
+# Real keys belong in volhv.toml, never here, never in CLI arguments.
 # Config errors echo key NAMES (never values): put secrets only in values
 # (e.g. `key`), never inside key names.
 
 [llm]
+# The key is REQUIRED to serve turns: while it is absent or empty,
+# POST /turn is refused (503) before anything commits. Uncomment and set
+# a real key — a copy of this file without one fails every submission
+# with the clean key-name refusal, which is the intended safe default.
 url = "https://ai.kido.ws/v1"
 model_id = "Qwen3.8-Flash-Next"
-key = "sk-placeholder"
+#key = "sk-..."
 
 # Logging (all optional — this section may be deleted entirely).
 # Defaults shown; resolution fails fast on an invalid directive or keep.

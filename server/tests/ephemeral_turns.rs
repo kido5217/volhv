@@ -41,6 +41,7 @@ fn prompt(text: &str) -> BlockDraft {
         parent_id: None,
         kind: BlockKind::Prompt,
         payload: format!("{{\"text\": {:?}}}", text),
+        provenance: None,
     }
 }
 
@@ -187,6 +188,7 @@ async fn end_turn_clears_immediately_and_orders_after_the_update() {
                 parent_id: Some(block.id),
                 kind: BlockKind::Response,
                 payload: r#"{"text": "partial answer"}"#.into(),
+                provenance: None,
             },
             |doc, _id: &server::store::BlockId| {
                 doc.get_movable_list("order").push("answer")?;

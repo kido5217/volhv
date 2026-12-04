@@ -48,7 +48,7 @@ async fn corrupt_update_row_aborts_boot_before_any_bind() {
     let addr = probe.local_addr().unwrap();
     s.server.listen = addr.to_string();
 
-    let err = serve::run(&s, None, None)
+    let err = serve::run(&s, None)
         .await
         .expect_err("a corrupt update log must abort the boot");
     assert!(
@@ -108,10 +108,14 @@ async fn wait_rows(store: &BlockStore, len: usize) {
     panic!("history never reached {len}");
 }
 
+/// Test-local scripted answer (5.4 retired `serve::DEMO_TEXT` with the
+/// scripted boot path; the scripted provider itself still stands in here).
+const FIRST_ANSWER: &str = "the answer that survives a restart";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_loses_nothing_and_replays_state() {
     let dir = TempDir::new().unwrap();
-    let state = open_state(&dir, serve::DEMO_TEXT).await;
+    let state = open_state(&dir, FIRST_ANSWER).await;
     let (addr, server) = serve_on(&state).await;
 
     // A live WS peer on the first boot (route answers; frames are the
@@ -134,7 +138,7 @@ async fn restart_loses_nothing_and_replays_state() {
     assert_eq!(history[0].kind, BlockKind::Prompt);
     assert_eq!(history[1].kind, BlockKind::Response);
     let response: serde_json::Value = serde_json::from_str(&history[1].payload).unwrap();
-    assert_eq!(response["text"], serve::DEMO_TEXT);
+    assert_eq!(response["text"], FIRST_ANSWER);
 
     // The restarted server answers its own WS + POST legs, and its replayed
     // doc catch-up carries the pre-restart ops (a syncing replica receives

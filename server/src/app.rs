@@ -5,7 +5,7 @@
 //! never from the sync stream — the immutability boundary by architecture.
 
 use crate::doc::DocService;
-use crate::provider::{ProviderError, SharedProvider};
+use crate::provider::{CompletionMeta, ProviderError, ProviderEvent, SharedProvider, Usage};
 use crate::store::{Block, BlockDraft, BlockId, BlockKind, BlockStore, StoreError};
 use crate::sync;
 use axum::body::Bytes;
@@ -241,9 +241,22 @@ async fn post_turn(
 
     // Draining (post Ctrl-C): the socket is still up for the window, but
     // claiming a turn now would spawn work the runtime drop cancels
-    // mid-stream — reject before anything is minted.
+    // mid-stream — reject before anything is minted. Checked BEFORE the
+    // key gate so the shutdown indication wins in every configuration
+    // state (both refusals are 503; the message tells the operator which
+    // state they hit).
     if state.is_draining() {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down");
+    }
+    // D5: no configured key is a misconfiguration, not a generation
+    // failure — refuse after request validation and before the slot: no
+    // orphaned prompt, no failure broadcast, no provider request. The
+    // answer rides the provider-trait readiness accessor: a cheap read,
+    // never a request. Names the settings key, never a value; 503 because
+    // only the operator can fix it (distinct from the drain refusal by
+    // message).
+    if !state.provider.ready() {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "llm.key is not configured");
     }
     // D6: busy commits NOTHING — checked before the prompt block is minted.
     if !state.try_begin_turn() {
@@ -257,6 +270,8 @@ async fn post_turn(
         parent_id,
         kind: BlockKind::Prompt,
         payload: json_text(&req.text),
+        // Provenance describes a generation, not a submission (design D4).
+        provenance: None,
     };
     // From here the commit-and-turn is a SERVER-side commitment: axum drops
     // a handler future the moment the client disconnects, and a cancel at
@@ -318,23 +333,46 @@ impl Drop for SlotRelease {
 /// whole commit+turn lifetime — a client disconnect can reach neither this
 /// future nor the prompt commit before it.
 async fn run_turn(state: Arc<AppState>, prompt_id: String, prompt_text: String) {
+    // One monotonic clock (design D3): from generate to first Delta (the
+    // provider's own work, pre-stream waits included) and to Done. The
+    // provider contributes no timestamps.
+    let t0 = tokio::time::Instant::now();
     let mut stream = state.provider.generate(&prompt_text);
     let mut cumulative = String::new();
     let mut tick = tokio::time::interval(BATCH_PERIOD);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failure: Option<ProviderError> = None;
+    let mut ttft_ms: Option<u64> = None;
+    let mut completion: Option<(CompletionMeta, u64)> = None;
     loop {
         tokio::select! {
-            chunk = stream.next() => match chunk {
-                Some(Ok(delta)) => {
+            item = stream.next() => match item {
+                Some(Ok(ProviderEvent::Delta(delta))) => {
+                    let now = t0.elapsed().as_millis() as u64;
+                    if ttft_ms.is_none() {
+                        ttft_ms = Some(now);
+                    }
                     cumulative.push_str(&delta);
                     state.service.batch_turn_text(&prompt_id, &cumulative);
+                }
+                Some(Ok(ProviderEvent::Done(meta))) => {
+                    completion = Some((meta, t0.elapsed().as_millis() as u64));
+                    break;
                 }
                 Some(Err(e)) => {
                     failure = Some(e);
                     break;
                 }
-                None => break,
+                // A stream that ends with neither Done nor Err is a
+                // transport failure, not a happy end (design D3): the
+                // provider contract is Done-or-Err, so this is a broken
+                // provider, never a success.
+                None => {
+                    failure = Some(ProviderError::Other(
+                        "provider stream ended without a completion event".to_string(),
+                    ));
+                    break;
+                }
             },
             _ = tick.tick() => state.service.flush_ephemeral(),
         }
@@ -351,10 +389,24 @@ async fn run_turn(state: Arc<AppState>, prompt_id: String, prompt_text: String) 
     // watched the stream saw the full text before the committed answer
     // arrived (byte-for-byte equal; spec scenario "stream end").
     state.service.flush_ephemeral();
+    let (meta, total_ms) = completion.expect("success path breaks only at Done");
+    // The D4 envelope, serialized from a struct: struct order IS wire
+    // order (model, url, usage, timing, finish_reason — serde_json's Map
+    // is a BTreeMap, json! would alphabetize), and absent values are
+    // null, never guessed. Identity fields ride the provider accessors.
+    let envelope = serde_json::to_string(&Provenance {
+        model: state.provider.model(),
+        url: state.provider.endpoint(),
+        usage: meta.usage,
+        timing: TimingMs { ttft_ms, total_ms },
+        finish_reason: meta.finish_reason,
+    })
+    .expect("infallible");
     let draft = BlockDraft {
         parent_id: Some(prompt_id.parse().expect("prompt id round-trips")),
         kind: BlockKind::Response,
         payload: json_text(&cumulative),
+        provenance: Some(envelope),
     };
     match state
         .service
@@ -397,17 +449,22 @@ struct BlockJson {
     parent: Option<String>,
     kind: &'static str,
     payload: Box<JsonRaw>,
+    provenance: Option<Box<JsonRaw>>,
     created: i64,
 }
 
 impl serde::Serialize for BlockJson {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut out = s.serialize_struct("block", 5)?;
+        let mut out = s.serialize_struct("block", 6)?;
         out.serialize_field("id", &self.id)?;
         out.serialize_field("parent", &self.parent)?;
         out.serialize_field("kind", &self.kind)?;
         out.serialize_field("payload", &*self.payload)?;
+        // The provenance envelope rides its stored bytes verbatim too;
+        // unset reads back as JSON null (llm-turn D4: the read surface
+        // gains the field, the byte-exact guarantee extends to it).
+        out.serialize_field("provenance", &self.provenance)?;
         out.serialize_field("created", &self.created)?;
         out.end()
     }
@@ -420,6 +477,14 @@ fn block_json(block: &Block) -> Result<BlockJson, StoreError> {
         kind: block.kind.as_str(),
         payload: JsonRaw::from_string(block.payload.clone())
             .map_err(|e| StoreError::MalformedPayload(e.to_string()))?,
+        provenance: block
+            .provenance
+            .as_ref()
+            .map(|text| {
+                JsonRaw::from_string(text.clone())
+                    .map_err(|e| StoreError::MalformedProvenance(e.to_string()))
+            })
+            .transpose()?,
         created: block.created,
     })
 }
@@ -454,6 +519,24 @@ async fn get_block(State(state): State<Arc<AppState>>, Path(id): Path<String>) -
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// The D4 provenance envelope (llm-turn): what produced a response block,
+/// recorded only for response blocks. Order is contractual — a struct,
+/// not a json! map. Absent provider facts serialize null, never guessed.
+#[derive(serde::Serialize)]
+struct Provenance<'a> {
+    model: &'a str,
+    url: &'a str,
+    usage: Option<Usage>,
+    timing: TimingMs,
+    finish_reason: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct TimingMs {
+    ttft_ms: Option<u64>,
+    total_ms: u64,
+}
 
 /// The D6 `{"text": …}` envelope, constructed by serde so escaping is
 /// exactly the JSON that GET will hand back.

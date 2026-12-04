@@ -45,7 +45,8 @@ impl FromStr for BlockKind {
 }
 
 /// A committed block: one row of the append-only log, fields never modified
-/// after commit. `provenance` exists NULLABLE and stays NULL in this change.
+/// after commit. `provenance` is optional generation metadata (llm-turn):
+/// exact caller text, NULL for appends that supply none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub id: BlockId,
@@ -60,12 +61,16 @@ pub struct Block {
 
 /// A block awaiting commit: everything the store does not mint itself.
 /// The kind is typed, so an unknown kind is rejected at draft construction
-/// (`BlockKind::from_str`), before the store is reached.
+/// (`BlockKind::from_str`), before the store is reached. `provenance` is
+/// optional free JSON text: the store persists it under the same byte-exact
+/// discipline as the payload but never interprets, validates, or normalizes
+/// it (llm-turn block-store delta).
 #[derive(Debug, Clone)]
 pub struct BlockDraft {
     pub parent_id: Option<BlockId>,
     pub kind: BlockKind,
     pub payload: String,
+    pub provenance: Option<String>,
 }
 
 #[derive(Debug)]
@@ -76,6 +81,10 @@ pub enum StoreError {
     UnknownParent,
     /// Payload was not well-formed JSON; nothing was committed.
     MalformedPayload(String),
+    /// A committed block's provenance slot holds text that is not JSON —
+    /// a covenant violation (the app commits JSON envelopes), surfaced on
+    /// the read path rather than dropped from the block object.
+    MalformedProvenance(String),
     /// A kind string outside the defined set, naming the offending value.
     UnknownKind(String),
     /// The stored parent chain revisits a block: an out-of-band edit (the
@@ -104,6 +113,9 @@ impl fmt::Display for StoreError {
             ),
             StoreError::MalformedPayload(detail) => {
                 write!(f, "malformed JSON payload: {detail}")
+            }
+            StoreError::MalformedProvenance(detail) => {
+                write!(f, "malformed provenance JSON: {detail}")
             }
             StoreError::UnknownKind(kind) => {
                 write!(

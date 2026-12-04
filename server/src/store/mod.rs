@@ -140,7 +140,9 @@ impl BlockStore {
             parent_id: draft.parent_id.clone(),
             kind: draft.kind,
             payload: draft.payload.clone(),
-            provenance: None,
+            // Provenance is persisted as exact text WITHOUT validation: the
+            // store must not interpret the slot's content (llm-turn delta).
+            provenance: draft.provenance.clone(),
             created: created_ms,
         })
     }
@@ -296,12 +298,14 @@ where
     &'x mut E: sqlx::Executor<'x, Database = sqlx::Sqlite>,
 {
     let inserted = sqlx::query(
-        "INSERT INTO block (id, parent_id, kind, payload, created) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO block (id, parent_id, kind, payload, provenance, created)
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(&block.id)
     .bind(&block.parent_id)
     .bind(block.kind.as_str())
     .bind(&block.payload)
+    .bind(&block.provenance)
     .bind(block.created)
     .execute(tx)
     .await;

@@ -18,8 +18,8 @@ impl Secret {
         Self(value)
     }
 
-    /// The only plaintext accessor. Call sites: the (future) LLM client.
-    #[allow(dead_code)] // consumed by the first provider call (next change)
+    /// The only plaintext accessor. Call sites: the HTTP turn provider
+    /// (llm-turn) — request construction only, never logs or provenance.
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -582,6 +582,13 @@ fn normalized_http_url(s: &str) -> Option<String> {
     if !u.username().is_empty() || u.password().is_some() {
         return None;
     }
+    // A query or fragment is refused, not inserted-around: the provider
+    // appends /chat/completions to the whole string, and a base URL
+    // carrying one would misroute every turn (the same grammar stance
+    // `database.url` takes against `?`).
+    if u.query().is_some() || u.fragment().is_some() {
+        return None;
+    }
     (matches!(u.scheme(), "http" | "https") && !u.host_str().unwrap_or_default().is_empty())
         .then(|| u.as_str().to_owned())
 }
@@ -937,6 +944,22 @@ mod tests {
     }
 
     #[test]
+    fn url_with_query_or_fragment_fails() {
+        // The provider appends /chat/completions to the whole string, so
+        // a query would SWALLOW the operation path (turn misroutes to
+        // /v1 with query "x/chat/completions"). Refused at resolution,
+        // same stance as database.url against `?`.
+        for bad in ["http://127.0.1.1:9/v1?tenant=x", "https://x.test/v1#f"] {
+            let dir = with_config(
+                &format!("qf-{}", bad.len()),
+                &format!("[llm]\nurl = \"{bad}\"\n"),
+            );
+            let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+            assert!(e.to_string().contains("llm.url"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
     fn plain_url_stores_unchanged() {
         let dir = with_config("plainurl", "[llm]\nurl = \"https://x.test/v1\"\n");
         let s = resolve_at(&dir, FileSelection::Default).unwrap();
@@ -1232,7 +1255,10 @@ mod tests {
         assert_eq!(s.llm.url, DEFAULT_URL);
         assert_eq!(s.log.directive, DEFAULT_LOG_DIRECTIVE);
         assert_eq!(s.log.keep, DEFAULT_LOG_KEEP);
-        assert!(s.llm.key.is_some(), "placeholder key present");
+        // llm-turn review F4: the example ships the key COMMENTED, so a
+        // copy-without-edit is genuinely keyless and POST /turn answers the
+        // clean 503 key-name refusal — the example's safe default.
+        assert!(s.llm.key.is_none(), "example ships no key value");
         // server-block-store 2.6: the [database] section is present with
         // keys commented, so resolution lands on the compiled default
         // absolutized against the (here: root) resolution cwd.
