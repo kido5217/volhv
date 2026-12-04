@@ -36,8 +36,9 @@ impl std::fmt::Display for ProviderError {
 impl std::error::Error for ProviderError {}
 
 /// Token counts as the provider REPORTED them. Absent usage is `None` at
-/// the `CompletionMeta` level — never guessed (llm-turn spec).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// the `CompletionMeta` level — never guessed (llm-turn spec). The field
+/// names are the envelope's wire names (llm-turn D4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Usage {
     pub input: u64,
     pub output: u64,
@@ -201,7 +202,7 @@ use bytes::Bytes;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{Instant, timeout, timeout_at};
 
 /// Pre-request connect budget (D3: 10 s). Beyond it the attempt failed.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -243,7 +244,11 @@ pub struct HttpProvider {
 impl HttpProvider {
     /// Build from plain parts (what a resolved-settings caller has after
     /// exposing the key; tests name the url/model/key directly).
-    pub fn new(url_base: impl Into<String>, model_id: impl Into<String>, key: Option<String>) -> Self {
+    pub fn new(
+        url_base: impl Into<String>,
+        model_id: impl Into<String>,
+        key: Option<String>,
+    ) -> Self {
         Self::build(
             url_base.into(),
             model_id.into(),
@@ -269,13 +274,26 @@ impl HttpProvider {
         )
     }
 
-    fn build(url_base: String, model_id: String, key: Option<String>, connect: Duration, budgets: Budgets) -> Self {
+    fn build(
+        url_base: String,
+        model_id: String,
+        key: Option<String>,
+        connect: Duration,
+        budgets: Budgets,
+    ) -> Self {
         let url_full = format!("{}/chat/completions", url_base.trim_end_matches('/'));
         let client = reqwest::Client::builder()
             .connect_timeout(connect)
             .build()
             .expect("static client build");
-        Self { url_base, url_full, model_id, key, client, budgets }
+        Self {
+            url_base,
+            url_full,
+            model_id,
+            key,
+            client,
+            budgets,
+        }
     }
 
     pub fn with_first_token_budget(mut self, d: Duration) -> Self {
@@ -321,7 +339,9 @@ impl Provider for HttpProvider {
             // D5: a missing key is named and nothing else — no url, no
             // model, no value to leak.
             return stream::once(async {
-                Err(ProviderError::Other("llm.key: no API key configured".to_string()))
+                Err(ProviderError::Other(
+                    "llm.key: no API key configured".to_string(),
+                ))
             })
             .boxed();
         };
@@ -384,7 +404,13 @@ struct Sse {
     finish: Option<String>,
     /// First-token vs idle budget selection.
     awaiting_first: bool,
+    /// Rolling idle clock: re-armed by every parsed event (D6).
     deadline: Instant,
+    /// Hard first-token deadline: the attempt's send + `first_token`
+    /// (D6: the watchdog starts when the request is sent). Discharged
+    /// only by a text delta, never by a keepalive — while armed it binds
+    /// alongside the idle clock.
+    first_deadline: Instant,
     idle_budget: Duration,
 }
 
@@ -428,16 +454,18 @@ impl Sse {
             }
             self.dispatch(); // standalone keepalive: an event with no data
         } else if let Some(payload) = line.strip_prefix("data:") {
-            self.data.push(payload.strip_prefix(' ').unwrap_or(payload).to_string());
+            self.data
+                .push(payload.strip_prefix(' ').unwrap_or(payload).to_string());
         }
         // Other SSE fields (event:, id:, retry:) carry nothing for us.
     }
 
     fn dispatch(&mut self) {
         let data = std::mem::take(&mut self.data);
-        // Any parsed event — a keepalive comment included — refreshes the
-        // idle clock and ends the first-token wait (D3).
-        self.awaiting_first = false;
+        // Every parsed event — a keepalive comment included — refreshes
+        // the idle clock, but only a TEXT DELTA discharges the first-token
+        // wait (D6): a ping-only stream must not hold the turn open past
+        // the first-token budget.
         self.deadline = Instant::now() + self.idle_budget;
         if self.terminal {
             return; // bytes after [DONE] are noise
@@ -459,16 +487,20 @@ impl Sse {
             return; // unparseable data payload: ignored like a keepalive
         };
         if chunk.error.is_some() {
-            self.queue
-                .push_back(Err(ProviderError::Other(format!("provider stream error: {payload}"))));
+            self.queue.push_back(Err(ProviderError::Other(format!(
+                "provider stream error: {payload}"
+            ))));
             self.terminal = true;
             return;
         }
         for choice in chunk.choices {
-            if let Some(text) = choice.delta.and_then(|d| d.content) {
-                if !text.is_empty() {
-                    self.queue.push_back(Ok(ProviderEvent::Delta(text)));
-                }
+            if let Some(text) = choice.delta.and_then(|d| d.content)
+                && !text.is_empty()
+            {
+                // The first real token: the hard first-token wait ends;
+                // from here only the rolling idle clock binds.
+                self.awaiting_first = false;
+                self.queue.push_back(Ok(ProviderEvent::Delta(text)));
             }
             if choice.finish_reason.is_some() {
                 self.finish = choice.finish_reason;
@@ -539,19 +571,30 @@ impl<'a> Machine<'a> {
                 }
                 Phase::Send => {
                     self.attempts += 1;
-                    let sent = self
-                        .client
-                        .post(self.url)
-                        .bearer_auth(&self.key)
-                        .header(
-                            reqwest::header::CONTENT_TYPE,
-                            "application/json",
-                        )
-                        .body(self.body.clone())
-                        .send()
-                        .await;
+                    // D6: the per-attempt first-token watchdog starts when
+                    // the request is SENT — a server that accepts the
+                    // connection but never answers at all is a budget
+                    // breach, not an infinite wait (a breach is not a
+                    // retryable status: broken, not busy).
+                    let attempt_start = Instant::now();
+                    let sent = timeout(
+                        self.budgets.first_token,
+                        self.client
+                            .post(self.url)
+                            .bearer_auth(&self.key)
+                            .header(reqwest::header::CONTENT_TYPE, "application/json")
+                            .body(self.body.clone())
+                            .send(),
+                    )
+                    .await;
                     match sent {
-                        Err(e) => {
+                        Err(_elapsed) => {
+                            self.phase = Phase::Failed(Some(ProviderError::Other(
+                                "provider did not respond within the first-token budget"
+                                    .to_string(),
+                            )));
+                        }
+                        Ok(Err(e)) => {
                             // Transport/connect failure: an attempt that
                             // failed, retried under the same policy.
                             match self.plan_retry(None) {
@@ -560,14 +603,15 @@ impl<'a> Machine<'a> {
                                     self.phase = Phase::Send;
                                 }
                                 None => {
-                                    self.phase = Phase::Failed(Some(ProviderError::Other(format!(
-                                        "provider unreachable after {} attempts: {e}",
-                                        self.attempts
-                                    ))));
+                                    self.phase =
+                                        Phase::Failed(Some(ProviderError::Other(format!(
+                                            "provider unreachable after {} attempts: {e}",
+                                            self.attempts
+                                        ))));
                                 }
                             }
                         }
-                        Ok(resp) => {
+                        Ok(Ok(resp)) => {
                             let status = resp.status();
                             if status.is_success() {
                                 let now = Instant::now();
@@ -580,7 +624,10 @@ impl<'a> Machine<'a> {
                                     usage: None,
                                     finish: None,
                                     awaiting_first: true,
-                                    deadline: now + self.budgets.first_token,
+                                    deadline: now + self.budgets.idle,
+                                    // Measured from the send, not the
+                                    // response head: header wait is charged.
+                                    first_deadline: attempt_start + self.budgets.first_token,
                                     idle_budget: self.budgets.idle,
                                 });
                             } else if is_retryable(status) {
@@ -591,12 +638,11 @@ impl<'a> Machine<'a> {
                                         self.phase = Phase::Send;
                                     }
                                     None => {
-                                        self.phase = Phase::Failed(Some(ProviderError::Other(
-                                            format!(
+                                        self.phase =
+                                            Phase::Failed(Some(ProviderError::Other(format!(
                                                 "provider returned {status} after {} attempts",
                                                 self.attempts
-                                            ),
-                                        )));
+                                            ))));
                                     }
                                 }
                             } else {
@@ -625,13 +671,21 @@ impl<'a> Machine<'a> {
                         self.phase = Phase::Done;
                         continue;
                     }
-                    match timeout_at(sse.deadline, sse.body.next()).await {
+                    // While the first-token wait is armed both clocks bind:
+                    // whichever deadline lands first kills the attempt.
+                    let active = if sse.awaiting_first {
+                        sse.deadline.min(sse.first_deadline)
+                    } else {
+                        sse.deadline
+                    };
+                    match timeout_at(active, sse.body.next()).await {
                         Err(_elapsed) => {
-                            let budget = if sse.awaiting_first {
-                                "first-token budget"
-                            } else {
-                                "idle budget"
-                            };
+                            let budget =
+                                if sse.awaiting_first && Instant::now() >= sse.first_deadline {
+                                    "first-token budget"
+                                } else {
+                                    "idle budget"
+                                };
                             self.phase = Phase::Failed(Some(ProviderError::Other(format!(
                                 "provider stream exceeded the {budget}"
                             ))));
@@ -665,14 +719,15 @@ impl<'a> Machine<'a> {
     /// capped; otherwise exponential backoff with a small additive jitter
     /// (never below the pure-backoff floor).
     fn plan_retry(&self, retry_after: Option<Duration>) -> Option<Duration> {
-        if self.attempts >= 1 + self.budgets.max_retries {
+        if self.attempts > self.budgets.max_retries {
             return None;
         }
         let wait = match retry_after {
             Some(ra) => ra.min(self.budgets.retry_after_cap),
             None => {
                 let base = self.budgets.backoff_base.saturating_mul(
-                    1u32.checked_shl((self.attempts - 1).min(16) as u32).unwrap_or(u32::MAX),
+                    1u32.checked_shl((self.attempts - 1).min(16) as u32)
+                        .unwrap_or(u32::MAX),
                 );
                 // Cheap deterministic jitter source: the clock.
                 let nanos = SystemTime::now()
@@ -700,4 +755,3 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map(Duration::from_secs)
 }
-

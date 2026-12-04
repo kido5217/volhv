@@ -73,10 +73,7 @@ async fn abort_at_past_the_end_completes_normally() {
     let p = ScriptedProvider::new("abc").chunk_size(2).abort_at(99);
     let items = collect(&p).await;
     assert_eq!(deltas(&items), vec!["ab", "c"]);
-    assert!(matches!(
-        items.last(),
-        Some(Ok(ProviderEvent::Done(_)))
-    ));
+    assert!(matches!(items.last(), Some(Ok(ProviderEvent::Done(_)))));
 }
 
 #[tokio::test]

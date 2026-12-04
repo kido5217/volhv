@@ -188,7 +188,10 @@ async fn append_then_get_is_byte_identical_for_nasty_payloads() {
             })
             .await
             .unwrap();
-        assert_eq!(block.provenance, None, "appends without provenance stay unset");
+        assert_eq!(
+            block.provenance, None,
+            "appends without provenance stay unset"
+        );
         assert_eq!(block.kind, BlockKind::Response);
         assert!(block.created > 0);
         committed.push(block);

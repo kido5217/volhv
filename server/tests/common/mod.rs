@@ -10,8 +10,8 @@
 
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -49,6 +49,10 @@ pub enum Plan {
     /// 200 SSE headers, then hold the connection with zero bytes:
     /// starves the first-token clock.
     HeadersThenStall,
+    /// Accept and read the request, then answer with NOTHING — not even
+    /// response headers: starves the request itself (the send never
+    /// resolves without a watchdog armed at send time).
+    Silence,
 }
 
 pub struct Fake {
@@ -71,7 +75,10 @@ pub fn spawn(plans: Vec<Plan>) -> Fake {
             .unwrap();
         rt.block_on(serve(listener, counter, plans));
     });
-    Fake { url: format!("http://{addr}"), requests }
+    Fake {
+        url: format!("http://{addr}"),
+        requests,
+    }
 }
 
 async fn serve(listener: TcpListener, counter: Arc<AtomicUsize>, plans: Vec<Plan>) {
@@ -85,11 +92,17 @@ async fn serve(listener: TcpListener, counter: Arc<AtomicUsize>, plans: Vec<Plan
         let plan = plans[n.min(plans.len() - 1)].clone();
         match plan {
             Plan::CloseNow => drop(sock),
-            Plan::Status { status, retry_after } => {
+            Plan::Silence => parked.push(sock),
+            Plan::Status {
+                status,
+                retry_after,
+            } => {
                 let head = format!(
                     "HTTP/1.1 {status} {}\r\ncontent-length: 4\r\n{}connection: close\r\n\r\nnope",
                     reason(status),
-                    retry_after.map(|v| format!("retry-after: {v}\r\n")).unwrap_or_default()
+                    retry_after
+                        .map(|v| format!("retry-after: {v}\r\n"))
+                        .unwrap_or_default()
                 );
                 let _ = sock.write_all(head.as_bytes()).await;
                 let _ = sock.shutdown().await;
@@ -103,7 +116,11 @@ async fn serve(listener: TcpListener, counter: Arc<AtomicUsize>, plans: Vec<Plan
                     .await;
                 parked.push(sock);
             }
-            Plan::Sse { events, end, gap_ms } => {
+            Plan::Sse {
+                events,
+                end,
+                gap_ms,
+            } => {
                 let _ = sock
                     .write_all(
                         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
@@ -114,7 +131,11 @@ async fn serve(listener: TcpListener, counter: Arc<AtomicUsize>, plans: Vec<Plan
                     if gap_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(gap_ms)).await;
                     }
-                    let line = if ev.starts_with(':') { ev } else { format!("data: {ev}") };
+                    let line = if ev.starts_with(':') {
+                        ev
+                    } else {
+                        format!("data: {ev}")
+                    };
                     write_chunk(&mut sock, &line).await;
                 }
                 match end {

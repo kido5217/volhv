@@ -1232,7 +1232,10 @@ mod tests {
         assert_eq!(s.llm.url, DEFAULT_URL);
         assert_eq!(s.log.directive, DEFAULT_LOG_DIRECTIVE);
         assert_eq!(s.log.keep, DEFAULT_LOG_KEEP);
-        assert!(s.llm.key.is_some(), "placeholder key present");
+        // llm-turn review F4: the example ships the key COMMENTED, so a
+        // copy-without-edit is genuinely keyless and POST /turn answers the
+        // clean 503 key-name refusal — the example's safe default.
+        assert!(s.llm.key.is_none(), "example ships no key value");
         // server-block-store 2.6: the [database] section is present with
         // keys commented, so resolution lands on the compiled default
         // absolutized against the (here: root) resolution cwd.

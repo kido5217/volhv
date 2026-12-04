@@ -4,13 +4,15 @@
 //! `oneshot` (no socket); the two tests that need live WS peers drive a
 //! real server.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use server::app::AppState;
 use server::commands::serve;
-use server::provider::ScriptedProvider;
+use server::provider::{HttpProvider, ScriptedProvider};
 use server::settings::{
     DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ServerSettings, Settings,
 };
@@ -25,6 +27,8 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn db_settings(path: &std::path::Path) -> Settings {
     Settings {
@@ -362,6 +366,10 @@ async fn read_surface_returns_exact_bytes_and_history_order() {
     assert_eq!(list[0]["kind"], "prompt");
     assert_eq!(list[0]["parent"], serde_json::Value::Null);
     assert_eq!(list[1]["kind"], "response");
+    // llm-turn D4: the provenance field is always present; unset reads
+    // back as JSON null on every block object.
+    assert_eq!(list[0]["provenance"], serde_json::Value::Null);
+    assert_eq!(list[1]["provenance"], serde_json::Value::Null);
 
     let id = list[0]["id"].as_str().unwrap().to_string();
     let second_id = list[1]["id"].as_str().unwrap().to_string();
@@ -406,6 +414,293 @@ async fn read_surface_returns_exact_bytes_and_history_order() {
         StatusCode::NOT_FOUND,
         "well-formed absent id is a lookup miss, not a shape rejection"
     );
+}
+
+#[tokio::test]
+async fn committed_response_block_carries_the_provenance_envelope() {
+    // Task 5.1 (llm-turn D4): a completed turn commits the envelope —
+    // provider identity, reported usage, turn-task timing, finish reason
+    // — and the read surface serves it verbatim. Scripted provider:
+    // synthetic identity, usage absent (never guessed), reason "stop".
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let state = app_await(ScriptedProvider::new(TEXT), store.clone()).await;
+    let res = post(&state, serde_json::json!({ "text": "why" }).to_string()).await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let history = wait_for_history(&store, 2).await;
+
+    // The prompt keeps provenance unset; the response carries the envelope.
+    assert_eq!(history[0].provenance, None);
+    let stored = history[1].provenance.as_ref().expect("response provenance");
+    let env: serde_json::Value = serde_json::from_str(stored).unwrap();
+    assert_eq!(env["model"], "scripted");
+    assert_eq!(env["url"], "scripted://test");
+    assert_eq!(
+        env["usage"],
+        serde_json::Value::Null,
+        "absent, not zero-filled"
+    );
+    assert_eq!(env["finish_reason"], "stop");
+    let ttft = env["timing"]["ttft_ms"]
+        .as_u64()
+        .expect("first delta was timed");
+    let total = env["timing"]["total_ms"].as_u64().expect("Done was timed");
+    assert!(ttft <= total, "one clock, monotonic: {ttft} > {total}");
+
+    // Contractual key order (D4): the stored text itself is the evidence.
+    let at = |k: &str| stored.find(&format!("\"{k}\"")).unwrap_or(usize::MAX);
+    assert!(
+        at("model") < at("url")
+            && at("url") < at("usage")
+            && at("usage") < at("timing")
+            && at("timing") < at("finish_reason"),
+        "envelope order is model, url, usage, timing, finish_reason: {stored}"
+    );
+    assert!(
+        stored.find("\"ttft_ms\"").unwrap() < stored.find("\"total_ms\"").unwrap(),
+        "timing order: {stored}"
+    );
+
+    // The read surface embeds the envelope byte-exactly on both routes,
+    // and prompt blocks read it as null.
+    let one = get(&state, format!("/blocks/{}", history[1].id)).await;
+    let bytes = axum::body::to_bytes(one.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&bytes).contains(stored.as_str()),
+        ":id route serves the stored envelope verbatim"
+    );
+    let list = body_json(get(&state, "/blocks".into()).await).await;
+    assert_eq!(list[1]["provenance"], env);
+    assert_eq!(list[0]["provenance"], serde_json::Value::Null);
+}
+
+/// Canned SSE body for the wiremock e2e legs (same dialect the provider
+/// contract tests drive, delivered as one fixed body).
+fn sse_canned(events: &[&str], done: bool) -> ResponseTemplate {
+    let mut s = String::new();
+    for e in events {
+        s.push_str(&format!("data: {e}\n\n"));
+    }
+    if done {
+        s.push_str("data: [DONE]\n\n");
+    }
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(s)
+}
+
+#[tokio::test]
+async fn http_provider_turn_commits_envelope_read_surface_serves_it() {
+    // Task 5.1's wiremock leg: a FULL turn against a fake OpenAI endpoint —
+    // reported usage and finish reason ride the committed envelope, the
+    // read surface serves the stored bytes verbatim, and timing carries
+    // measured values (non-null ttft because deltas streamed).
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(sse_canned(
+            &[
+                r#"{"choices":[{"delta":{"content":"Hel"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"lo"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+            ],
+            true,
+        ))
+        .mount(&srv)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let state = Arc::new(
+        AppState::open(
+            store.clone(),
+            Arc::new(HttpProvider::new(
+                srv.uri(),
+                "gpt-test",
+                Some("sk-test".into()),
+            )),
+        )
+        .await
+        .unwrap(),
+    );
+    let res = post(
+        &state,
+        serde_json::json!({ "text": "say hello" }).to_string(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let history = wait_for_history(&store, 2).await;
+
+    // Committed text equals streamed text.
+    let prompt = &history[0];
+    let response = &history[1];
+    assert_eq!(
+        response.parent_id.as_ref().unwrap().to_string(),
+        prompt.id.to_string()
+    );
+    assert_eq!(
+        response.payload, r#"{"text":"Hello"}"#,
+        "row text equals the stream"
+    );
+    assert_eq!(prompt.provenance, None, "prompt blocks stay unset");
+
+    // The envelope: identity from the provider it was built from, usage and
+    // reason exactly as the fake reported, timing measured by the turn task.
+    let stored = response.provenance.as_ref().expect("response provenance");
+    let env: serde_json::Value = serde_json::from_str(stored).unwrap();
+    assert_eq!(env["model"], "gpt-test");
+    assert_eq!(env["url"], srv.uri(), "the configured endpoint, verbatim");
+    assert_eq!(env["usage"]["input"], 7);
+    assert_eq!(env["usage"]["output"], 3);
+    assert_eq!(env["finish_reason"], "stop");
+    let ttft = env["timing"]["ttft_ms"]
+        .as_u64()
+        .expect("deltas streamed, so ttft is measured");
+    let total = env["timing"]["total_ms"]
+        .as_u64()
+        .expect("total is always measured");
+    assert!(ttft <= total, "one clock, monotonic: {ttft} > {total}");
+
+    // Byte-equal on the :id route (substring of the raw response body),
+    // deep-equal inside the list route, and the prompt reads null there.
+    let one = get(&state, format!("/blocks/{}", response.id)).await;
+    assert_eq!(one.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(one.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&bytes).contains(stored.as_str()),
+        ":id route serves the stored envelope byte-exactly"
+    );
+    let list = body_json(get(&state, "/blocks".into()).await).await;
+    assert_eq!(list[0]["provenance"], serde_json::Value::Null);
+    assert_eq!(list[1]["provenance"], env, "list carries the same field");
+}
+
+#[tokio::test]
+async fn provider_silence_commits_envelope_with_nulls_not_guesses() {
+    // The null-usage variant of 5.1's verification: a dialect that reports
+    // neither usage nor finish reason still completes, and the envelope
+    // records those facts as null — never zero-filled, never guessed.
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(sse_canned(
+            &[r#"{"choices":[{"delta":{"content":"quiet answer"}}]}"#],
+            true,
+        ))
+        .mount(&srv)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let state = Arc::new(
+        AppState::open(
+            store.clone(),
+            Arc::new(HttpProvider::new(
+                srv.uri(),
+                "silent-1",
+                Some("sk-x".into()),
+            )),
+        )
+        .await
+        .unwrap(),
+    );
+    let res = post(&state, serde_json::json!({ "text": "answer" }).to_string()).await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let history = wait_for_history(&store, 2).await;
+    assert_eq!(history[1].payload, r#"{"text":"quiet answer"}"#);
+
+    let stored = history[1].provenance.as_ref().expect("envelope lands");
+    let env: serde_json::Value = serde_json::from_str(stored).unwrap();
+    assert_eq!(env["model"], "silent-1");
+    assert_eq!(
+        env["usage"],
+        serde_json::Value::Null,
+        "absent usage stays null"
+    );
+    assert_eq!(
+        env["finish_reason"],
+        serde_json::Value::Null,
+        "absent reason stays null"
+    );
+    assert!(
+        env["timing"]["ttft_ms"].is_number(),
+        "deltas streamed, so ttft is measured"
+    );
+    assert!(env["timing"]["total_ms"].is_number());
+}
+
+#[tokio::test]
+async fn zero_delta_completion_records_null_first_token_time() {
+    // turn-streaming spec "Zero-delta completion has no first-token time":
+    // a normal completion that surfaced no delta has no first token to
+    // time — ttft is null, total is the measured duration. (Scripted
+    // provider with empty text: Done arrives with no Delta before it.)
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let state = app_await(ScriptedProvider::new(""), store.clone()).await;
+    let res = post(&state, serde_json::json!({ "text": "hi" }).to_string()).await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let history = wait_for_history(&store, 2).await;
+
+    let stored = history[1].provenance.as_ref().expect("response provenance");
+    let env: serde_json::Value = serde_json::from_str(stored).unwrap();
+    assert_eq!(
+        history[1].payload, r#"{"text":""}"#,
+        "empty completion commits normally"
+    );
+    assert_eq!(
+        env["timing"]["ttft_ms"],
+        serde_json::Value::Null,
+        "no first token, no time"
+    );
+    assert!(
+        env["timing"]["total_ms"].is_number(),
+        "total is always the measured value"
+    );
+}
+
+#[tokio::test]
+async fn covenant_violation_fails_the_read_never_serves_escaped_output() {
+    // The store accepts provenance unvalidated (block-store delta), so the
+    // JSON covenant is the APP's; a planted non-JSON value must make the
+    // HTTP read fail — never leak an escaped or altered rendering of it.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let planted = "not json at all {";
+    store
+        .append(server::store::BlockDraft {
+            parent_id: None,
+            kind: server::store::BlockKind::Response,
+            payload: r#"{"text":"fine"}"#.to_string(),
+            provenance: Some(planted.to_string()),
+        })
+        .await
+        .expect("the store does not interpret provenance");
+    let state = app_await(ScriptedProvider::new("y"), store.clone()).await;
+    let id = store.history().await.unwrap()[0].id.to_string();
+
+    let res = get(&state, format!("/blocks/{id}")).await;
+    assert_eq!(
+        res.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the read fails"
+    );
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&bytes).to_string();
+    assert!(
+        !body.contains(planted),
+        "no escaped or echoed output: {body}"
+    );
+
+    // The list route is all-or-nothing too: one violating row fails the
+    // whole read rather than serving the rest with a mangled element.
+    let list = get(&state, "/blocks".into()).await;
+    assert_eq!(list.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 // ------------------------------------------------- failure + serve smoke
@@ -480,7 +775,7 @@ async fn unusable_database_aborts_serve_before_binding() {
     let free_port = probe.local_addr().unwrap().port();
     drop(probe);
     settings.server.listen = format!("127.0.0.1:{free_port}");
-    let err = serve::run(&settings, None, None).await.unwrap_err();
+    let err = serve::run(&settings, None).await.unwrap_err();
     assert!(err.contains("database"), "got: {err}");
     // The configured port was never bound: binding it still succeeds.
     assert!(
@@ -510,10 +805,11 @@ async fn boot_smoke_serves_api_and_ws() {
     let store = open_store(&dir).await;
     // Same assembly order as serve::run (store → state → bind), on an
     // ephemeral port so the smoke test cannot race other suites.
+    // Test-local scripted text (5.4: serve itself boots the HTTP provider).
     let state = Arc::new(
         AppState::open(
             store.clone(),
-            Arc::new(ScriptedProvider::new(serve::DEMO_TEXT)),
+            Arc::new(ScriptedProvider::new("boot smoke answer")),
         )
         .await
         .unwrap(),
@@ -571,7 +867,7 @@ async fn turn_requires_json_content_type() {
     let dir = TempDir::new().unwrap();
     let store = open_store(&dir).await;
     let state = Arc::new(
-        AppState::open(store, Arc::new(ScriptedProvider::new(serve::DEMO_TEXT)))
+        AppState::open(store, Arc::new(ScriptedProvider::new("ctype walk answer")))
             .await
             .unwrap(),
     );
@@ -687,4 +983,232 @@ async fn draining_server_refuses_new_turns_with_service_unavailable() {
         store.history().await.unwrap().is_empty(),
         "a drained claim must commit nothing"
     );
+}
+
+// -------------------------------------------- real-provider failure (5.3)
+
+#[tokio::test]
+async fn http_provider_midstream_drop_no_response_clears_ephemeral_code3() {
+    // Task 5.3: the HttpProvider failure path lands on the existing no-commit
+    // contract — same assertions as the scripted abort test, driving the real
+    // client against the raw loopback fake (wiremock cannot die mid-body).
+    // Script: one delta now, a second 150 ms later, then the connection dies
+    // with no sentinel — the 100 ms batch tick lands between the first
+    // delta's arrival and the drop, so the ephemeral key is provably live
+    // before it must be cleared.
+    let fake = common::spawn(vec![common::Plan::Sse {
+        events: vec![
+            r#"{"choices":[{"delta":{"content":"partial "}}]}"#.to_string(),
+            r#"{"choices":[{"delta":{"content":"answer"}}]}"#.to_string(),
+        ],
+        end: common::End::Eof,
+        gap_ms: 150,
+    }]);
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let state = Arc::new(
+        AppState::open(
+            store.clone(),
+            Arc::new(HttpProvider::new(&fake.url, "m", Some("sk-x".into()))),
+        )
+        .await
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_state = state.clone();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, server_state.router()).await.unwrap();
+    });
+    let mut ws = connect(addr).await;
+
+    let (status, body) = reqwestish(addr, "POST", "/turn", r#"{"text": "go"}"#).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let prompt_id = v["id"].as_str().unwrap().to_string();
+
+    // Growth was fanned out before the failure (otherwise the "cleared"
+    // assertion below proves nothing).
+    let mut saw_growth = false;
+    for _ in 0..50 {
+        if state.service.ephemeral_snapshot().is_some() {
+            saw_growth = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_growth,
+        "the streamed text reached the ephemeral channel before the drop"
+    );
+
+    // A live peer receives the code-3 failure naming the prompt.
+    let mut got = None;
+    for _ in 0..40 {
+        let Ok(Some(Ok(Message::Binary(b)))) =
+            tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+        else {
+            break;
+        };
+        if b.first() == Some(&TAG_ERR) {
+            got = Some((b[1], String::from_utf8_lossy(&b[2..]).to_string()));
+            break;
+        }
+    }
+    assert_eq!(
+        got,
+        Some((ERR_TURN_FAILURE, prompt_id.clone())),
+        "code-3 broadcast naming the failed turn's prompt"
+    );
+
+    // The turn's ephemeral entries are cleared promptly (TTL expiry is the
+    // backstop, not the mechanism).
+    let mut cleared = false;
+    for _ in 0..100 {
+        if state.service.ephemeral_snapshot().is_none() {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(cleared, "the failed turn's ephemeral entries were removed");
+
+    // Store truth: the prompt stays, no response ever appears.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let history = store.history().await.unwrap();
+    assert_eq!(history.len(), 1, "prompt only, no response row");
+    assert_eq!(history[0].id.to_string(), prompt_id);
+
+    // The busy slot survived the stalled-failure un-leaked: the next turn
+    // is accepted (it fails the same scripted way — only the claim matters).
+    let (status, _) = reqwestish(addr, "POST", "/turn", r#"{"text": "retry"}"#).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    srv.abort();
+}
+
+// ------------------------------------------------------------ key gate (5.2)
+
+#[tokio::test]
+async fn keyless_submission_refused_503_store_untouched_replicas_silent() {
+    // D5: a keyless server refuses BEFORE commit/slot/broadcast. Live WS
+    // peer proves "replicas observe nothing"; the follow-up 503 proves the
+    // refusal claimed no slot; the empty store proves nothing committed.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let state = Arc::new(
+        AppState::open(
+            store.clone(),
+            // Never dialled: the refusal happens pre-request. Port 1 is
+            // reserved and closed on loopback by convention anyway.
+            Arc::new(HttpProvider::new("http://127.0.0.1:1", "m", None)),
+        )
+        .await
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, state.router()).await.unwrap();
+    });
+    let mut ws = connect(addr).await;
+    // Drain the join catch-up frames: anything left AFTER this point is
+    // attributed to the submission.
+    loop {
+        let got = tokio::time::timeout(Duration::from_millis(250), ws.next()).await;
+        if !matches!(got, Ok(Some(Ok(_)))) {
+            break;
+        }
+    }
+
+    let (status, body) = reqwestish(addr, "POST", "/turn", r#"{"text": "x"}"#).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert!(
+        text.contains("llm.key"),
+        "names the missing settings key: {text}"
+    );
+    assert!(
+        !text.contains("Bearer") && !text.contains("sk-"),
+        "never a value: {text}"
+    );
+
+    // Nothing committed, and the replica received nothing for it.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        store.history().await.unwrap().is_empty(),
+        "refusal commits no block"
+    );
+    let quiet = tokio::time::timeout(Duration::from_millis(400), ws.next()).await;
+    assert!(quiet.is_err(), "connected replicas observe nothing");
+
+    // Validation still precedes the key gate: malformed body 400 and
+    // unknown parent 400/404 answer even on a keyless server (spec: the
+    // refusal lands "after request validation").
+    let (status, _) = reqwestish(addr, "POST", "/turn", "not json").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = reqwestish(addr, "POST", "/turn", r#"{"parent": "nope", "text": "x"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Refusal claimed no slot: another submission answers 503, not 409.
+    let (status, _) = reqwestish(addr, "POST", "/turn", r#"{"text": "again"}"#).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn keyless_refusal_leaves_no_slot_keyed_boot_accepts() {
+    // Spec scenario "Refusal leaves the server idle" at HTTP level: after
+    // a refusal, the keyed configuration is accepted normally. Settings
+    // resolve once at boot, so the "restart" is a second AppState over the
+    // same store — and the [llm] url points at the loopback fake, so the
+    // accepted turn never dials a real endpoint.
+    let fake = common::spawn(vec![common::Plan::Sse {
+        events: vec![r#"{"choices":[{"delta":{"content":"later"}}]}"#.to_string()],
+        end: common::End::Done,
+        gap_ms: 0,
+    }]);
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+
+    // First boot: no key. Refused, store untouched, fake never dialled.
+    let keyless = Arc::new(
+        AppState::open(
+            store.clone(),
+            Arc::new(HttpProvider::new(&fake.url, "m", None)),
+        )
+        .await
+        .unwrap(),
+    );
+    let res = post(&keyless, r#"{"text": "x"}"#.into()).await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(store.history().await.unwrap().is_empty());
+    assert_eq!(
+        fake.requests.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the refusal issues no provider request"
+    );
+    drop(keyless);
+
+    // Operator adds the key; server restarts (fresh AppState = fresh
+    // settings resolution): the submission is accepted and completes.
+    let keyed = Arc::new(
+        AppState::open(
+            store.clone(),
+            Arc::new(HttpProvider::new(&fake.url, "m", Some("sk-real".into()))),
+        )
+        .await
+        .unwrap(),
+    );
+    let res = post(&keyed, r#"{"text": "x"}"#.into()).await;
+    assert_eq!(
+        res.status(),
+        StatusCode::ACCEPTED,
+        "refusal left nothing behind"
+    );
+    let history = wait_for_history(&store, 2).await;
+    assert_eq!(
+        history[1].payload, r#"{"text":"later"}"#,
+        "the keyed turn ran against the fake"
+    );
+    assert_eq!(fake.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

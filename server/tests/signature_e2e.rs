@@ -1,7 +1,14 @@
 //! The skeleton's signature integration test (walking-skeleton task 8.2)
 //! and the mismatched-peer test (8.3): a real server on a real socket,
 //! two real WS peers, HTTP on the same origin, real restart from SQLite.
+//! llm-turn 5.4: the binary boots the HTTP provider, so every written
+//! config carries an `[llm]` url and key, and the turn-driving tests point
+//! `[llm] url` at the shared loopback fake — the process never dials a
+//! real endpoint, and the streamed text is the test's own.
 
+mod common;
+
+use common::{End, Plan};
 use futures_util::{SinkExt, StreamExt};
 use loro::awareness::EphemeralStore;
 use loro::{LoroDoc, LoroValue};
@@ -17,13 +24,14 @@ type Peer = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// The real `volhv serve` binary on a chosen port: full-process e2e.
 /// (The library-level serve path is serve_e2e's restart coverage.)
-async fn spawn_server(dir: &TempDir) -> (SocketAddr, tokio::process::Child) {
-    spawn_server_with(dir, &[]).await
-}
-
-/// Same, with extra `serve` argv (e.g. `("--abort-at", "3")`): flags are
-/// only truly covered when a test drives the real binary with real argv.
-async fn spawn_server_with(dir: &TempDir, extra: &[&str]) -> (SocketAddr, tokio::process::Child) {
+/// Post-5.4 the written `[llm]` section is a parameter: the serve runtime
+/// is the HTTP provider, a keyless boot refuses every turn (D5), and the
+/// turn-driving tests hand the child the loopback fake's url.
+async fn spawn_server_with(
+    dir: &TempDir,
+    llm_url: &str,
+    llm_key: &str,
+) -> (SocketAddr, tokio::process::Child) {
     let db = dir.path().join("sig.db");
     let config = dir.path().join("volhv.toml");
     // Grab a free port, release it, and hand it to the child via config.
@@ -33,7 +41,7 @@ async fn spawn_server_with(dir: &TempDir, extra: &[&str]) -> (SocketAddr, tokio:
     std::fs::write(
         &config,
         format!(
-            "[llm]\nurl = \"https://x.test\"\nmodel_id = \"m\"\n\n[database]\nurl = \"sqlite://{}\"\n\n[server]\nlisten = \"{}\"\n",
+            "[llm]\nurl = \"{llm_url}\"\nmodel_id = \"m\"\nkey = \"{llm_key}\"\n\n[database]\nurl = \"sqlite://{}\"\n\n[server]\nlisten = \"{}\"\n",
             db.display(),
             addr,
         ),
@@ -41,7 +49,6 @@ async fn spawn_server_with(dir: &TempDir, extra: &[&str]) -> (SocketAddr, tokio:
     .unwrap();
     let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_volhv"))
         .args(["--config", config.to_str().unwrap(), "serve"])
-        .args(extra)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -115,11 +122,27 @@ fn order_ids(doc: &LoroDoc) -> Vec<String> {
         .collect()
 }
 
+/// One scripted SSE delta event payload for the loopback fake.
+fn delta(text: &str) -> String {
+    format!(r#"{{"choices":[{{"delta":{{"content":"{text}"}}}}]}}"#)
+}
+
 #[tokio::test]
 async fn signature_full_loop_two_peers_and_restart() {
+    // The response text is the TEST's, scripted through the raw loopback
+    // fake (5.4): chunked with a 120 ms gap so the 100 ms batch tick
+    // catches mid-stream partials, exactly what the scripted demo provider
+    // used to guarantee with its human-ish pacing.
+    let text = "alpha bravo charlie delta echo";
+    let fake = common::spawn(vec![Plan::Sse {
+        // Each segment keeps its trailing space: concatenation of the
+        // deltas is exactly `text`, so the committed row equals it.
+        events: text.split_inclusive(' ').map(delta).collect(),
+        end: End::Done,
+        gap_ms: 120,
+    }]);
     let dir = TempDir::new().unwrap();
-    let text = server::commands::serve::DEMO_TEXT;
-    let (addr, mut server) = spawn_server(&dir).await;
+    let (addr, mut server) = spawn_server_with(&dir, &fake.url, "sk-e2e").await;
 
     // Two peers join an empty server.
     let doc_a = LoroDoc::new();
@@ -234,7 +257,8 @@ async fn signature_full_loop_two_peers_and_restart() {
     let history: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
     assert_eq!(history.len(), 2);
     assert_eq!(history[0]["payload"]["text"], "hello volhv");
-    // The binary serves the scripted demo provider: its text, not ours.
+    // The response is the fake's scripted text: the binary streamed it
+    // through the real HTTP provider, reassembled exactly.
     assert_eq!(history[1]["payload"]["text"], text);
     assert_eq!(history[1]["parent"], serde_json::json!(prompt_id));
     let response_id = history[1]["id"].as_str().unwrap().to_string();
@@ -250,7 +274,7 @@ async fn signature_full_loop_two_peers_and_restart() {
     // state, and SQLite still answers content.
     server.kill().await.unwrap();
     server.wait().await.unwrap();
-    let (addr2, _server2) = spawn_server(&dir).await;
+    let (addr2, _server2) = spawn_server_with(&dir, &fake.url, "sk-e2e").await;
     let doc_c = LoroDoc::new();
     let mut peer_c = join_peer(addr2, loro::LORO_VERSION, &doc_c).await;
     // Import catch-up frames until the doc carries the committed placement.
@@ -273,13 +297,18 @@ async fn signature_full_loop_two_peers_and_restart() {
     );
     let (status, body) = http(addr2, "GET", &format!("/blocks/{response_id}"), "").await;
     assert_eq!(status, 200);
-    assert!(body.contains("skeleton online"));
+    assert!(
+        body.contains("charlie"),
+        "restart serves the committed text"
+    );
 }
 
 #[tokio::test]
 async fn mismatched_peer_rejected_before_any_update() {
     let dir = TempDir::new().unwrap();
-    let (addr, _server) = spawn_server(&dir).await;
+    // No turn is driven here, but the config still carries a complete
+    // [llm] shape (url + key) like every other written config now does.
+    let (addr, _server) = spawn_server_with(&dir, "https://x.test", "sk-mismatch").await;
     let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
     ws.send(Message::Binary(
         hello_frame("0.0.0-not-the-pair", &[]).into(),
@@ -305,13 +334,21 @@ async fn mismatched_peer_rejected_before_any_update() {
     }
 }
 
+/// The replacement for the retired `--abort-at` process test (5.4): the
+/// real binary boots the real HTTP provider pointed at the loopback fake,
+/// which sends one delta then drops the socket without `[DONE]`. That
+/// missing completion signal must surface as a code-3 broadcast over the real
+/// socket with nothing committed — process-level proof of the failure
+/// path through the binary's only provider.
 #[tokio::test]
-async fn serve_abort_at_flag_broadcasts_code_three_over_the_process() {
-    // Round-7 F7: the --abort-at plumbing (main → serve → provider) was only
-    // covered at provider and AppState level — an argv rename would have
-    // passed CI. This test spawns the real binary with the real flag.
+async fn provider_drop_mid_stream_broadcasts_code_three_over_the_process() {
+    let fake = common::spawn(vec![Plan::Sse {
+        events: vec![delta("dying mid ")],
+        end: End::Eof,
+        gap_ms: 0,
+    }]);
     let dir = TempDir::new().unwrap();
-    let (addr, _server) = spawn_server_with(&dir, &["--abort-at", "3"]).await;
+    let (addr, _server) = spawn_server_with(&dir, &fake.url, "sk-drop").await;
     let doc = LoroDoc::new();
     let mut peer = join_peer(addr, loro::LORO_VERSION, &doc).await;
 

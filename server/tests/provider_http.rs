@@ -63,9 +63,7 @@ async fn request_shape_post_chat_completions_bearer_and_body() {
     assert_eq!(r.url.path(), "/chat/completions");
     assert_eq!(r.method.as_str(), "POST");
     assert_eq!(
-        r.headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok()),
+        r.headers.get("authorization").and_then(|v| v.to_str().ok()),
         Some("Bearer sk-test")
     );
     let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
@@ -74,6 +72,37 @@ async fn request_shape_post_chat_completions_bearer_and_body() {
     assert_eq!(body["messages"][0]["content"], "hi there");
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"]["include_usage"], true);
+}
+
+#[tokio::test]
+async fn calls_are_stateless_the_second_request_knows_only_its_own_prompt() {
+    // llm-provider "Calls are stateless": each request is built from THIS
+    // turn's prompt and the settings, nothing else. Two turns on one
+    // provider; the second body must not carry the first turn's text.
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(canned(&[delta("a")], true))
+        .mount(&srv)
+        .await;
+    let provider = provider_for(&srv.uri());
+    collect(&provider, "first turn secret").await;
+    collect(&provider, "second turn").await;
+
+    let reqs = srv.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    let body1: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let body2: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    assert_eq!(body2["messages"][0]["content"], "second turn");
+    assert_eq!(
+        body2["messages"].as_array().unwrap().len(),
+        body1["messages"].as_array().unwrap().len(),
+        "no conversation state accretes across calls"
+    );
+    assert!(
+        !String::from_utf8_lossy(&reqs[1].body).contains("first turn secret"),
+        "the second request leaked the first turn's prompt"
+    );
 }
 
 #[tokio::test]
@@ -99,8 +128,14 @@ async fn missing_key_fails_naming_only_llm_key_with_zero_requests() {
     assert_eq!(items.len(), 1, "single terminal Err");
     let msg = items[0].as_ref().unwrap_err().to_string();
     assert!(msg.contains("llm.key"), "{msg}");
-    assert!(!msg.contains("gpt-test") && !msg.contains(&srv.uri()), "names llm.key and nothing else: {msg}");
-    assert!(srv.received_requests().await.unwrap().is_empty(), "zero requests");
+    assert!(
+        !msg.contains("gpt-test") && !msg.contains(&srv.uri()),
+        "names llm.key and nothing else: {msg}"
+    );
+    assert!(
+        srv.received_requests().await.unwrap().is_empty(),
+        "zero requests"
+    );
 }
 
 // ---------------------------------------------------------------- task 3.2
@@ -125,7 +160,10 @@ async fn complete_stream_yields_deltas_then_done_with_usage_and_finish() {
             Ok(ProviderEvent::Delta("Hel".into())),
             Ok(ProviderEvent::Delta("lo".into())),
             Ok(ProviderEvent::Done(CompletionMeta {
-                usage: Some(Usage { input: 7, output: 3 }),
+                usage: Some(Usage {
+                    input: 7,
+                    output: 3
+                }),
                 finish_reason: Some("stop".into()),
             })),
         ],
@@ -191,10 +229,7 @@ async fn crlf_lines_and_spaceless_data_prefixes_parse() {
 #[tokio::test]
 async fn half_usage_pair_is_reported_as_absent_never_guessed() {
     let srv = MockServer::start().await;
-    let events = vec![
-        delta("a"),
-        r#"{"usage":{"prompt_tokens":5}}"#.to_string(),
-    ];
+    let events = vec![delta("a"), r#"{"usage":{"prompt_tokens":5}}"#.to_string()];
     Mock::given(method("POST"))
         .respond_with(canned(&events, true))
         .mount(&srv)
@@ -255,7 +290,11 @@ async fn stream_without_sentinel_is_failure_after_its_deltas() {
         .mount(&srv)
         .await;
     let items = collect(&provider_for(&srv.uri()), "x").await;
-    assert_eq!(items.len(), 3, "two deltas then the terminal Err: {items:?}");
+    assert_eq!(
+        items.len(),
+        3,
+        "two deltas then the terminal Err: {items:?}"
+    );
     assert!(matches!(items[0], Ok(ProviderEvent::Delta(_))));
     assert!(matches!(items[1], Ok(ProviderEvent::Delta(_))));
     assert!(items[2].is_err());

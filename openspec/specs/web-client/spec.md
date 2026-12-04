@@ -36,6 +36,17 @@ The server SHALL expose committed block content for plain HTTP read from its own
 - **WHEN** a read request names a block id the store does not have
 - **THEN** the response is a not-found error
 
+### Requirement: Block reads carry committed provenance
+The provenance the server commits SHALL be JSON text or unset. Block reads SHALL return each block's provenance as the stored text embedded verbatim under that covenant, and null for a block committed without provenance; SHALL NOT interpret, validate, or normalize it, nor alter any other field; and SHALL fail, not serve altered or escaped output, where a stored value violates the covenant.
+
+#### Scenario: Stored envelope served verbatim
+- **WHEN** a response block with a provenance value is read over HTTP (history or by-id)
+- **THEN** its provenance field carries the stored text exactly, as the JSON value that was stored, not an escaped string
+
+#### Scenario: Unset provenance reads null
+- **WHEN** a prompt block, or a block committed without provenance, is read over HTTP
+- **THEN** the provenance field is present and null, and every other field of the response is unchanged
+
 ### Requirement: Client declares its build-pinned runtime version
 The client SHALL declare the CRDT runtime version it was built with in its sync handshake, and SHALL present a clear error state — not a silently broken view — when the server rejects the handshake for version mismatch.
 

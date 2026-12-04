@@ -25,7 +25,8 @@ fn ok_sse() -> ResponseTemplate {
 /// Fast-backoff provider for the count tests: proves the policy without
 /// living through production backoff waits.
 fn fast_backoff(url: &str) -> HttpProvider {
-    HttpProvider::new(url, "gpt-test", Some("sk-test".to_string())).with_backoff_base(Duration::from_millis(10))
+    HttpProvider::new(url, "gpt-test", Some("sk-test".to_string()))
+        .with_backoff_base(Duration::from_millis(10))
 }
 
 async fn collect_err(p: &HttpProvider) -> String {
@@ -50,7 +51,10 @@ async fn rate_limit_obeys_retry_after_then_succeeds() {
         .mount(&srv)
         .await;
     let t0 = Instant::now();
-    let items = fast_backoff(&srv.uri()).generate("x").collect::<Vec<_>>().await;
+    let items = fast_backoff(&srv.uri())
+        .generate("x")
+        .collect::<Vec<_>>()
+        .await;
     let elapsed = t0.elapsed();
     assert!(
         matches!(items.first(), Some(Ok(ProviderEvent::Delta(_)))),
@@ -102,7 +106,10 @@ async fn request_timeout_then_success() {
         .respond_with(ok_sse())
         .mount(&srv)
         .await;
-    let items = fast_backoff(&srv.uri()).generate("x").collect::<Vec<_>>().await;
+    let items = fast_backoff(&srv.uri())
+        .generate("x")
+        .collect::<Vec<_>>()
+        .await;
     assert!(
         matches!(items.first(), Some(Ok(ProviderEvent::Delta(_)))),
         "{items:?}"
@@ -131,9 +138,7 @@ async fn other_client_errors_never_retry() {
     for status in [400u16, 401, 403, 404] {
         let srv = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(status).set_body_string(r#"{"error":"no"}"#),
-            )
+            .respond_with(ResponseTemplate::new(status).set_body_string(r#"{"error":"no"}"#))
             .mount(&srv)
             .await;
         let msg = collect_err(&fast_backoff(&srv.uri())).await;

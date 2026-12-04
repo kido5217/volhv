@@ -4,39 +4,23 @@
 //! misconfigured server never half-listens on the configured address.
 
 use crate::app::AppState;
-use crate::provider::ScriptedProvider;
+use crate::provider::HttpProvider;
 use crate::settings::Settings;
 use crate::store::BlockStore;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
-/// The skeleton has no LLM client yet (`llm.key` stays deferred): the demo
-/// provider recites this text with human-ish chunking so the browser slice
-/// has something to render. Change 3 replaces the provider, not the shape.
-pub const DEMO_TEXT: &str = concat!(
-    "volhv skeleton online. ",
-    "The prompt committed as a block, this answer streamed over the ",
-    "ephemeral channel, and now it is one immutable row in SQLite. ",
-    "Open another tab: both replicas will agree."
-);
-
-pub async fn run(
-    settings: &Settings,
-    web_dist: Option<std::path::PathBuf>,
-    abort_at: Option<usize>,
-) -> Result<(), String> {
+pub async fn run(settings: &Settings, web_dist: Option<std::path::PathBuf>) -> Result<(), String> {
     let store = Arc::new(
         BlockStore::open(settings)
             .await
             .map_err(|e| format!("database unavailable: {e}"))?,
     );
-    let scripted = ScriptedProvider::new(DEMO_TEXT)
-        .chunk_size(6)
-        .delay(std::time::Duration::from_millis(60));
-    let provider = Arc::new(match abort_at {
-        Some(n) => scripted.abort_at(n),
-        None => scripted,
-    });
+    // The runtime provider is the real HTTP client built from resolved
+    // settings (llm-turn 5.4); the scripted test stand-in lives only in
+    // tests and examples now. The key-presence gate (D5) answers from this
+    // same object's accessor on every submission.
+    let provider = Arc::new(HttpProvider::from_settings(&settings.llm));
     let state = Arc::new(
         AppState::open(store, provider)
             .await

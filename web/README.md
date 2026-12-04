@@ -15,7 +15,9 @@ pnpm build       # typecheck + dist/ (served by `volhv serve`)
 ```
 
 The server side of the loop is `cargo run -p server -- serve` from the repo
-root (run the `web/dist` build with `volhv serve --dist web/dist`).
+root (run the `web/dist` build with `volhv serve --dist web/dist`). Before
+starting it, copy `volhv.example.toml` to `volhv.toml` and set a real
+`[llm]` key — submissions 503 without one.
 
 ## Manual check checklist (task 7.3)
 
@@ -29,16 +31,19 @@ Run the server and open **two** browser tabs at `http://127.0.0.1:8765/`.
 2. **Busy** — submit again while an answer streams. Expect the amber
    notice "one turn at a time — wait for the answer"; no new card, no
    error toast.
-3. **Abort failure** — run the server with the scripted provider set to
-   die mid-stream: `volhv serve --abort-at 6` (the turn fails at chunk 6;
-   design D4 keeps this a test-time CLI flag, not user-facing config).
+3. **Abort failure** — the scripted mid-stream abort flag is retired
+   (llm-turn 5.4): `volhv serve` speaks only the HTTP provider. Boot the
+   standalone demo instead: `cargo run -p server --example abort_turn` —
+   a scripted provider that dies mid-stream, serving the built page on
+   `http://127.0.0.1:8765/` (no key needed; every turn fails on purpose).
    Open the page, submit. Expect: the streaming card is replaced by a red
    `failed` card under the prompt in BOTH tabs (code-3 broadcast); the
-   prompt itself stays; a new submit works. (A reload at any point after
-   the failure shows the failed card too: the server replays its last 32
-   turn failures at join. The replay window is in-memory only — after a
-   server restart it is empty, and a reloaded tab repaints the prompt
-   with no failed marker.)
+   prompt itself stays. (A reload at any point after the failure shows the
+   failed card too: the server replays its last 32 turn failures at join.
+   The replay window is in-memory only — after a restart it is empty, and
+   a reloaded tab repaints the prompt with no failed marker. Unlike the
+   old flag, this demo fails EVERY turn; the old "a new submit works"
+   beat belongs to the real server and is covered by the test suite.)
 4. **Version mismatch** — tamper the build-time constant: edit
    `web/package.json` -> `loro-crdt` to any other version string,
    `pnpm install && pnpm build`, restore package.json, serve the tampered

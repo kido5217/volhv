@@ -43,7 +43,9 @@ fn delta(text: &str) -> String {
     format!(r#"{{"choices":[{{"delta":{{"content":"{text}"}}}}]}}"#)
 }
 
-async fn collect_all(p: &HttpProvider) -> Vec<Result<ProviderEvent, server::provider::ProviderError>> {
+async fn collect_all(
+    p: &HttpProvider,
+) -> Vec<Result<ProviderEvent, server::provider::ProviderError>> {
     p.generate("x").collect().await
 }
 
@@ -60,8 +62,15 @@ async fn first_token_budget_starvation_fails_with_one_request_only() {
     assert_eq!(items.len(), 1, "terminal Err, nothing before it: {items:?}");
     let msg = items[0].as_ref().unwrap_err().to_string();
     assert!(msg.contains("first-token"), "{msg}");
-    assert_eq!(fake.requests.load(Ordering::SeqCst), 1, "budgets never re-request");
-    assert!(t0.elapsed() >= Duration::from_millis(40), "the budget was really spent");
+    assert_eq!(
+        fake.requests.load(Ordering::SeqCst),
+        1,
+        "budgets never re-request"
+    );
+    assert!(
+        t0.elapsed() >= Duration::from_millis(40),
+        "the budget was really spent"
+    );
 }
 
 #[tokio::test]
@@ -74,8 +83,8 @@ async fn idle_budget_fails_after_the_last_event_with_deltas_preserved() {
         end: End::Stall,
         gap_ms: 0,
     }]);
-    let provider =
-        HttpProvider::new(&fake.url, "m", Some("k".to_string())).with_idle_budget(Duration::from_millis(80));
+    let provider = HttpProvider::new(&fake.url, "m", Some("k".to_string()))
+        .with_idle_budget(Duration::from_millis(80));
     let items = collect_all(&provider).await;
     assert_eq!(items.len(), 2, "delta then terminal Err: {items:?}");
     assert_eq!(items[0], Ok(ProviderEvent::Delta("x".into())));
@@ -91,19 +100,75 @@ async fn keepalive_comments_reset_the_idle_clock() {
     // longer than one idle window — and dies on the connection close,
     // not on the idle clock. Keepalives deliver no deltas of their own.
     let fake = common::spawn(vec![Plan::Sse {
-        events: vec![delta("x").to_string(), ": ping".to_string(), ": ping".to_string()],
+        events: vec![
+            delta("x").to_string(),
+            ": ping".to_string(),
+            ": ping".to_string(),
+        ],
         end: End::Eof,
         gap_ms: 60,
     }]);
-    let provider =
-        HttpProvider::new(&fake.url, "m", Some("k".to_string())).with_idle_budget(Duration::from_millis(150));
+    let provider = HttpProvider::new(&fake.url, "m", Some("k".to_string()))
+        .with_idle_budget(Duration::from_millis(150));
     let items = collect_all(&provider).await;
-    assert_eq!(items.len(), 2, "the delta, then the CLOSE failure: {items:?}");
+    assert_eq!(
+        items.len(),
+        2,
+        "the delta, then the CLOSE failure: {items:?}"
+    );
     assert_eq!(items[0], Ok(ProviderEvent::Delta("x".into())));
     let msg = items[1].as_ref().unwrap_err().to_string();
     assert!(
         (msg.contains("before completion") || msg.contains("dropped")) && !msg.contains("idle"),
         "the stream was alive when it dropped, not idle-stalled: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn keepalives_never_discharge_the_first_token_budget() {
+    // A gateway that queues and pings: comment lines forever (20 ms gaps,
+    // well inside a 2 s idle budget) but no text delta. The hard
+    // first-token deadline must kill the attempt at 60 ms — while the
+    // stream is still visibly alive — with exactly one request (a breach
+    // is not a retryable status, D6).
+    let fake = common::spawn(vec![Plan::Sse {
+        events: std::iter::repeat_n(": ping".to_string(), 20).collect(),
+        end: End::Stall,
+        gap_ms: 20,
+    }]);
+    let provider = HttpProvider::new(&fake.url, "m", Some("k".to_string()))
+        .with_first_token_budget(Duration::from_millis(60))
+        .with_idle_budget(Duration::from_secs(2));
+    let items = collect_all(&provider).await;
+    assert_eq!(items.len(), 1, "terminal Err, no deltas: {items:?}");
+    let msg = items[0].as_ref().unwrap_err().to_string();
+    assert!(
+        msg.contains("first-token") && !msg.contains("idle"),
+        "keepalives may not push the turn past the first-token budget: {msg}"
+    );
+    assert_eq!(
+        fake.requests.load(Ordering::SeqCst),
+        1,
+        "a budget breach never re-requests"
+    );
+}
+
+#[tokio::test]
+async fn an_unanswered_connection_fails_on_the_first_token_budget() {
+    // The header-less stall: the server accepts the connection and answers
+    // with NOTHING. The watchdog is armed at send, so the attempt dies at
+    // the budget instead of hanging the turn (and the busy slot) forever.
+    let fake = common::spawn(vec![Plan::Silence]);
+    let provider = HttpProvider::new(&fake.url, "m", Some("k".to_string()))
+        .with_first_token_budget(Duration::from_millis(50));
+    let items = collect_all(&provider).await;
+    assert_eq!(items.len(), 1, "terminal Err, nothing before it: {items:?}");
+    let msg = items[0].as_ref().unwrap_err().to_string();
+    assert!(msg.contains("first-token"), "{msg}");
+    assert_eq!(
+        fake.requests.load(Ordering::SeqCst),
+        1,
+        "a budget breach never re-requests"
     );
 }
 
@@ -129,16 +194,32 @@ async fn a_stalled_failed_turn_holds_the_slot_then_releases_it() {
     // submission lands. If the stall could leak the slot, the second POST
     // would 409 forever.
     let dir = TempDir::new().unwrap();
-    let store = Arc::new(BlockStore::open(&db_settings(&dir.path().join("t.db"))).await.unwrap());
+    let store = Arc::new(
+        BlockStore::open(&db_settings(&dir.path().join("t.db")))
+            .await
+            .unwrap(),
+    );
     // Request 1: one delta then silence (idle-out). Request 2: a complete
     // stream so the follow-up turn finishes clean.
     let fake = common::spawn(vec![
-        Plan::Sse { events: vec![delta("x")], end: End::Stall, gap_ms: 0 },
-        Plan::Sse { events: vec![delta("ok")], end: End::Done, gap_ms: 0 },
+        Plan::Sse {
+            events: vec![delta("x")],
+            end: End::Stall,
+            gap_ms: 0,
+        },
+        Plan::Sse {
+            events: vec![delta("ok")],
+            end: End::Done,
+            gap_ms: 0,
+        },
     ]);
-    let provider =
-        HttpProvider::new(&fake.url, "m", Some("k".to_string())).with_idle_budget(Duration::from_millis(100));
-    let state = Arc::new(AppState::open(store.clone(), Arc::new(provider)).await.unwrap());
+    let provider = HttpProvider::new(&fake.url, "m", Some("k".to_string()))
+        .with_idle_budget(Duration::from_millis(100));
+    let state = Arc::new(
+        AppState::open(store.clone(), Arc::new(provider))
+            .await
+            .unwrap(),
+    );
 
     let res = post_turn(&state, r#"{"text":"one"}"#).await;
     assert_eq!(res.status(), StatusCode::ACCEPTED);
@@ -151,10 +232,17 @@ async fn a_stalled_failed_turn_holds_the_slot_then_releases_it() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(!state.turn_in_flight(), "the stalled failure released the slot");
+    assert!(
+        !state.turn_in_flight(),
+        "the stalled failure released the slot"
+    );
 
     let res = post_turn(&state, r#"{"text":"two"}"#).await;
-    assert_eq!(res.status(), StatusCode::ACCEPTED, "slot usable after the stall");
+    assert_eq!(
+        res.status(),
+        StatusCode::ACCEPTED,
+        "slot usable after the stall"
+    );
     for _ in 0..100 {
         if !state.turn_in_flight() {
             break;

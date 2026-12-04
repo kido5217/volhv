@@ -19,6 +19,8 @@ nix develop          # or: direnv allow (needs nix-direnv host-side)
 ## Running the skeleton
 
 ```sh
+# One-time: copy volhv.example.toml to volhv.toml and set a real [llm]
+# key — submissions 503 without one.
 cargo run -p server -- serve    # API + WS on 127.0.0.1:8765, API only
 
 # …or serve the page from the same origin. Subshell keeps this shell at
