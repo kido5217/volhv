@@ -53,6 +53,15 @@ pub enum Plan {
     /// response headers: starves the request itself (the send never
     /// resolves without a watchdog armed at send time).
     Silence,
+    /// 200 SSE whose ONE event is written in two wire writes split at
+    /// `split_at` bytes of the event payload (a mid-`data:`-line TCP
+    /// fragment, `gap_ms` apart), then the sentinel and trailer: the
+    /// receiver must reassemble the line exactly.
+    SseFragmented {
+        event: String,
+        split_at: usize,
+        gap_ms: u64,
+    },
 }
 
 pub struct Fake {
@@ -115,6 +124,37 @@ async fn serve(listener: TcpListener, counter: Arc<AtomicUsize>, plans: Vec<Plan
                     )
                     .await;
                 parked.push(sock);
+            }
+            Plan::SseFragmented {
+                event,
+                split_at,
+                gap_ms,
+            } => {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                          transfer-encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                // One event, TWO HTTP chunks: the chunk boundary lands
+                // mid-`data:`-line (mid-JSON) — the case a whole-event
+                // writer can never produce and the reassembly buffer
+                // must survive.
+                let payload = format!("data: {event}\n\n");
+                let at = split_at.min(payload.len());
+                let _ = sock.write_all(format!("{at:x}\r\n").as_bytes()).await;
+                let _ = sock.write_all(&payload.as_bytes()[..at]).await;
+                let _ = sock.write_all(b"\r\n").await;
+                if gap_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(gap_ms)).await;
+                }
+                let rest = payload.len() - at;
+                let _ = sock.write_all(format!("{rest:x}\r\n").as_bytes()).await;
+                let _ = sock.write_all(&payload.as_bytes()[at..]).await;
+                let _ = sock.write_all(b"\r\n").await;
+                write_chunk(&mut sock, "data: [DONE]").await;
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+                drop(sock);
             }
             Plan::Sse {
                 events,

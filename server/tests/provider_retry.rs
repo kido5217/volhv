@@ -178,3 +178,41 @@ async fn connection_refused_fails_within_the_same_bound() {
     let msg = collect_err(&provider).await;
     assert!(msg.contains("unreachable"), "{msg}");
 }
+
+#[tokio::test]
+async fn a_non_seconds_retry_after_counts_as_absent() {
+    // The spec's carve-out, pinned: an HTTP-date Retry-After must read as
+    // ABSENT, not be parsed. A past date distinguishes the readings
+    // cheaply — honoring it still means parsing the calendar date, and
+    // any wait at all lands in the second branch.
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        )
+        .up_to_n_times(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ok_sse())
+        .mount(&srv)
+        .await;
+    let t0 = Instant::now();
+    let items = fast_backoff(&srv.uri())
+        .generate("x")
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(items.first(), Some(Ok(ProviderEvent::Delta(_)))),
+        "the retry succeeds on the date form: {items:?}"
+    );
+    assert_eq!(srv.received_requests().await.unwrap().len(), 2);
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "the date form must not be parsed and obeyed: {:?}",
+        t0.elapsed()
+    );
+}

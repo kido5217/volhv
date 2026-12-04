@@ -65,6 +65,10 @@ Before any text delta of a turn has been surfaced, a failed attempt SHALL be ret
 - **WHEN** an attempt is rejected with a rate-limit status carrying a retry delay
 - **THEN** the request is repeated no sooner than that delay and, if the retry succeeds, the turn proceeds
 
+#### Scenario: Non-seconds retry delay counts as absent
+- **WHEN** the rate-limit response carries a retry delay that is not a plain number of seconds
+- **THEN** the retry waits on the ordinary bounded backoff instead
+
 #### Scenario: Unreachable endpoint retries then fails
 - **WHEN** the endpoint cannot be connected to — refused, or not established within the connect budget — on every allowed attempt
 - **THEN** the request is retried within the bounded count and the turn then reports failure

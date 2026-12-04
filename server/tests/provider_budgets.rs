@@ -258,3 +258,30 @@ async fn a_stalled_failed_turn_holds_the_slot_then_releases_it() {
         .count();
     assert_eq!(responses, 1, "the stalled turn left no response row");
 }
+
+#[tokio::test]
+async fn a_data_line_split_mid_json_reassembles_exactly() {
+    // The one covenant prong no whole-event writer can exercise: the TCP
+    // wire splits a `data:` line mid-JSON. The reassembly buffer must
+    // join the fragments into exactly the scripted delta — one event,
+    // clean sentinel close, no phantom second event, no truncation.
+    let fake = common::spawn(vec![Plan::SseFragmented {
+        event: delta("reassembled whole"),
+        split_at: "data: ".len() + 7, // mid-JSON, inside the content field
+        gap_ms: 30,
+    }]);
+    let provider = HttpProvider::new(&fake.url, "m", Some("k".to_string()));
+    let items = collect_all(&provider).await;
+    assert_eq!(
+        items,
+        vec![
+            Ok(ProviderEvent::Delta("reassembled whole".into())),
+            Ok(ProviderEvent::Done(server::provider::CompletionMeta {
+                usage: None,
+                finish_reason: None,
+            })),
+        ],
+        "the split line must read as exactly one scripted event"
+    );
+    assert_eq!(fake.requests.load(Ordering::SeqCst), 1);
+}

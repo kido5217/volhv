@@ -40,11 +40,16 @@ async fn spawn_server_with(
     // accepts connections from its new owner. So: re-draw a port each
     // attempt, and readiness = the CHILD IS STILL ALIVE *and* the port
     // answers a real WS handshake (a bind collision kills the child
-    // within its boot, so alive-and-accepting identifies our server).
+    // within its boot, so alive-and-handshaking means a NON-VOLHV
+    // stranger cannot be the answerer; a concurrent volhv could pass,
+    // but the text-asserting tests dial their own fake and would fail
+    // loudly against a stranger's empty state).
     for attempt in 0..5 {
         let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap();
         drop(probe);
+        // llm_key values are test constants written verbatim: a key with
+        // `"` or `\` would corrupt the TOML; none ever supplied by callers.
         std::fs::write(
             &config,
             format!(
@@ -108,10 +113,11 @@ enum ProbeOutcome {
     Timeout,
 }
 
-/// Identity-checked readiness: a full hello handshake answered with an
+/// Protocol-checked readiness: a full hello handshake answered with an
 /// update frame. A port's previous owner answering TCP is not readiness;
-/// only our sync protocol completing is. The probe peer is then dropped —
-/// the server tears the join down on socket close.
+/// only our sync protocol completing is (any volhv answers it — see the
+/// helper's comment for the stranger analysis). The probe peer is then
+/// dropped — the server tears the join down on socket close.
 async fn ws_ready(addr: SocketAddr) -> Ready {
     let probe = async {
         let (mut ws, _) = match connect_async(format!("ws://{addr}/ws")).await {
