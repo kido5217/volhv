@@ -253,10 +253,11 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
     };
 
     // Empty, whitespace-only, or absent => absent; only a real string
-    // creates a Secret. Trimming is the resolver's normalization (same
-    // checked==stored discipline as the url grammar): "   " is operator
-    // silence, not a credential, and passing it through would produce a
-    // silent 401 per turn instead of the 503 key gate.
+    // creates a Secret. Surrounding whitespace is trimmed: a pasted
+    // key's padding is a typo, not part of the secret, and untrimmed
+    // "   " would pass the key gate and 401 every turn silently. (The
+    // url grammar fails loudly on whitespace instead — there padding
+    // signals a corrupted identifier, while a key is opaque.)
     let key = match llm.key.as_ref().map(value_as_string) {
         Some(Err(_)) => {
             violations.push(format!("{display}: llm.key: expected a string"));

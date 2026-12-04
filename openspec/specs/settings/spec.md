@@ -43,6 +43,10 @@ Resolved settings SHALL include an LLM section with `url` and `model_id`, each c
 - **WHEN** the config file gives `key = ""`
 - **THEN** resolution succeeds and the key is recorded as absent
 
+#### Scenario: Whitespace-only key means absent
+- **WHEN** the config file gives `key = "   "`
+- **THEN** resolution succeeds and the key is recorded as absent, and a key with surrounding whitespace resolves with the padding trimmed
+
 ### Requirement: Fail-fast validation
 At resolution time the server SHALL reject a `url` that is not an absolute http/https URL (empty fails), carries userinfo, carries a query or fragment, or contains raw or escaped whitespace or control characters before parsing — per the scenarios below. It SHALL reject config keys the schema does not define, naming each — nested keys by dotted path (e.g. `log.kepp`). Validation SHALL fail startup listing every violated rule at once, without printing secret values.
 
