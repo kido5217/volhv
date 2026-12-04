@@ -34,32 +34,121 @@ async fn spawn_server_with(
 ) -> (SocketAddr, tokio::process::Child) {
     let db = dir.path().join("sig.db");
     let config = dir.path().join("volhv.toml");
-    // Grab a free port, release it, and hand it to the child via config.
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
-    std::fs::write(
-        &config,
-        format!(
-            "[llm]\nurl = \"{llm_url}\"\nmodel_id = \"m\"\nkey = \"{llm_key}\"\n\n[database]\nurl = \"sqlite://{}\"\n\n[server]\nlisten = \"{}\"\n",
-            db.display(),
-            addr,
-        ),
-    )
-    .unwrap();
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_volhv"))
-        .args(["--config", config.to_str().unwrap(), "serve"])
-        .kill_on_drop(true)
-        .spawn()
+    // A free port is a CLAIM, not a reservation: between probe-release
+    // and the child's bind, any other process's ephemeral bind can steal
+    // it — then the child dies on AddressInUse while the port still
+    // accepts connections from its new owner. So: re-draw a port each
+    // attempt, and readiness = the CHILD IS STILL ALIVE *and* the port
+    // answers a real WS handshake (a bind collision kills the child
+    // within its boot, so alive-and-accepting identifies our server).
+    for attempt in 0..5 {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        std::fs::write(
+            &config,
+            format!(
+                "[llm]\nurl = \"{llm_url}\"\nmodel_id = \"m\"\nkey = \"{llm_key}\"\n\n[database]\nurl = \"sqlite://{}\"\n\n[server]\nlisten = \"{}\"\n",
+                db.display(),
+                addr,
+            ),
+        )
         .unwrap();
-    // Wait for the port to accept before any client touches it.
-    for _ in 0..100 {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            return (addr, child);
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_volhv"))
+            .args(["--config", config.to_str().unwrap(), "serve"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut died = None;
+        for _ in 0..100 {
+            if let Some(status) = child.try_wait().unwrap() {
+                died = Some(status);
+                break;
+            }
+            match ws_ready(addr).await {
+                Ready::Yes => return (addr, child),
+                Ready::No(r) => {
+                    if attempt == 4 {
+                        eprintln!("[helper] probe {addr} -> {r:?}");
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Port stolen (child died on bind) or never answered: reap and
+        // re-draw. Only a persistent failure reaches the panic.
+        let _ = child.kill().await;
+        let why = match died {
+            Some(s) => format!("child exited {s} (port {addr} likely stolen)"),
+            None => format!("no accept from {addr}"),
+        };
+        if attempt == 4 {
+            panic!("server never took its port {addr}: {why}");
+        }
     }
-    panic!("server did not bind {addr}");
+    unreachable!()
+}
+
+/// What a readiness probe saw, for the failure witness.
+#[derive(Debug)]
+enum Ready {
+    Yes,
+    No(ProbeOutcome),
+}
+
+#[derive(Debug)]
+enum ProbeOutcome {
+    Update,
+    // Detail rides the Debug output only when a probe actually fails;
+    // variants carry no payload because the green path never reads one.
+    Connect,
+    Send,
+    NoFrame,
+    Frame,
+    Timeout,
+}
+
+/// Identity-checked readiness: a full hello handshake answered with an
+/// update frame. A port's previous owner answering TCP is not readiness;
+/// only our sync protocol completing is. The probe peer is then dropped —
+/// the server tears the join down on socket close.
+async fn ws_ready(addr: SocketAddr) -> Ready {
+    let probe = async {
+        let (mut ws, _) = match connect_async(format!("ws://{addr}/ws")).await {
+            Ok(v) => v,
+            Err(_) => return ProbeOutcome::Connect,
+        };
+        // A REAL replica's hello: an empty LoroDoc's encoded state vector.
+        // The zero-byte encoding is "undecodable state vector" to the
+        // server — only the doc-minted bytes (a single 0x00 map-count)
+        // parse, exactly as join_peer sends them.
+        let doc = loro::LoroDoc::new();
+        let vv = doc
+            .frontiers_to_vv(&doc.state_frontiers())
+            .unwrap_or_default();
+        if ws
+            .send(Message::Binary(
+                hello_frame(loro::LORO_VERSION, &vv.encode()).into(),
+            ))
+            .await
+            .is_err()
+        {
+            return ProbeOutcome::Send;
+        }
+        match ws.next().await {
+            None => ProbeOutcome::NoFrame,
+            Some(Err(_)) => ProbeOutcome::Frame,
+            Some(Ok(Message::Binary(b))) if b.first() == Some(&server::sync::TAG_UPDATE) => {
+                ProbeOutcome::Update
+            }
+            Some(Ok(_)) => ProbeOutcome::Frame,
+        }
+    };
+    match tokio::time::timeout(Duration::from_millis(500), probe).await {
+        Ok(ProbeOutcome::Update) => Ready::Yes,
+        Ok(o) => Ready::No(o),
+        Err(_) => Ready::No(ProbeOutcome::Timeout),
+    }
 }
 
 fn hello_frame(version: &str, vv: &[u8]) -> Vec<u8> {
