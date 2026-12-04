@@ -182,15 +182,17 @@ async fn connection_refused_fails_within_the_same_bound() {
 #[tokio::test]
 async fn a_non_seconds_retry_after_counts_as_absent() {
     // The spec's carve-out, pinned: an HTTP-date Retry-After must read as
-    // ABSENT, not be parsed. A past date distinguishes the readings
-    // cheaply — honoring it still means parsing the calendar date, and
-    // any wait at all lands in the second branch.
+    // ABSENT, not be parsed. A DISTANT-FUTURE date is the strict witness:
+    // an implementation that parses and obeys it — even capped at the
+    // retry-after ceiling — waits far past the bound below, while the
+    // absent-reading retries on the ~10ms backoff. A past date would pass
+    // under both readings (round-4 review).
     let srv = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(
             ResponseTemplate::new(429)
-                .insert_header("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"),
+                .insert_header("retry-after", "Sun, 24 Oct 2100 07:28:00 GMT"),
         )
         .up_to_n_times(1)
         .mount(&srv)
@@ -212,7 +214,8 @@ async fn a_non_seconds_retry_after_counts_as_absent() {
     assert_eq!(srv.received_requests().await.unwrap().len(), 2);
     assert!(
         t0.elapsed() < Duration::from_secs(5),
-        "the date form must not be parsed and obeyed: {:?}",
+        "the date form must not be parsed and obeyed (even a capped wait \
+         to the far-future date exceeds this bound): {:?}",
         t0.elapsed()
     );
 }

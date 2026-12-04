@@ -142,8 +142,9 @@ async fn serve(listener: TcpListener, counter: Arc<AtomicUsize>, plans: Vec<Plan
                 // must survive.
                 let payload = format!("data: {event}\n\n");
                 assert!(
-                    split_at < payload.len(),
-                    "SseFragmented must split INSIDE the payload: split_at {split_at}, len {}",
+                    split_at > 0 && split_at < payload.len(),
+                    "SseFragmented must split INSIDE the payload (0 would \
+                     emit the chunked terminator): split_at {split_at}, len {}",
                     payload.len()
                 );
                 let at = split_at;
