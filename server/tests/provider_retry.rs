@@ -219,3 +219,37 @@ async fn a_non_seconds_retry_after_counts_as_absent() {
         t0.elapsed()
     );
 }
+
+#[tokio::test]
+async fn the_retry_wait_is_not_charged_to_the_first_delta_budget() {
+    // Spec clause ("Stalled streams fail within bounded time"): the
+    // first-delta budget is not charged for time spent waiting BETWEEN
+    // attempts. A 429 obeys a 1 s Retry-After while the per-attempt
+    // first-token budget is 300 ms: a global deadline armed at the
+    // first send would kill the turn in the wait; the per-attempt arm
+    // completes the second attempt normally.
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+        .up_to_n_times(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ok_sse())
+        .mount(&srv)
+        .await;
+    let provider = HttpProvider::new(srv.uri(), "gpt-test", Some("sk-test".to_string()))
+        .with_first_token_budget(Duration::from_millis(300))
+        .with_idle_budget(Duration::from_millis(300));
+    let items = provider.generate("x").collect::<Vec<_>>().await;
+    assert_eq!(
+        items.len(),
+        2,
+        "delta then Done — never the budget Err: {items:?}"
+    );
+    assert!(matches!(items[0], Ok(ProviderEvent::Delta(_))));
+    assert!(matches!(items[1], Ok(ProviderEvent::Done(_))));
+    assert_eq!(srv.received_requests().await.unwrap().len(), 2);
+}

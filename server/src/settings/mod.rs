@@ -252,13 +252,20 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
         None => DEFAULT_MODEL_ID.to_string(),
     };
 
-    // Empty or absent => absent; only a non-empty string creates a Secret.
+    // Empty, whitespace-only, or absent => absent; only a real string
+    // creates a Secret. Trimming is the resolver's normalization (same
+    // checked==stored discipline as the url grammar): "   " is operator
+    // silence, not a credential, and passing it through would produce a
+    // silent 401 per turn instead of the 503 key gate.
     let key = match llm.key.as_ref().map(value_as_string) {
         Some(Err(_)) => {
             violations.push(format!("{display}: llm.key: expected a string"));
             None
         }
-        Some(Ok(s)) => (!s.is_empty()).then(|| Secret::new(s)),
+        Some(Ok(s)) => {
+            let s = s.trim().to_string();
+            (!s.is_empty()).then(|| Secret::new(s))
+        }
         None => None,
     };
 
@@ -910,6 +917,18 @@ mod tests {
         let dir = with_config("emptykey", "[llm]\nkey = \"\"\n");
         let s = resolve_at(&dir, FileSelection::Default).unwrap();
         assert!(s.llm.key.is_none());
+    }
+
+    #[test]
+    fn whitespace_only_key_is_absent_and_padded_key_is_trimmed() {
+        // A whitespace-only key is operator silence, not a credential:
+        // untrimmed it passes the key gate and 401s every turn silently.
+        let dir = with_config("wskey", "[llm]\nkey = \"   \\t \"\n");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert!(s.llm.key.is_none());
+        let dir = with_config("padkey", "[llm]\nkey = \" sk-mid-padded \"\n");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(s.llm.key.unwrap().expose(), "sk-mid-padded");
     }
 
     #[test]

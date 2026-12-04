@@ -237,6 +237,7 @@ pub struct HttpProvider {
     url_full: String,
     model_id: String,
     key: Option<String>,
+    connect: Duration,
     client: reqwest::Client,
     budgets: Budgets,
 }
@@ -282,18 +283,24 @@ impl HttpProvider {
         budgets: Budgets,
     ) -> Self {
         let url_full = format!("{}/chat/completions", url_base.trim_end_matches('/'));
-        let client = reqwest::Client::builder()
-            .connect_timeout(connect)
-            .build()
-            .expect("static client build");
         Self {
             url_base,
             url_full,
             model_id,
             key,
-            client,
+            connect,
+            client: Self::client_for(connect),
             budgets,
         }
+    }
+
+    /// The one place the HTTP client is built, so every setter that
+    /// touches connect keeps the same construction.
+    fn client_for(connect: Duration) -> reqwest::Client {
+        reqwest::Client::builder()
+            .connect_timeout(connect)
+            .build()
+            .expect("static client build")
     }
 
     pub fn with_first_token_budget(mut self, d: Duration) -> Self {
@@ -321,15 +328,10 @@ impl HttpProvider {
         self
     }
 
-    pub fn with_connect_timeout(self, d: Duration) -> Self {
-        Self {
-            budgets: self.budgets,
-            client: reqwest::Client::builder()
-                .connect_timeout(d)
-                .build()
-                .expect("static client build"),
-            ..self
-        }
+    pub fn with_connect_timeout(mut self, d: Duration) -> Self {
+        self.connect = d;
+        self.client = Self::client_for(d);
+        self
     }
 }
 
