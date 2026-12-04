@@ -480,6 +480,13 @@ impl Sse {
             }
             start = end + 1;
             self.consume_line(&line);
+            if self.terminal {
+                // A breach (or [DONE]) mid-chunk: stop parsing the rest
+                // of the read; every later line would only append to a
+                // dead accumulator (CodeRabbit round 3).
+                self.buf.clear();
+                return;
+            }
         }
         self.buf.drain(..start);
         if !self.terminal && self.buf.len() > MAX_LINE_BYTES {
@@ -500,8 +507,11 @@ impl Sse {
             }
             self.dispatch(); // standalone keepalive: an event with no data
         } else if let Some(payload) = line.strip_prefix("data:") {
+            if self.terminal {
+                return; // stream over: the accumulator is dead, feed nothing into it
+            }
             let piece = payload.strip_prefix(' ').unwrap_or(payload);
-            if !self.terminal {
+            {
                 // Charge per-line overhead, not just payload bytes:
                 // empty `data:` lines would otherwise add Vec entries
                 // (memory) against a counter that never moves.
@@ -826,4 +836,50 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map(Duration::from_secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream::StreamExt as _;
+
+    fn fresh_sse() -> Sse {
+        let now = Instant::now();
+        Sse {
+            body: futures_util::stream::empty::<Result<Bytes, reqwest::Error>>().boxed(),
+            buf: Vec::new(),
+            data: Vec::new(),
+            data_bytes: 0,
+            queue: VecDeque::new(),
+            terminal: false,
+            usage: None,
+            finish: None,
+            awaiting_first: true,
+            deadline: now + Duration::from_secs(60),
+            first_deadline: now + Duration::from_secs(60),
+            idle_budget: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn a_breach_midchunk_stops_the_feed_before_later_data_lines() {
+        // Parser-level witness (CodeRabbit round 3): the event-bound
+        // breach and 50k further data lines arrive in ONE feed call;
+        // after terminal, no further line may touch the accumulator
+        // and the unread tail of the chunk is discarded.
+        let mut s = fresh_sse();
+        let breach = "data: \n".repeat(200_000);
+        let after = "data: {\"choices\":[]}\n".repeat(50_000);
+        let mut chunk = breach.into_bytes();
+        chunk.extend_from_slice(after.as_bytes());
+        s.feed(Bytes::from(chunk));
+        assert!(s.terminal);
+        assert_eq!(s.queue.len(), 1, "exactly the terminal Err from the breach");
+        assert!(
+            s.data.is_empty(),
+            "no post-terminal line entered the accumulator: {} entries",
+            s.data.len()
+        );
+        assert_eq!(s.buf.len(), 0, "the unread tail is discarded, not parsed");
+    }
 }
