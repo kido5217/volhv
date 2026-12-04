@@ -1,5 +1,8 @@
 //! Live smoke test (llm-turn 6.1): ONE real turn against the resolved
-//! `[llm]` endpoint — `cargo test -p server -- --ignored`.
+//! `[llm]` endpoint — `cargo test -p server -- --ignored --show-output`
+//! (`--show-output` so the skip marker and the dialect record are
+//! visible: cargo hides stdout of PASSING tests by default, and a
+//! green run with no output would not say whether a turn actually ran).
 //!
 //! Supply channel is the file layer ONLY: cargo pins an integration
 //! test's working directory to `server/` no matter where it was invoked,
@@ -30,7 +33,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
-#[ignore = "drives one real, billable turn: run with `cargo test -p server -- --ignored`"]
+#[ignore = "drives one real, billable turn: run with `cargo test -p server -- --ignored --show-output`"]
 async fn live_smoke_one_turn_against_resolved_endpoint() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

@@ -95,13 +95,17 @@ async fn idle_budget_fails_after_the_last_event_with_deltas_preserved() {
 
 #[tokio::test]
 async fn keepalive_comments_reset_the_idle_clock() {
-    // Events (a delta, then two keepalives at 60 ms gaps) hold an 150 ms
-    // idle budget open: the stream lives through all three event gaps —
-    // longer than one idle window — and dies on the connection close,
-    // not on the idle clock. Keepalives deliver no deltas of their own.
+    // Events (a delta, then keepalives at 60 ms gaps) hold a 150 ms idle
+    // budget open: four pings span 240 ms after the delta — total stream
+    // life well beyond one idle window, so a parser that fails to refresh
+    // the idle clock on keepalives dies at ~150 ms with an "idle" error
+    // BEFORE the close at ~240 ms. Each gap alone stays under the budget.
+    // Keepalives deliver no deltas of their own.
     let fake = common::spawn(vec![Plan::Sse {
         events: vec![
             delta("x").to_string(),
+            ": ping".to_string(),
+            ": ping".to_string(),
             ": ping".to_string(),
             ": ping".to_string(),
         ],

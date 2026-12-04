@@ -366,3 +366,77 @@ async fn bytes_after_the_sentinel_are_ignored() {
         "clean sentinel close completes: {items:?}"
     );
 }
+
+#[tokio::test]
+async fn an_undecodable_data_payload_is_terminal_never_skipped() {
+    // D3's tolerance is about FIELDS, not whole payloads: a data line
+    // that is neither [DONE] nor a decodable chunk — here an error
+    // payload shaped `{"error":..,"choices":null}`, which fails the
+    // chunk schema — must kill the stream. Dropping it and letting the
+    // later [DONE] complete would COMMIT TRUNCATED TEXT as a success.
+    let srv = MockServer::start().await;
+    let body = format!(
+        "data: {}\n\ndata: {{\"error\":{{\"message\":\"gpu died\"}},\"choices\":null}}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        delta("kept"),
+        delta("never")
+    );
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&srv)
+        .await;
+    let items = collect(&provider_for(&srv.uri()), "x").await;
+    assert_eq!(
+        items.len(),
+        2,
+        "the delta, then the terminal Err: {items:?}"
+    );
+    assert_eq!(items[0], Ok(ProviderEvent::Delta("kept".into())));
+    let msg = items[1].as_ref().unwrap_err().to_string();
+    assert!(msg.contains("undecodable"), "{msg}");
+}
+
+#[tokio::test]
+async fn an_unterminated_line_past_the_bound_fails_the_stream() {
+    // The idle clock fires only between dispatched events, so bytes
+    // without ANY newline grow the line buffer inside one budget. Past
+    // the bound it is a terminal failure, not an ever-growing Vec.
+    let srv = MockServer::start().await;
+    let body = format!("data: {}", "a".repeat(1 << 20));
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&srv)
+        .await;
+    let items = collect(&provider_for(&srv.uri()), "x").await;
+    assert_eq!(items.len(), 1, "one terminal Err: {items:?}");
+    let msg = items[0].as_ref().unwrap_err().to_string();
+    assert!(msg.contains("line exceeded"), "{msg}");
+}
+
+#[tokio::test]
+async fn data_lines_piling_past_the_event_bound_fail_the_stream() {
+    // The line bound alone is not enough: terminated `data:` lines
+    // without a blank delimiter accumulate into ONE event. Bound that
+    // too, or keep-alive-shaped lines cap-bypass the whole guard.
+    let srv = MockServer::start().await;
+    let body = "data: {\"x\":1}\n".repeat(700_000); // 4.9 MB of payload, no dispatch
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&srv)
+        .await;
+    let items = collect(&provider_for(&srv.uri()), "x").await;
+    assert_eq!(items.len(), 1, "one terminal Err: {items:?}");
+    let msg = items[0].as_ref().unwrap_err().to_string();
+    assert!(msg.contains("event exceeded"), "{msg}");
+}

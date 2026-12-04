@@ -377,6 +377,16 @@ impl Provider for HttpProvider {
     }
 }
 
+/// Cap on the one-line echo of a payload in an error message: the size
+/// bounds cap the stream, the preview caps the log line.
+fn preview(s: &str) -> String {
+    let mut out: String = s.chars().take(200).collect();
+    if out.len() < s.len() {
+        out.push('…');
+    }
+    out
+}
+
 /// The stream's whole state between polls: the machine IS the seam.
 enum Phase {
     /// Issue the next attempt (request built and sent inside `step`).
@@ -389,6 +399,15 @@ enum Phase {
     Done,
 }
 
+/// Ceilings on hostile or broken upstream bytes. The idle clock fires
+/// only between DISPATCHED events, so a stream of data without newlines
+/// (the line buffer) or of `data:` lines without a blank delimiter (the
+/// event accumulator) grows memory unbounded inside one budget. Real
+/// `data:` lines are kilobytes and one chunk is one event; these caps
+/// bound memory, never the protocol.
+const MAX_LINE_BYTES: usize = 1 << 20; // unterminated single line
+const MAX_EVENT_BYTES: usize = 4 << 20; // accumulated data lines of one event
+
 /// Per-attempt SSE reader state: byte buffer, event accumulator, parsed
 /// meta, and the queue of events ready to yield.
 struct Sse {
@@ -396,6 +415,8 @@ struct Sse {
     buf: Vec<u8>,
     /// Data lines of the event currently being accumulated.
     data: Vec<String>,
+    /// Total bytes in `data` (the event-size bound, O(1) per line).
+    data_bytes: usize,
     queue: VecDeque<Result<ProviderEvent, ProviderError>>,
     /// A terminal event is in `queue` (or `queue` was the terminal): stop
     /// reading the body; drain and end.
@@ -426,6 +447,15 @@ struct Machine<'a> {
 }
 
 impl Sse {
+    /// One terminal Err for a size-bound breach; the terminal flag keeps
+    /// it the ONLY queued error (the machine ends at the first terminal).
+    fn fail_size(&mut self, what: &str, max: usize) {
+        self.terminal = true;
+        self.queue.push_back(Err(ProviderError::Other(format!(
+            "provider stream {what} exceeded the {max}-byte bound"
+        ))));
+    }
+
     fn feed(&mut self, bytes: Bytes) {
         self.buf.extend_from_slice(&bytes);
         let mut start = 0usize;
@@ -439,6 +469,9 @@ impl Sse {
             self.consume_line(&line);
         }
         self.buf.drain(..start);
+        if !self.terminal && self.buf.len() > MAX_LINE_BYTES {
+            self.fail_size("line", MAX_LINE_BYTES);
+        }
         // A partial event is NOT an event: the first-token/idle clocks keep
         // running unless `consume_line` dispatched one (which refreshes via
         // `dispatch`).
@@ -454,14 +487,22 @@ impl Sse {
             }
             self.dispatch(); // standalone keepalive: an event with no data
         } else if let Some(payload) = line.strip_prefix("data:") {
-            self.data
-                .push(payload.strip_prefix(' ').unwrap_or(payload).to_string());
+            let piece = payload.strip_prefix(' ').unwrap_or(payload);
+            if !self.terminal {
+                self.data_bytes += piece.len();
+                if self.data_bytes > MAX_EVENT_BYTES {
+                    self.fail_size("event", MAX_EVENT_BYTES);
+                    return;
+                }
+            }
+            self.data.push(piece.to_string());
         }
         // Other SSE fields (event:, id:, retry:) carry nothing for us.
     }
 
     fn dispatch(&mut self) {
         let data = std::mem::take(&mut self.data);
+        self.data_bytes = 0;
         // Every parsed event — a keepalive comment included — refreshes
         // the idle clock, but only a TEXT DELTA discharges the first-token
         // wait (D6): a ping-only stream must not hold the turn open past
@@ -484,11 +525,24 @@ impl Sse {
             return;
         }
         let Ok(chunk) = serde_json::from_str::<Chunk>(payload) else {
-            return; // unparseable data payload: ignored like a keepalive
+            // D3's tolerance is about FIELDS (unknown ones ignored,
+            // optionals null): a non-empty data payload that is neither
+            // [DONE] nor a decodable chunk — including an error payload
+            // shaped `{"error":..,"choices":null}` — comes from a broken
+            // upstream. Silently dropping it and letting a later [DONE]
+            // complete would COMMIT TRUNCATED TEXT (CodeRabbit #11), so
+            // it is terminal.
+            self.queue.push_back(Err(ProviderError::Other(format!(
+                "provider sent an undecodable data payload: {}",
+                preview(payload)
+            ))));
+            self.terminal = true;
+            return;
         };
         if chunk.error.is_some() {
             self.queue.push_back(Err(ProviderError::Other(format!(
-                "provider stream error: {payload}"
+                "provider stream error: {}",
+                preview(payload)
             ))));
             self.terminal = true;
             return;
@@ -619,6 +673,7 @@ impl<'a> Machine<'a> {
                                     body: resp.bytes_stream().boxed(),
                                     buf: Vec::new(),
                                     data: Vec::new(),
+                                    data_bytes: 0,
                                     queue: VecDeque::new(),
                                     terminal: false,
                                     usage: None,
