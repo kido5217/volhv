@@ -440,3 +440,46 @@ async fn data_lines_piling_past_the_event_bound_fail_the_stream() {
     let msg = items[0].as_ref().unwrap_err().to_string();
     assert!(msg.contains("event exceeded"), "{msg}");
 }
+
+#[tokio::test]
+async fn empty_data_lines_still_hit_the_event_bound() {
+    // Payload-only counting bypass: `data:` lines with no payload add
+    // Vec entries while the byte counter never moves. With per-line
+    // overhead charged, the same stream fails like any other.
+    let srv = MockServer::start().await;
+    let body = "data: \n".repeat(200_000); // 200k empty lines, no dispatch
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&srv)
+        .await;
+    let items = collect(&provider_for(&srv.uri()), "x").await;
+    assert_eq!(items.len(), 1, "one terminal Err: {items:?}");
+    let msg = items[0].as_ref().unwrap_err().to_string();
+    assert!(msg.contains("event exceeded"), "{msg}");
+}
+
+#[tokio::test]
+async fn an_oversized_line_is_caught_even_with_its_newline_in_tow() {
+    // The check must not live only on the unterminated tail: a comment
+    // line past the bound, complete in one read, is consumed and
+    // dropped by the parser and charges no accumulator at all — the
+    // in-loop line check is what catches it.
+    let srv = MockServer::start().await;
+    let body = format!(":{}\n", "c".repeat((1 << 20) + 64));
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&srv)
+        .await;
+    let items = collect(&provider_for(&srv.uri()), "x").await;
+    assert_eq!(items.len(), 1, "one terminal Err: {items:?}");
+    let msg = items[0].as_ref().unwrap_err().to_string();
+    assert!(msg.contains("line exceeded"), "{msg}");
+}

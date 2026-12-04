@@ -407,6 +407,10 @@ enum Phase {
 /// bound memory, never the protocol.
 const MAX_LINE_BYTES: usize = 1 << 20; // unterminated single line
 const MAX_EVENT_BYTES: usize = 4 << 20; // accumulated data lines of one event
+/// What one `data:` line costs the event bound beyond its payload: the
+/// Vec slot and String heap the entry occupies whether or not it is
+/// empty (payload-only counting let empty lines bypass the bound).
+const DATA_LINE_OVERHEAD: usize = 32;
 
 /// Per-attempt SSE reader state: byte buffer, event accumulator, parsed
 /// meta, and the queue of events ready to yield.
@@ -460,6 +464,15 @@ impl Sse {
         self.buf.extend_from_slice(&bytes);
         let mut start = 0usize;
         while let Some(rel) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            // A COMPLETED oversized line must fail here too: the
+            // post-loop check only sees the unterminated tail, and a
+            // huge comment/unknown line is consumed and dropped with
+            // no other accumulator to catch it (CodeRabbit round 2).
+            if !self.terminal && rel > MAX_LINE_BYTES {
+                self.buf.clear();
+                self.fail_size("line", MAX_LINE_BYTES);
+                return;
+            }
             let end = start + rel;
             let mut line = String::from_utf8_lossy(&self.buf[start..end]).into_owned();
             if line.ends_with('\r') {
@@ -489,8 +502,12 @@ impl Sse {
         } else if let Some(payload) = line.strip_prefix("data:") {
             let piece = payload.strip_prefix(' ').unwrap_or(payload);
             if !self.terminal {
-                self.data_bytes += piece.len();
+                // Charge per-line overhead, not just payload bytes:
+                // empty `data:` lines would otherwise add Vec entries
+                // (memory) against a counter that never moves.
+                self.data_bytes += piece.len() + DATA_LINE_OVERHEAD;
                 if self.data_bytes > MAX_EVENT_BYTES {
+                    self.data.clear();
                     self.fail_size("event", MAX_EVENT_BYTES);
                     return;
                 }
