@@ -335,3 +335,34 @@ async fn mid_body_drop_fails_after_delivered_deltas() {
     assert_eq!(items[0], Ok(ProviderEvent::Delta("partial".into())));
     assert!(items[1].is_err());
 }
+
+#[tokio::test]
+async fn bytes_after_the_sentinel_are_ignored() {
+    // The covenant's last prong, pinned: the terminal flag stops the
+    // stream at [DONE], so post-sentinel bytes — an echo, a second
+    // provider's trailer, garbage — reach neither the caller nor a
+    // second terminal event.
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!(
+                    "data: [DONE]\n\ndata: {}\n\ndata: not even json\n\n",
+                    delta("ghost")
+                )),
+        )
+        .mount(&srv)
+        .await;
+    let items = collect(&provider_for(&srv.uri()), "hi").await;
+    assert_eq!(
+        items.len(),
+        1,
+        "exactly the Done the sentinel mints, nothing after: {items:?}"
+    );
+    assert!(
+        matches!(items[0], Ok(ProviderEvent::Done(_))),
+        "clean sentinel close completes: {items:?}"
+    );
+}

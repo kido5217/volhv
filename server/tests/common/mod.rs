@@ -141,7 +141,12 @@ async fn serve(listener: TcpListener, counter: Arc<AtomicUsize>, plans: Vec<Plan
                 // writer can never produce and the reassembly buffer
                 // must survive.
                 let payload = format!("data: {event}\n\n");
-                let at = split_at.min(payload.len());
+                assert!(
+                    split_at < payload.len(),
+                    "SseFragmented must split INSIDE the payload: split_at {split_at}, len {}",
+                    payload.len()
+                );
+                let at = split_at;
                 let _ = sock.write_all(format!("{at:x}\r\n").as_bytes()).await;
                 let _ = sock.write_all(&payload.as_bytes()[..at]).await;
                 let _ = sock.write_all(b"\r\n").await;
