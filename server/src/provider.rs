@@ -841,7 +841,6 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::stream::StreamExt as _;
 
     fn fresh_sse() -> Sse {
         let now = Instant::now();
