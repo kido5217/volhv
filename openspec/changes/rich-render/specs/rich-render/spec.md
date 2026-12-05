@@ -1,0 +1,107 @@
+# Spec Delta
+
+## ADDED Requirements
+
+### Requirement: Registered fence languages route to renderers
+The client SHALL parse model text as GitHub-flavored Markdown and route
+every fenced code block whose language is registered to that language's
+renderer; `mermaid`, `chart` (Vega-Lite JSON), `svg`, and `dot`
+(Graphviz) SHALL be registered. Unregistered languages and unlabeled
+fences SHALL render as syntax-highlighted code. Renderer modules SHALL
+load only when their fence type first appears.
+
+#### Scenario: Diagram fence renders as graphic
+- **WHEN** a response contains a `mermaid` fence with a valid diagram
+- **THEN** the block displays the rendered diagram, not the source text
+
+#### Scenario: Unknown language stays code
+- **WHEN** a response contains a fence labeled `brainfuck`
+- **THEN** the block displays the highlighted source and no renderer
+  module for any registered language is loaded by that block
+
+### Requirement: All rendered output passes the sanitization gate
+Every artifact the pipeline produces — Markdown-generated HTML, Mermaid
+SVG, user-fenced SVG, KaTeX HTML — SHALL pass DOMPurify before entering
+the DOM, with scripts, event-handler attributes, and foreign content
+removed. Raw HTML inside model Markdown SHALL NOT render as HTML. No
+model-authored code SHALL execute anywhere in the client.
+
+#### Scenario: Script fence in markdown is inert
+- **WHEN** model output contains raw `<script>` HTML or an
+  `onerror=` attribute inside Markdown
+- **THEN** the rendered block shows no executable trace and the page
+  executes nothing
+
+#### Scenario: Malicious svg fence is neutered
+- **WHEN** an `svg` fence embeds a script element or event handler
+- **THEN** the displayed graphic omits them and the rest of the SVG
+  renders
+
+### Requirement: Text formatting arrives without extensions
+Tables and task lists from GFM SHALL render as accessible HTML tables
+with checkbox states, and `$…$` / `$$…$$` math SHALL render via KaTeX,
+for both committed and in-flight text, with no fence or user action
+required.
+
+#### Scenario: Table and math render from plain markdown
+- **WHEN** a response contains a GFM table and an inline math span
+- **THEN** the table appears with header semantics and the math appears
+  typeset, on first paint of that text
+
+### Requirement: A failed render falls back to its source
+When a registered renderer reports an error (invalid diagram, bad chart
+spec, undecodable SVG), that single block SHALL swap to a code view of
+its original fence source plus a one-line human-readable reason. Other
+blocks in the same message SHALL render normally, and no render failure
+SHALL break the page or leave a blank region.
+
+#### Scenario: Broken chart shows code and reason
+- **WHEN** a `chart` fence contains invalid Vega-Lite JSON
+- **THEN** the block shows the raw spec text with a visible
+  parse/validation reason, and a following table still renders
+
+#### Scenario: One poison block cannot sink a message
+- **WHEN** a message mixes a valid diagram, an invalid diagram, and
+  prose
+- **THEN** exactly one block shows the fallback and the rest renders
+
+### Requirement: In-flight text renders progressively with fence repair
+Streaming text SHALL render through the same pipeline as committed text.
+While a fence is unterminated it SHALL display as streaming code; on
+fence close it SHALL switch to its routed rendering. Repair exists only
+in the display path; committed payload bytes SHALL never be altered by
+it. Render refreshes SHALL be coalesced so token batches do not thrash
+the DOM, and an unchanged rendered block SHALL NOT re-run its renderer.
+
+#### Scenario: Partial fence streams as code
+- **WHEN** an ephemeral turn's text ends inside an open `mermaid` fence
+- **THEN** that block shows the partial source as code and the finished
+  blocks above it render normally
+
+#### Scenario: Commit changes nothing about display bytes
+- **WHEN** a streamed turn commits
+- **THEN** the committed block's stored bytes equal what the model sent,
+  and the transient pane's repaired display text is gone with it
+
+### Requirement: Every render asset is self-hosted and lazy
+All engine code, workers, WASM, styles, and fonts the renderers need
+SHALL be served from the application's own origin through the build;
+the built output SHALL reference no external asset host, enforced by the
+existing fail-closed dist byte-scan. First paint SHALL NOT wait on
+chart, diagram, or graphviz engines.
+
+#### Scenario: Offline LAN renders everything
+- **WHEN** the server and clients run on an isolated LAN and a response
+  mixes every registered renderer
+- **THEN** all graphics render and the dist byte-scan finds zero CDN
+  references
+
+### Requirement: Rendered classes are test-addressable
+Each rendered block SHALL expose stable test identifiers naming its
+class (`markdown`, `mermaid`, `chart`, `svg`, `dot`, `code`) and its
+state (`rendered`, `streaming`, `fallback`).
+
+#### Scenario: Fallback state is machine-visible
+- **WHEN** a chart fence fails to render
+- **THEN** the block carries the `chart` class identifier with state
+  `fallback`, discoverable without scraping text
