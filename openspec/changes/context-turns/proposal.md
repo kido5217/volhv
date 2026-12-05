@@ -26,7 +26,8 @@ useful chat UI (change 7).
   drops oldest blocks, a synthetic system message marks the omission.
   Assembled pieces are query-time artifacts, never stored.
 - A context-walk failure at turn time (DB error mid-walk, ancestry
-  cycle, payload envelope with no text) fails the turn like any other
+  cycle, a chain ending at a parent no block commits, payload envelope
+  with no text) fails the turn like any other
   pre-stream provider failure:
   code-3 notification, no response block; the committed prompt stays.
 - The `llm-provider` dialect requirement is MODIFIED (its "Calls are

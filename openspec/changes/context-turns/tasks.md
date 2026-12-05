@@ -73,7 +73,9 @@
       `SharedProvider` so the recording stays reachable); a turn whose
       walk fails (wrong-shape payload fixture appended via the store)
       yields code-3 with no response block, ephemeral presence cleared,
-      and the prompt orphan readable.
+      and the prompt orphan readable — and the provider recording stays
+      `None` for the failed turn (pins the scenario's "the provider is
+      never called" clause, not just its commit shape).
 
 ## 4. Wire-shape witness
 

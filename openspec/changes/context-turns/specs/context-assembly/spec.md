@@ -78,7 +78,6 @@ block is committed. The already-committed prompt block SHALL remain
   block, failure notification — and the block is not silently omitted
 
 #### Scenario: Dangling parent fails the turn
-
 - **WHEN** the walked chain ends at a block whose `parent_id` names no
   committed block — a shape plantable only out of band, since the walk
   itself stops there without error
