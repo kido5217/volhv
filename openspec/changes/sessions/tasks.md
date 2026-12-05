@@ -17,8 +17,9 @@
       constant in `doc.rs`; canonical entry shape validators (required
       fields + types, `deleted` absent-or-true, entry ≤ 64 KiB, unknown
       fields ignored; `tip` null-or-existing-block via `store.get`;
-      project path: component-wise containment (no `.`/`..`,
-      strict-descendant only), uniqueness among live projects on
+      project path: component-wise containment (no `.`/`..`, exact-
+      match-or-true-descendant — not string-prefix), uniqueness among
+      live projects on
       normalized paths enforced on every write leaving a project live
       (create, re-point, undelete), no fs access); lane bounds (frame
       ≤ 1 MiB checked before the fork, per-connection token bucket).
@@ -58,7 +59,8 @@
       exist on disk ACCEPTED; dangling project ref and absurd-but-
       well-shaped title/name/tombstone values accepted and relayed
       verbatim; undelete into a since-claimed folder → err-4 (path
-      `/a/b` equals `/a/b/`); opinion frame while recovery-required →
+      `/a/b` equals `/a/b/`); path EXACTLY equal to a declared root
+      accepted; opinion frame while recovery-required →
       severed (a benign duplicate frame during recovery also severs —
       recovery precedes inertness), nothing persisted; unknown extra
       field relayed verbatim; restart → fresh joiner's catch-up carries
@@ -138,4 +140,7 @@
       settings*,store/mod,context}`, `server/tests/*`, `web/{src,test}/*`,
       migrations untouched, and this change directory; realtime-sync
       requirement text replaced at archive (REMOVED + ADDED delta), not
-      edited in place now.
+      edited in place now — and at that archive step, update the live
+      realtime-sync Purpose line's "read-only replicas" wording (delta
+      format carries no Purpose op; leaving it would contradict the
+      lane).
