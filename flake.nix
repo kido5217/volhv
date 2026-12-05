@@ -42,8 +42,7 @@
               pkgs.sqlite
 
               # frontend tooling: web/ pnpm workspace (chat-first React
-              # shell planned, PLAN.md change 7; engines: ^22.22.3 ||
-              # ^24.15.0 || >=26)
+              # shell planned, PLAN.md change 7)
               pkgs.nodejs # 24.x
               pkgs.pnpm
               pkgs.bun

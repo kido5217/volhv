@@ -84,25 +84,25 @@ the render registry (change 6), the web shell (change 7).
 
 ```
  settings+logging > (1) store > (2) skeleton > (3) llm-turn   [done]
-                                          |
+                                                          |
    (4) context-turns ..... ancestors walk assembles context;
                            messages-list provider trait; tip contract
-                                          |
+                                                          |
    (5) sessions ........... projects+sessions entities, split, roots
                            + disposable stub-page inspector
-                                          |
+                                                          |
    (6) rich-render ....... render registry on the vanilla page;
                            survives into the shell unchanged
-                                          |
+                                                          |
    (7) web-shell ......... React 3-column shell; tree column replaces
                            the inspector; chat via the registry
-                                          |
+                                                          |
    (8) fragments ......... content-as-reference; fragment tree beside
                            the doc tree
-                                          |
+                                                          |
    (9) fs-plane .......... .streams/ mirror; files/ tools on the
                            project anchor
-                                          |
+                                                          |
   (10) compaction ........ additive summaries; tip stays authoritative
 ```
 
@@ -145,8 +145,9 @@ context assembly (now change 4 — the load-bearing server gap), the shell
 
 - SQLite is the append-only content log (prompt, response, provenance,
   usage, timing). Loro holds only mutable opinions — order, project/
-  session entities, tips, viewport. No active-form pointer: the tree
-  encodes which form is active. The immutability boundary is the
+  session entities, tips. Pane width/collapse state is per-tab
+  localStorage, not Loro. No active-form pointer: the tree encodes
+  which form is active. The immutability boundary is the
   Loro/SQLite line.
 - Block tree lives in SQLite parent edges; every block has exactly one
   path to root. Never an LoroTree, never a Loro UndoManager (upstream
@@ -192,8 +193,11 @@ context assembly (now change 4 — the load-bearing server gap), the shell
   roots list; debug endpoint shape. design.md items, not gaps — except
   the write-back lane, which is a real contract inversion and the
   heaviest thing change 5 carries.
-- Open for change 7: Loro-synced viewport vs localStorage-only (defer;
-  localStorage stands until multi-user cameras have a use-case).
+- Open for change 7: none blocking — pane and collapse state is
+  localStorage per tab; a Loro-synced camera, if multi-user sharing
+  ever demands it, must enter as a named opinion container in the
+  write-back lane's schema (it is not one today, and no client camera
+  writes exist to grandfather).
 - Open for change 8: fragment reference-jump semantics in the context
   walk (query-time inlining, nesting, cycle guard over reference hops).
 - Open for change 9: `.streams/` naming across sessions; context-file
