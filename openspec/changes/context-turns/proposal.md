@@ -26,7 +26,8 @@ useful chat UI (change 7).
   drops oldest blocks, a synthetic system message marks the omission.
   Assembled pieces are query-time artifacts, never stored.
 - A context-walk failure at turn time (DB error mid-walk, ancestry
-  cycle) fails the turn like any other pre-stream provider failure:
+  cycle, payload envelope with no text) fails the turn like any other
+  pre-stream provider failure:
   code-3 notification, no response block; the committed prompt stays.
 - The `llm-provider` "Calls are stateless" scenario (of its dialect
   requirement) is MODIFIED:

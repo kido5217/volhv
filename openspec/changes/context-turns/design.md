@@ -63,7 +63,10 @@ store-integrity violation — the turn fails on the same route as a walk
 error (D5). Silent skipping would fabricate context by omission, which
 is the worst failure mode for a context authority. (Note: the store
 validates JSON at append time, so the reachable corruption shapes are
-valid-JSON-wrong-shape, e.g. `{"nope":1}`.)
+valid-JSON-wrong-shape, e.g. `{"nope":1}`.) Ordering against D4: the
+envelope check runs over the **full walked path before truncation** —
+integrity is a property of the chain, so a corrupt ancestor fails the
+turn even when truncation would have dropped it.
 
 ### D4 Count cap with marked oldest-first truncation
 `MAX_CONTEXT_MESSAGES = 512` **block-messages** — the cap counts

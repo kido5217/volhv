@@ -7,8 +7,9 @@
       to `server/src/provider.rs`; unit test pins the wire names.
 - [ ] 1.2 Change `Provider::generate` to take `&[ChatMessage]`;
       `HttpProvider` serializes the list as the request `messages`
-      array (model/stream/stream_options unchanged); adapt
-      `provider_http`/`provider_retry`/`provider_budgets` call sites.
+      array (model/stream/stream_options unchanged); adapt all in-tree
+      call sites — `provider_http`/`provider_retry`/
+      `provider_budgets` plus `lifecycle` (calls `generate` directly).
       Check: `cargo test -p server provider` green.
 - [ ] 1.3 `ScriptedProvider` replays exactly as before (byte-compatible
       deltas/Done) and records the last request
@@ -35,9 +36,15 @@
       block-messages (prompt included) with leading marker naming the
       drop count; chain of exactly the cap has no marker; wrong-shape
       payload appended via the store's valid-JSON path (e.g.
-      `{"nope":1}`) fails assembly, not silent skip; assembly stores
-      nothing — `history()` payloads and provenance byte-identical
-      before and after assembly-served turns.
+      `{"nope":1}`) fails assembly, not silent skip; planted-cycle
+      chain under a committed prompt returns the assembly error (reuse
+      the out-of-band planting pattern from `block_store.rs`'s
+      `ancestors_reports_a_planted_cycle_instead_of_hanging`); content
+      fidelity fixture — a prompt with leading/trailing whitespace,
+      quotes, and non-ASCII (POST /turn commits the untrimmed text) —
+      appears byte-equal as message content; assembly stores nothing —
+      `history()` payloads and provenance byte-identical before and
+      after assembly-served turns.
 
 ## 3. Wire into the turn
 
@@ -71,6 +78,8 @@
       `cargo test -p server` green; `openspec validate context-turns
       --strict` green.
 - [ ] 5.2 Confirm no scope creep: `git diff` touches only
-      `server/src/{provider.rs,app.rs,context.rs?}`, `server/tests/*`,
+      `server/src/{lib.rs,provider.rs,app.rs,context.rs?}`
+      (`lib.rs` carries the mandatory `pub mod context;`),
+      `server/tests/*`,
       and this change directory; sync-plane, schema, and `POST /turn`
       contract untouched.
