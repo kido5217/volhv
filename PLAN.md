@@ -12,10 +12,11 @@ Done: `settings` (defaults < file resolve ladder, fail-fast), `logging`
 (tracing facade, stderr + opt-in file sink), CLI skeleton (`volhv` with
 `settings` subcommand, `--config`), (1) `server-block-store` (append-only
 SQLite spine, test-proven), (2) `walking-skeleton` (HTTP + WS sync,
-pinned WASM serving, scripted turn end to end, one global busy slot, stub
-page), (3) `llm-turn` plus follow-ups (real OpenAI-compatible streaming
-client, usage/timing/provenance envelope, retry budgets, ephemeral token
-fan-out).
+pinned WASM serving, scripted turn end to end, one global busy slot,
+ephemeral token channel, stub page), (3) `llm-turn` plus follow-ups
+(real OpenAI-compatible streaming client, usage/timing/provenance
+envelope, retry budgets, real provider tokens over the existing
+ephemeral channel).
 
 Not yet built: context assembly (change 4 — turns are stateless today,
 `provider.rs` sends exactly one message), sessions/projects (change 5),
@@ -155,10 +156,11 @@ context assembly (now change 4 — the load-bearing server gap), the shell
   tip-move and delete are client Loro operations relayed (from change 5)
   through the opinion write-back lane, which the server validates by
   schema, never by meaning. Once split, forever split.
-- Replicas write only opinions: the sole client-authored Loro updates in
-  the system are project/session/tip entries; block placement, order,
-  and all content stay server-authored. Peer writes outside opinion
-  containers remain a protocol violation.
+- Replicas write only opinions: from change 5, the sole client-authored
+  Loro updates are project/session/tip entries; until then no
+  client-authored update exists at all, and after it block placement,
+  order, and all content stay server-authored. Peer writes outside
+  opinion containers are, and remain, a protocol violation.
 - Deleting a session tombstones an opinion and never deletes blocks;
   retention policy is a future thread, not a gap.
 - Server serves the pinned loro-crdt WASM itself (never a CDN);
