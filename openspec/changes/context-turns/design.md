@@ -52,7 +52,8 @@ depth cost is fine for trees that are shallow by construction.
 `generate(&self, messages: &[ChatMessage]) -> ProviderStream<'_>`.
 Alternatives: passing `Vec<Block>` to providers (leaks storage into the
 provider contract) or raw `serde_json::Value` (throws away type safety).
-App.rs owns assembly; providers own wire serialization.
+The app layer owns assembly (in `server/src/context.rs`, task 2.1);
+providers own wire serialization.
 
 ### D3 Payload envelope decoding; failure fails the turn
 Prompt and response payloads are stored as the envelope object

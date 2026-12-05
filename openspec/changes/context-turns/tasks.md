@@ -36,7 +36,11 @@
       block-messages (prompt included) with leading marker naming the
       drop count; chain of exactly the cap has no marker; wrong-shape
       payload appended via the store's valid-JSON path (e.g.
-      `{"nope":1}`) fails assembly, not silent skip; planted-cycle
+      `{"nope":1}`) fails assembly, not silent skip; over-cap chain
+      whose oldest ancestors carry wrong-shape payloads (blocks
+      truncation would drop) still fails — D3 checks envelopes over the
+      full walked path before truncation (reuses the over-cap fixture);
+      planted-cycle
       chain under a committed prompt returns the assembly error (reuse
       the out-of-band planting pattern from `block_store.rs`'s
       `ancestors_reports_a_planted_cycle_instead_of_hanging`); content

@@ -29,8 +29,8 @@ useful chat UI (change 7).
   cycle, payload envelope with no text) fails the turn like any other
   pre-stream provider failure:
   code-3 notification, no response block; the committed prompt stays.
-- The `llm-provider` "Calls are stateless" scenario (of its dialect
-  requirement) is MODIFIED:
+- The `llm-provider` dialect requirement is MODIFIED (its "Calls are
+  stateless" scenario re-scoped):
   request content depends on the turn's assembled ancestor context and
   resolved settings — and never on provider-side stored state (that
   half of the invariant stands).
