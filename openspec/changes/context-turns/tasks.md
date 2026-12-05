@@ -27,7 +27,10 @@
       cap `MAX_CONTEXT_MESSAGES = 512` counting block-messages
       including the turn's prompt, marker additional; oldest-first drop
       with the D4 system marker (dropped count exact);
-      walk/cycle/decode errors surface as one assembly error type.
+      walked chain must end parentless (a dangling-parent end is an
+      error — the inherited walk stops there silently, store/mod.rs
+      257-260); walk/cycle/decode errors surface as one assembly error
+      type.
 - [ ] 2.2 Integration tests (`server/tests/context_assembly.rs`):
       two-exchange chain maps to user/assistant/user root-first;
       sibling branches (two responses under one prompt, two prompts
@@ -39,7 +42,9 @@
       `{"nope":1}`) fails assembly, not silent skip; raw-planted
       non-JSON payload (out-of-band INSERT into the TEXT column,
       cycle-test precedent) also fails — guarding D3's
-      store-unreachable-but-named invalid-JSON branch; over-cap chain
+      store-unreachable-but-named invalid-JSON branch; FK-off plant
+      whose `parent_id` names nothing fails assembly, not a
+      shortened-chain success (dangling-parent guard); over-cap chain
       whose oldest ancestors carry wrong-shape payloads (blocks
       truncation would drop) still fails — D3 checks envelopes over the
       full walked path before truncation (reuses the over-cap fixture);

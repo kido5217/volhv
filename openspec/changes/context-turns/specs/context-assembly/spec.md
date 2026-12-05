@@ -58,8 +58,9 @@ when nothing is dropped, no marker SHALL appear.
 
 ### Requirement: A failed context walk fails the turn
 If deriving the context fails — a store error mid-walk, an ancestry
-cycle detected by the walk, or a committed payload whose envelope yields
-no text — the server SHALL fail the turn as a turn failure: every connected replica is notified over the sync surface's
+cycle, a chain ending at a parent no block commits, or a payload whose
+envelope yields no text — the server SHALL fail the turn: every
+connected replica is notified over the sync surface's
 failure notification naming the turn's prompt block, and no response
 block is committed. The already-committed prompt block SHALL remain
 (append-only), off any path a later turn walks unless adopted.
@@ -75,6 +76,14 @@ block is committed. The already-committed prompt block SHALL remain
   envelope has no text value
 - **THEN** the turn fails the same way — no provider call, no response
   block, failure notification — and the block is not silently omitted
+
+#### Scenario: Dangling parent fails the turn
+
+- **WHEN** the walked chain ends at a block whose `parent_id` names no
+  committed block — a shape plantable only out of band, since the walk
+  itself stops there without error
+- **THEN** the turn fails with the same notification and commit shape,
+  and the shortened chain is not sent to the provider
 
 ### Requirement: Context assembly stores nothing
 The assembled message list SHALL be a query-time artifact: nothing the

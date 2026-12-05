@@ -67,7 +67,12 @@ validates JSON at append time, so the reachable corruption shapes are
 valid-JSON-wrong-shape, e.g. `{"nope":1}`.) Ordering against D4: the
 envelope check runs over the **full walked path before truncation** —
 integrity is a property of the chain, so a corrupt ancestor fails the
-turn even when truncation would have dropped it.
+turn even when truncation would have dropped it. Dangling parents are
+the same class: the inherited walk stops silently at a missing parent
+row (`store/mod.rs:257-260`), so the assembler additionally requires
+the walked chain to end parentless — ending on a non-null `parent_id`
+means the named block is absent (FK-off DB surgery is the only plant),
+and that fails the turn like any integrity violation.
 
 ### D4 Count cap with marked oldest-first truncation
 `MAX_CONTEXT_MESSAGES = 512` **block-messages** — the cap counts
@@ -85,7 +90,8 @@ Assembly runs at the top of `run_turn` (the task detached from the
 connection, #344), **before the timing clock starts**: `t0` stays
 immediately before `generate` (app.rs:339-340, contractual per its
 comment), so provenance `ttft_ms`/`total_ms` keep meaning provider work,
-not DB walks. Walk error, cycle, or payload-decode error ⇒ provider
+not DB walks. Walk error, cycle, dangling-parent chain end, or
+payload-decode error ⇒ provider
 never called, no response block committed, `end_turn` clears the turn's
 ephemeral presence, `broadcast_turn_failure(prompt_id)` notifies replicas
 (code-3) — identical to pre-stream provider failure semantics; the busy
