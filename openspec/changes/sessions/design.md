@@ -46,13 +46,20 @@ entity: minimal op churn, per-field convergence at entry granularity
 (LWW last writer wins on the whole entry). Alternative: field-granular
 nested Loro maps — rejected (entry = the unit a split/rename/tip-move
 rewrites; nested maps multiply the corruption surface with no benefit).
-Entity ids: client-minted ULIDs (monotonic per client; collision-free
-without a server issuing step).
+Entity ids: client-minted ULIDs — collision-free within a client
+(same-ms monotonic increment); across clients the 80-bit random suffix
+carries it; no server issuing step.
 
 ### D2 Gate = speculative fork import with outcome inspection, per frame
 On a peer `0x02` frame: first the size bound (D3) — over-cap frame ⇒
-protocol violation, closed before any fork work. Within cap: `fork()`
-the live doc, import the update into the fork while observing events,
+protocol violation, closed before any fork work. Then the recovery
+entry check: while the document requires recovery, close as a protocol
+violation before ANY fork — recovery precedes every other outcome, so
+no frame is dropped inertly or answered with an error frame while the
+doc is untrusted (the flag can flip mid-queue, so it is re-checked
+under the commits guard too, mirroring `join_snapshot`). Within cap and
+trusted: `fork()` the live doc, import the update into the fork while
+observing events,
 recording touched root-container names, pending/rolled-back ops, and
 applied-op count. The **import outcome** gates, not just observed
 touches: import failure, leftover pending ops, or rolled-back ops ⇒
@@ -66,12 +73,15 @@ no relay, no close. Touched containers outside the allow-list (mixed
 included — the whole frame is the unit) ⇒ apply nothing, close
 (preserves today's sever semantics verbatim for content writes).
 All-clean-and-inside (the fork phase is the transport/container
-prefilter — no state-dependent checks) ⇒ take the commits guard and
-run the schema pass (D3) against the LIVE doc, so the state-dependent
-check (path uniqueness) sees exactly the state the import will mutate;
+prefilter — no state-dependent checks) ⇒ take the commits guard (with
+the recovery re-check) and run the schema pass (D3) against the live
+doc **with the frame's entry changes projected on** (guard-held live
+state ⊕ this frame, excluding an entry's own id), so the
+state-dependent check sees exactly the post-import state — and two
+entries inside ONE frame claiming one path cannot both pass;
 failure ⇒ `err` frame, connection stays open; success ⇒ import within
 the same guard hold, persist the BLOB via a new
-`Store::persist_opinion_update` (one-statement transaction on the
+`BlockStore::persist_opinion_update` (one-statement transaction on the
 existing `loro_update` table — update-only, no block row; triggers and
 boot replay unchanged), broadcast to all peers. Validating under the
 guard is what makes two concurrent same-path creates impossible to both
@@ -104,8 +114,10 @@ descendant — `/srv/workx` is not under `/srv/work`, which a naive
 string-prefix check would accept); and the path must be unique among
 live (untombstoned) projects — enforced on ANY accepted write that
 leaves a project live (create, re-point, or flipping `deleted` away),
-compared on normalized component-wise paths (`/a/b` = `/a/b/`) under
-the commits guard: re-pointing onto a sibling's folder would collapse
+compared on normalized component-wise paths (`/a/b` = `/a/b/`) against
+the guard-held live state projected with the frame's own entry changes
+(excluding an entry's own id), so one frame can never land two live
+projects on one folder: re-pointing onto a sibling's folder would collapse
 PLAN's "folder = project"; tombstoning releases the path, undeleting
 contends for it again. Existence is explicitly not
 required; symlinks that escape a root are an operator-trust boundary,
@@ -123,7 +135,9 @@ the rejected op the server never imported — those updates land in
 (#267). Instead: the client keeps a **staging replica** (fork of the
 current syncing doc), applies optimistic writes there, renders them
 immediately behind a pending marker, and sends
-`staging.updates(sync_doc_vv)` per frame — dependencies always
+`staging.export({ mode: "update", from:
+syncDoc.frontiersToVV(syncDoc.frontiers()) })` per frame (the repo's
+vv idiom, sync.ts) — dependencies always
 satisfied at the server. The ordinary relay echo (the author receives
 it like every peer) is the commit ack: applied to the syncing doc,
 staging re-forks from it. Schema rejection returns `err` (new code

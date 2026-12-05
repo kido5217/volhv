@@ -84,6 +84,8 @@ roadmap and everything visual (change 7's shell) is designed against it.
 - `server/src/store/mod.rs` — new updates-only persist call on the
   existing `loro_update` table (no schema change).
 - `server/src/app.rs` — `/debug/context` route.
+- `server/src/context.rs` — assembler return gains the structured
+  dropped count; truncation-marker formatting moves to `run_turn`.
 - `server/src/settings` — `projects.roots` resolution/validation.
 - `web/src/*` — inspector UI (vanilla TS), write-back frame sending,
   session-tree derivation from the synced doc.

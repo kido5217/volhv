@@ -31,12 +31,15 @@
       pass; shape failure ⇒ new err code 4 frame, connection stays;
       success ⇒ import live under the commits guard (serializes
       validate-then-import for path uniqueness), persist the BLOB via
-      a new `Store::persist_opinion_update` (update-only transaction
+      a new `BlockStore::persist_opinion_update` (update-only
+      transaction
       on the existing table, no block row), broadcast to all peers.
-      Entry check mirrors `commit_with`'s `recovery_ok()?`: while the
-      doc requires recovery, sever with nothing imported/persisted/
-      relayed. Bound breach ⇒ sever. Double-failure sets the sticky
-      `recovery_required` posture.
+      Check order: size bound → recovery entry check (mirror
+      `commit_with`'s `recovery_ok()?` + the guard-side re-check;
+      precedes every outcome, fork included) → fork outcome → inert →
+      container gate → guard-held schema pass with the frame's entries
+      projected on → import. Bound breach ⇒ sever. Double-failure sets
+      the sticky `recovery_required` posture.
 - [ ] 2.3 Integration tests (`server/tests/opinion_writeback.rs`,
       doc-service + ws level): content-container write severed with
       nothing applied; mixed frame severed whole; garbage frame
@@ -49,13 +52,17 @@
       frame over bound → close before doc work; rate breach → close,
       other peers unaffected; nonexistent tip rejected; path outside
       roots, `..`-bearing, look-alike sibling, and live-path-colliding
-      projects each rejected; path under a declared root that does not
+      projects each rejected (create, rename/re-point, and undelete
+      separately AND two same-path creates inside ONE frame — the
+      projected-state check); path under a declared root that does not
       exist on disk ACCEPTED; dangling project ref and absurd-but-
       well-shaped title/name/tombstone values accepted and relayed
       verbatim; undelete into a since-claimed folder → err-4 (path
       `/a/b` equals `/a/b/`); opinion frame while recovery-required →
-      severed, nothing persisted; unknown extra field relayed verbatim;
-      restart → fresh joiner's catch-up carries full entity state.
+      severed (a benign duplicate frame during recovery also severs —
+      recovery precedes inertness), nothing persisted; unknown extra
+      field relayed verbatim; restart → fresh joiner's catch-up carries
+      full entity state.
 
 ## 3. Context preview endpoint
 
@@ -72,17 +79,17 @@
       in the live request only when its dropped count is non-null),
       run through the same assembler so cap interplay matches (shared
       fixture with the change-4 witnesses); UPDATE the change-4
-      context_assembly witnesses to the re-shaped assembler (marker
-      asserted at request-build via `last_messages`, not in the
-      assembler return) — green; previews leave store+doc
+      witnesses in `server/tests/context_assembly.rs` to the re-shaped
+      assembler (marker asserted at request-build via `last_messages`,
+      not in the assembler return) — green; previews leave store+doc
       byte-unchanged; unknown id 404.
 
 ## 4. Web: disposable inspector
 
 - [ ] 4.1 `web/src` staging write lane: optimistic opinion writes apply
       to a staging replica (fork of the syncing doc), render behind a
-      pending marker, and export `staging.updates(sync_vv)` over
-      `0x02`; the relay echo is the commit ack (apply-on-ack, restage
+      pending marker, and export `staging.export({ mode: "update",
+      from: syncDoc.frontiersToVV(syncDoc.frontiers()) })` over `0x02`; the relay echo is the commit ack (apply-on-ack, restage
       from the synced doc); err-4 discards staged ops (nothing to
       compensate in the syncing doc — never stage into it); pending
       marker past timeout → unsynced state, retry re-exports after

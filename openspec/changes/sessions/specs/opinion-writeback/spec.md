@@ -28,7 +28,9 @@ SHALL be dropped inertly: no persist, no relay, no close.
 While the document is in its recovery-required state, the server SHALL
 sever peer update frames as protocol violations, importing, persisting,
 and relaying nothing — the posture that already refuses block commits
-and sync handshakes extends to the opinion lane unchanged.
+and sync handshakes extends to the opinion lane unchanged. This check
+precedes every other lane outcome: while recovery is required, no frame
+is dropped inertly and none is answered with an error frame.
 
 #### Scenario: Opinion frame during recovery is severed
 - **WHEN** a peer sends an opinion update frame while the document
