@@ -18,20 +18,26 @@
 
 ## 2. Context assembly
 
-- [ ] 2.1 Implement assembly (app.rs or `server/src/context.rs`):
-      `store.ancestors(prompt_id)` reversed; `Prompt → user`,
-      `Response → assistant`; payload decoded via
-      `serde_json::from_slice::<String>`; cap `MAX_CONTEXT_MESSAGES =
-      512` with oldest-first drop and the D4 system marker (dropped
-      count exact); walk/cycle/decode errors surface as one assembly
-      error type.
+- [ ] 2.1 Implement assembly in a new public `server/src/context.rs`
+      (public entry point — change 5's context-preview dry-run is its
+      second consumer): `store.ancestors(prompt_id)` reversed;
+      `Prompt → user`, `Response → assistant`; payload decoded as the
+      `{"text": …}` envelope (missing/non-string `text` is an error);
+      cap `MAX_CONTEXT_MESSAGES = 512` counting block-messages
+      including the turn's prompt, marker additional; oldest-first drop
+      with the D4 system marker (dropped count exact);
+      walk/cycle/decode errors surface as one assembly error type.
 - [ ] 2.2 Integration tests (`server/tests/context_assembly.rs`):
       two-exchange chain maps to user/assistant/user root-first;
       sibling branches (two responses under one prompt, two prompts
       under one parent) provably absent; parentless prompt → exactly
-      one user message; over-cap chain keeps nearest 512 with leading
-      marker naming the drop count; under-cap chain has no system
-      message; hand-corrupted payload fails assembly, not silent skip.
+      one user message; over-cap chain keeps the cap's worth of
+      block-messages (prompt included) with leading marker naming the
+      drop count; chain of exactly the cap has no marker; wrong-shape
+      payload appended via the store's valid-JSON path (e.g.
+      `{"nope":1}`) fails assembly, not silent skip; assembly stores
+      nothing — `history()` payloads and provenance byte-identical
+      before and after assembly-served turns.
 
 ## 3. Wire into the turn
 
@@ -39,18 +45,23 @@
       provider call) and calls `generate(&messages)`; on assembly error
       follow D5: `end_turn` + `broadcast_turn_failure(prompt_id)`, no
       response block, provider never called.
-- [ ] 3.2 Turn-level test: second scripted turn's
-      `last_messages()` carries first turn's prompt+response and the
-      new prompt last; a turn whose walk is forced to fail (deleted-
-      out-of-band parent fixture or decode-failure payload fixture)
-      yields code-3 with no response block and the prompt orphan
-      readable.
+- [ ] 3.2 Turn-level test: second scripted turn's `last_messages()`
+      carries first turn's prompt+response and the new prompt last
+      (keep the `Arc<ScriptedProvider>` and clone the Arc into
+      `SharedProvider` so the recording stays reachable); a turn whose
+      walk fails (wrong-shape payload fixture appended via the store)
+      yields code-3 with no response block, ephemeral presence cleared,
+      and the prompt orphan readable.
 
 ## 4. Wire-shape witness
 
-- [ ] 4.1 Process e2e over the loopback fake-provider socket
-      (`tests/common`, `signature_e2e` precedent): second turn's HTTP
-      body `messages` array is exactly
+- [ ] 4.0 Extend the loopback fake-provider socket in `tests/common`
+      to record each request's body (today `read_request` drains and
+      discards it, common/mod.rs:201-222), exposing captured bodies to
+      tests without changing behavior the existing provider tests rely
+      on.
+- [ ] 4.1 Process e2e over that socket (`signature_e2e` precedent):
+      second turn's HTTP body `messages` array is exactly
       `[{"role":"user","content":P1},{"role":"assistant","content":R1},{"role":"user","content":P2}]`
       — byte-level proof of the assembled request.
 

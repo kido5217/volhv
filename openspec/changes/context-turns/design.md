@@ -8,8 +8,11 @@ See proposal.md — Why. Current state: `run_turn` (app.rs) calls
 replays canned text ignoring input. `Store::ancestors` (store/mod.rs) is
 already the cycle-guarded parent-walk (#319: iterative visited-set, not
 a recursive CTE), returning nearest-first `Vec<Block>` with `payload` as
-the caller's exact stored JSON text (#313 — both prompt and response
-payloads encode a JSON string). Block kinds are exactly `Prompt` and
+the caller's exact stored JSON text (#313: exact text, never
+normalized). That text is the **envelope** `{"text": "…"}` the app
+writes for both prompt and response blocks via `json_text`
+(app.rs:543-545; asserted in `http_api.rs:206`, `serve_e2e.rs:137`,
+`signature_e2e.rs:354`). Block kinds are exactly `Prompt` and
 `Response` today (Rust enum, no SQL CHECK, #300).
 
 Constraints in force: content never rides the sync stream; the store is
@@ -51,17 +54,22 @@ Alternatives: passing `Vec<Block>` to providers (leaks storage into the
 provider contract) or raw `serde_json::Value` (throws away type safety).
 App.rs owns assembly; providers own wire serialization.
 
-### D3 Payload decode failure fails the turn
-Prompt and response payloads are stored as JSON-encoded strings;
-assembly decodes with `serde_json::from_slice::<String>`. A payload
-that fails to decode is a store-integrity violation — the turn fails on
-the same route as a walk error (D5). Silent skipping would fabricate
-context by omission, which is the worst failure mode for a context
-authority.
+### D3 Payload envelope decoding; failure fails the turn
+Prompt and response payloads are stored as the envelope object
+`{"text": "…"}` (D1's `json_text` fact). Assembly parses the payload as
+JSON and takes its `text` field as a string. A payload that is not
+valid JSON, or whose `text` is missing or not a string, is a
+store-integrity violation — the turn fails on the same route as a walk
+error (D5). Silent skipping would fabricate context by omission, which
+is the worst failure mode for a context authority. (Note: the store
+validates JSON at append time, so the reachable corruption shapes are
+valid-JSON-wrong-shape, e.g. `{"nope":1}`.)
 
 ### D4 Count cap with marked oldest-first truncation
-`MAX_CONTEXT_MESSAGES = 512` blocks (≈256 exchanges). On overflow, drop
-oldest, prepend `system` message
+`MAX_CONTEXT_MESSAGES = 512` **block-messages** — the cap counts
+assembled ancestors including the turn's own prompt (≈256 exchanges);
+the truncation marker is additional and never counts against the cap.
+On overflow, drop oldest, prepend `system` message
 `"Earlier context omitted: {N} blocks (context truncated)."`. A count
 cap over a byte cap: bytes would need provider-specific tokenization
 (the usage envelope each response carries is the honest budget input,
@@ -71,18 +79,23 @@ settings — one knob, no config surface until there is a second user.
 ### D5 Walk failures ride the existing turn-failure route
 Assembly runs at the top of `run_turn` (the task detached from the
 connection, #344). Walk error, cycle, or payload-decode error ⇒ provider
-never called, no response block committed, `end_turn` releases the slot,
-`broadcast_turn_failure(prompt_id)` notifies replicas (code-3) —
-identical to pre-stream provider failure semantics. The committed prompt
-stays as an off-path orphan.
+never called, no response block committed, `end_turn` clears the turn's
+ephemeral presence, `broadcast_turn_failure(prompt_id)` notifies replicas
+(code-3) — identical to pre-stream provider failure semantics; the busy
+slot frees with the driver task's `SlotRelease` guard, as on every
+failure path (not by `end_turn`, which touches only the ephemeral key,
+doc.rs:331). The committed prompt stays as an off-path orphan.
 
 ### D6 ScriptedProvider records its request
 `ScriptedProvider` gains a `Mutex<Option<Vec<ChatMessage>>>` storing the
 last request (accessor `last_messages()`), so contract tests assert
 assembly through the scripted lane while its replay behavior stays
 byte-compatible. The process-e2e witness asserts the real wire shape via
-the existing loopback fake-provider socket (`tests/common`), reading the
-request body's `messages` array.
+the loopback fake-provider socket (`tests/common`) **extended to
+capture per-request bodies** — today `read_request` drains the body and
+discards it (common/mod.rs:201-222), so the capture is an explicit
+prerequisite task (4.0), written back-compatibly for the existing
+provider tests that use the fake.
 
 ### D7 Tip contract (recorded here; machinery is change 5)
 Tip = a response block id (`null` = empty session); the client moves it

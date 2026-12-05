@@ -30,25 +30,26 @@ store — never the synced document, never provider-side state.
 - **THEN** the provider request's message list is exactly that prompt
   as a single `user` message
 
-#### Scenario: Payload text is served as stored
+#### Scenario: Payload text is served as committed
 - **WHEN** the walk maps a block to a message
-- **THEN** the message content is that block's committed payload text,
-  byte-exact from the store, with no server-side interpretation of it
+- **THEN** the message content is the text recorded in the block's
+  committed payload envelope, exactly as committed — no editing,
+  trimming, or re-encoding of that text
 
 ### Requirement: Context truncation is bounded and marked
-The server SHALL bound the assembled context by an ancestor count cap
-generous enough that ordinary sessions never reach it. When the cap
-forces dropping ancestors, the server SHALL drop from the oldest end and
-SHALL place a synthetic leading system message before the kept messages
-stating that earlier context was omitted and how many blocks were
-dropped. When nothing is dropped, no system message SHALL be added. The
-cap SHALL be a server-side constant; no new setting is introduced.
+The server SHALL bound the assembled context by a count cap over block
+messages including the turn's own prompt — generous enough that ordinary
+sessions never reach it. The cap SHALL be a server-side constant, not a
+setting, and the truncation marker SHALL NOT count against it. On
+truncation the server SHALL drop from the oldest end and prepend a
+synthetic system message stating the omission and the dropped count;
+when nothing is dropped, no marker SHALL appear.
 
 #### Scenario: Overlong chain truncates oldest-first with a marker
 - **WHEN** a prompt's ancestor chain exceeds the cap
-- **THEN** the request's messages end with the nearest ancestors through
-  the turn's prompt, start with a system message naming the omission,
-  and contain no more than the cap's worth of ancestor messages
+- **THEN** the request's messages end with the turn's prompt, start with
+  a system message naming the omission, contain at most the cap's worth
+  of block-messages plus that one marker, and hold the nearest ancestors
 
 #### Scenario: Ordinary chain carries no marker
 - **WHEN** a prompt's ancestor chain fits under the cap
@@ -56,9 +57,9 @@ cap SHALL be a server-side constant; no new setting is introduced.
   full chain
 
 ### Requirement: A failed context walk fails the turn
-If deriving the context fails — a store error mid-walk or an ancestry
-cycle detected by the walk — the server SHALL fail the turn as a turn
-failure: every connected replica is notified over the sync surface's
+If deriving the context fails — a store error mid-walk, an ancestry
+cycle detected by the walk, or a committed payload whose envelope yields
+no text — the server SHALL fail the turn as a turn failure: every connected replica is notified over the sync surface's
 failure notification naming the turn's prompt block, and no response
 block is committed. The already-committed prompt block SHALL remain
 (append-only), off any path a later turn walks unless adopted.
@@ -68,6 +69,12 @@ block is committed. The already-committed prompt block SHALL remain
 - **THEN** the provider is never called for that turn, no response block
   exists, and replicas receive the failure notification naming the
   prompt
+
+#### Scenario: Textless payload yields failure, not a skip
+- **WHEN** a block on the walked path carries a committed payload whose
+  envelope has no text value
+- **THEN** the turn fails the same way — no provider call, no response
+  block, failure notification — and the block is not silently omitted
 
 ### Requirement: Context assembly stores nothing
 The assembled message list SHALL be a query-time artifact: nothing the

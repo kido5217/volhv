@@ -28,7 +28,8 @@ useful chat UI (change 7).
 - A context-walk failure at turn time (DB error mid-walk, ancestry
   cycle) fails the turn like any other pre-stream provider failure:
   code-3 notification, no response block; the committed prompt stays.
-- The `llm-provider` "Calls are stateless" requirement is MODIFIED:
+- The `llm-provider` "Calls are stateless" scenario (of its dialect
+  requirement) is MODIFIED:
   request content depends on the turn's assembled ancestor context and
   resolved settings — and never on provider-side stored state (that
   half of the invariant stands).
