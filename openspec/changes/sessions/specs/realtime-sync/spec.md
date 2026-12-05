@@ -1,8 +1,18 @@
 # Spec Delta
 
-## MODIFIED Requirements
+## REMOVED Requirements
 
 ### Requirement: Replicas receive live updates and send none
+Reason: the opinion write-back lane grants peers conditional, gated
+document write access; the blanket title and body no longer describe the
+system.
+Migration: replaced verbatim by "Replicas receive live updates and send
+gated opinions" below; both baseline scenarios carry over unchanged in
+name and remaining meaning.
+
+## ADDED Requirements
+
+### Requirement: Replicas receive live updates and send gated opinions
 After catch-up, the server SHALL push every subsequent locally-produced
 document update to every connected, version-matched peer. Peers SHALL
 NOT be granted free document write access: an update frame from a peer

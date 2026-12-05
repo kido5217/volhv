@@ -7,9 +7,11 @@ sends `TAG_UPDATE` (0x02); the doc's root containers today are `order`
 (MovableList) and `parents` (Map) written only by `place_block`
 (app.rs:435-437). `DocService::commit_with` (doc.rs:214) already runs the
 speculative-apply-then-persist pattern with the sticky-recovery unwind
-(#345). The `loro_update(payload)` table is seq-keyed with **no block
-foreign key** — block-less updates already persist (store/mod.rs:177-211)
-— so opinion persistence needs no migration. The change-4 assembler
+(#345). The `loro_update` table is seq-keyed with **no block foreign
+key** (`0002_loro_update.sql`), so it already admits block-less rows —
+no migration needed; the update-only persist call is new (the existing
+`commit_prepared` always inserts its block row, store/mod.rs:191-205).
+The change-4 assembler
 (ancestor walk → `Vec<ChatMessage>`, cap + marker) is the function
 `/debug/context` must share. Constraints: LoroTree and UndoManager are
 banned (#361); ids are ULIDs, never content hashes (#299); settings
@@ -47,49 +49,86 @@ rewrites; nested maps multiply the corruption surface with no benefit).
 Entity ids: client-minted ULIDs (monotonic per client; collision-free
 without a server issuing step).
 
-### D2 Gate = speculative fork apply + container-path diff, per frame
-On a peer `0x02` frame: `fork()` the live doc, import the update into
-the fork while observing events, collect touched root-container names.
-Any touched name outside the allow-list ⇒ apply nothing, close (preserves
-today's sever semantics verbatim for content writes, including mixed
-frames — the whole frame is the unit). All inside ⇒ run the schema pass
-(D3) on entries created/modified by this frame; failure ⇒ `err` frame,
-connection stays open; success ⇒ import into the live doc under the
-commits guard, persist via the existing `commit_prepared` lane (update
-BLOB row, no block row), broadcast to all peers. Double-failure unwind
-follows `commit_with`'s sticky `recovery_required` posture (#345).
-Fork-per-frame replays full history: acceptable at LAN interactive rates
-(hundreds of ops), and the same recovery-tested pattern; a future perf
-pass may apply directly with a container watch (noted in Risks, no
-pre-optimization now).
+### D2 Gate = speculative fork import with outcome inspection, per frame
+On a peer `0x02` frame: first the size bound (D3) — over-cap frame ⇒
+protocol violation, closed before any fork work. Within cap: `fork()`
+the live doc, import the update into the fork while observing events,
+recording touched root-container names, pending/rolled-back ops, and
+applied-op count. The **import outcome** gates, not just observed
+touches: import failure, leftover pending ops, or rolled-back ops ⇒
+protocol violation (close, persist nothing, relay nothing) — an
+undecodable or dependency-less BLOB is exactly the "hand-edited update
+row would replay corruption into every future replica" hazard the
+`loro_update` migration comment names, so it must never reach the
+append-only log or peer pending stores. A valid frame applying **zero**
+ops (all ops already known — benign resend) ⇒ inert drop: no persist,
+no relay, no close. Touched containers outside the allow-list (mixed
+included — the whole frame is the unit) ⇒ apply nothing, close
+(preserves today's sever semantics verbatim for content writes).
+All-clean-and-inside ⇒ schema pass (D3) on entries the frame creates or
+modifies; failure ⇒ `err` frame, connection stays open; success ⇒
+import into the live doc under the commits guard, persist the BLOB via
+a new `Store::persist_opinion_update` (one-statement transaction on the
+existing `loro_update` table — update-only, no block row; triggers and
+boot replay unchanged), broadcast to all peers. The commits guard
+serializes validate-then-import, so two concurrent same-path creates
+cannot both pass (D3). Double-failure unwind follows `commit_with`'s
+sticky `recovery_required` posture (#345). Fork-per-frame replays full
+history: acceptable at LAN interactive rates (hundreds of ops), and the
+same recovery-tested pattern; a future perf pass may apply directly with
+a container watch (noted in Risks, no pre-optimization now).
 
-### D3 Entry shapes validated by required fields only
-Project: `{name: string, path: string, deleted?: true}`;
-session: `{project: string, title: string, tip: string|null,
-deleted?: true}`. The gate checks: required fields present and correctly
-typed; `deleted`, `name`-style content — never judged; unknown fields
-ignored (forward-compatible schema evolution without a version
-handshake). `tip`: `null` or an existing block id (existence via
+### D3 Canonical entry shapes; shape, existence, and size checks only
+Canonical shapes — the map key **is** the entity id; entries carry no
+`id` field:
+- project: `{"name": string, "path": string, "deleted"?: true}`
+- session: `{"project": string, "title": string, "tip": string|null,
+  "deleted"?: true}`
+- order lists: MovableList of id strings; ids pointing at missing or
+tombstoned entries are tolerated (renderers filter).
+Gate checks: required fields present and correctly typed; `deleted`
+absent or the literal `true` only — `deleted: false` is a shape
+violation; unknown fields ignored (forward-compatible schema evolution
+without a version handshake); serialized entry ≤ 64 KiB, else shape
+violation (err-4). `tip`: `null` or an existing block id (existence via
 `store.get` — structural, not semantic: the server still has no notion
 of what a tip means). `project` on a session: id string only — dangling
 ids are tolerated (meaning-blindness; the inspector renders unknown as
-orphaned). Path check: `path` must equal or lie under one
-`projects.roots` entry by normalized string prefix — no filesystem
-access either way (existence is explicitly not required; symlinks that
-escape a root are an operator-trust boundary, stated in Risks).
+orphaned). Path check — component-wise, no filesystem access: reject any
+`.`/`..` component; accept iff the path's components **strictly
+continue** one `projects.roots` entry's components (exact match or true
+descendant — `/srv/workx` is not under `/srv/work`, which a naive
+string-prefix check would accept); and the path must be unique among
+live (untombstoned) projects at create and rename — re-pointing a live
+project onto a sibling's folder would collapse PLAN's "folder =
+project"; tombstoning releases the path. Existence is explicitly not
+required; symlinks that escape a root are an operator-trust boundary,
+stated in Risks. Lane bounds ride the same frame path: frame ≤ 1 MiB
+(check before the fork), token-bucket rate per connection (constants;
+LAN-interactive scale) — breach closes the connection as a protocol
+violation.
 
-### D4 Client write flow: optimistic with compensating deletion
-Clients apply opinion ops to their local doc immediately and send the
-resulting update. Server acceptance returns as the ordinary relay echo
-(including to the author); schema rejection returns `err` (new code
+### D4 Client write flow: staging replica, apply-on-ack
+The syncing doc never contains an unaccepted opinion op. Compensating
+delete in the syncing doc itself is unimplementable: Loro ops form a
+causal chain, so the delete and every later local op would depend on
+the rejected op the server never imported — those updates land in
+`ImportStatus.pending` forever and the author's lane silently dies
+(#267). Instead: the client keeps a **staging replica** (fork of the
+current syncing doc), applies optimistic writes there, renders them
+immediately behind a pending marker, and sends
+`staging.updates(sync_doc_vv)` per frame — dependencies always
+satisfied at the server. The ordinary relay echo (the author receives
+it like every peer) is the commit ack: applied to the syncing doc,
+staging re-forks from it. Schema rejection returns `err` (new code
 **4 = opinion-schema-violation**, extending the D6 byte table's error
 codes; container-gate sever needs no code — the connection dies as
-today). On `err`, the client removes the optimistic entry locally
-(compensating delete). Orphan analysis: a rejected op exists only in
-that peer's doc; the handshake state-vector means the server's catch-up
-export simply skips ops the peer already has, and peers never pull from
-peers — the orphan is inert for everyone, including the author's later
-syncs.
+today); the client discards the staged ops — they existed only in
+staging, so nothing needs compensating away. A pending marker past its
+timeout marks the entry unsynced (retry re-exports staging after
+resync; the user can discard). Nothing rejected ever entered a synced
+doc: no orphans, no version-vector advance for rejected writes, no
+poison path.
 
 ### D5 Split is an ordinary create — the domain has no split primitive
 `split(block)` = author a session entry `{project: current, title:
@@ -105,18 +144,26 @@ GET, no auth beyond the LAN posture, no side effects. Reuses the exact
 change-4 assembly function; response
 `{parent, truncated: {applied, dropped}, messages: [{role, content}]}`.
 Unknown id → 404 like block reads; a walk failure → 500 with the same
-opaque posture as other read-surface errors. It is deliberately named
-`debug`: not a product API, expected to keep pace with the assembler but
-free to change shape.
+opaque posture as other read-surface errors. The preview is the
+**pre-prompt form**: the chain ends at `parent`. A live turn adds its
+own prompt as the final user message, so its request is the same
+assembler's output over `preview.messages ++ [user: prompt]` — the +1
+can shift truncation by one dropped ancestor near the cap. It is
+deliberately named `debug`: not a product API, expected to keep pace
+with the assembler but free to change shape.
 
 ### D7 Inspector on the vanilla page, derived not stored
 All tree/badge math derives client-side: a block belongs to session S
 iff the block lies on S.tip's chain to root (walk the `parents` map
 already synced in the doc). Per-message split button authors the D5
 entry; context preview pane fetches `/debug/context` at the selected
-tip; tombstoned entities render struck-through, un-deletable from UI but
-allowed by protocol (D8 below). No new web deps; the inspector is TS in
-the existing stub page, deleted by change 7.
+tip (a null tip renders the pane as an empty context); tombstoned
+entities render struck-through, un-deletable from UI but allowed by
+protocol (D8 below). All entity text — names, titles, paths — renders
+inertly (plain text nodes, never HTML-interpreted): opinion entries are
+peer-authored and this is the first client→all-peers text channel.
+No new web deps; the inspector is TS in the existing stub page, deleted
+by change 7.
 
 ### D8 Tombstone is a flag, order lists never churn
 Delete sets `deleted: true` on the entry; the order lists stay as-is
@@ -129,16 +176,16 @@ MovableList move/remove churn on shared containers. Blocks immortal;
 - **Fork-per-frame cost**: full-history replay per opinion write. Fine
   at human rates; if a future UI streams opinion writes (collab
   typing), revisit with a direct-apply watch. Bounded, reversible.
-- **Rejected-write orphans**: inert by handshake math (D4), but they do
-  advance the author's version vector; harmless under disposable-replica
-  sync.
+- **Staged-op loss on disconnect**: unacked optimistic writes live only
+  in the staging replica; after resync they are re-exported or dropped
+  (D4) — nothing server-side can diverge from them.
 - **Append-only opinion log**: every LWW entry rewrite persists one
   BLOB forever. LAN scale, negligible bytes; retention is the same
   future thread as block retention.
-- **Path prefix is lexical**: symlinked project paths can escape the
-  root on disk — the roots list guards against misconfiguration, not a
-  hostile local user; zero-auth LAN posture already assumes local
-  trust.
+- **Path check is lexical** (component-wise, `..`-rejecting): symlinked
+  project paths can still escape the root on disk — the roots list
+  guards against misconfiguration, not a hostile local user; zero-auth
+  LAN posture already assumes local trust.
 - **Entry-granular LWW races**: two clients editing the same session's
   title concurrently lose one rewrite silently — acceptable for
   opinions, matches pi's file-merge reality, no CRDT fairy dust promised.

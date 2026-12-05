@@ -22,12 +22,13 @@ existence of the named directory SHALL NOT be required at resolution.
   `volhv settings` surface displays it
 
 ### Requirement: Projects roots validation fails fast with key-named errors
-A `projects.roots` entry that is not an absolute path, is an empty
-string, or duplicates another entry after normalization SHALL abort
-startup naming the offending key and value index — the same fail-fast
-posture as other sections.
+A `projects.roots` entry that is not a string, not an absolute path, is
+an empty string, or duplicates another entry after normalization SHALL
+abort startup naming the dotted key and index without echoing the
+offending value — the same fail-fast posture and message discipline as
+other sections.
 
 #### Scenario: Relative root refused at startup
 - **WHEN** the config declares `projects.roots = ["work/stuff"]`
-- **THEN** startup fails with an error naming `projects.roots[0]` and
-  the offending value
+- **THEN** startup fails with an error naming `projects.roots[0]`
+  without echoing the value

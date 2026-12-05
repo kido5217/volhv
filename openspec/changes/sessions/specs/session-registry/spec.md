@@ -4,9 +4,9 @@
 
 ### Requirement: Projects and sessions are client-authored opinions
 The synced document SHALL provide named opinion containers holding
-projects (`{id, name, path}`) and sessions (`{id, project, title, tip}`)
-plus a display order for each kind, created and edited by clients
-through the write-back lane. The block tree SHALL remain the only
+projects (`{name, path}`) and sessions (`{project, title, tip}`), each
+map keyed by entity id, plus a display order per kind, authored by
+clients through the write-back lane. The block tree SHALL remain the only
 server-side conversation truth: a session's context is defined entirely
 by its tip block, and submitting a turn SHALL require nothing beyond the
 existing prompt submission whose parent is the tip.
@@ -72,10 +72,13 @@ opinion (un-deleting is permitted; blocks are unaffected either way).
 
 ### Requirement: Project paths are confined to declared roots
 A project entry's path SHALL be an absolute path under one of the
-`projects.roots` declared in settings, checked by the server when the
-entry is written. The path SHALL NOT be required to exist. Entries
-naming a path outside every declared root SHALL be rejected and SHALL
-not reach any peer.
+`projects.roots` declared in settings, checked component-wise by the
+server when the entry is written: no `.` or `..` components, and only
+exact or strict-descendant containment counts (a look-alike sibling
+prefix is outside the root). Each path SHALL name at most one live
+(untombstoned) project; the path SHALL NOT be required to exist.
+Entries failing any check SHALL be rejected and SHALL not reach any
+peer.
 
 #### Scenario: Path outside the roots rejected
 - **WHEN** a client authors a project whose path is outside every
@@ -88,16 +91,35 @@ not reach any peer.
   exist on the server's filesystem
 - **THEN** the write is accepted (the anchor is validated, not created)
 
+#### Scenario: Prefix-lookalike sibling rejected
+- **WHEN** the root is `/srv/work` and a project path is `/srv/workx`
+- **THEN** the write is rejected: name-prefix resemblance is not path
+  containment
+
+#### Scenario: Traversal components rejected
+- **WHEN** a project path contains `..` (e.g. `/srv/work/../etc`)
+- **THEN** the write is rejected without any filesystem resolution
+
+#### Scenario: Live path collision rejected
+- **WHEN** a create or rename points a live project at a folder another
+  live project already claims
+- **THEN** the write is rejected, so no folder ever names two projects
+  (tombstoning releases the path)
+
 ### Requirement: The inspector makes the session model visible
 The client page SHALL render, from the synced document alone: the
 project/session tree in display order, each session's tip marked, a
 split affordance on every displayed message, a badge on each block
-naming every session whose chain currently includes it, and a context
-preview pane showing the assembled context of the selected session's
-tip. This surface is explicitly disposable: it exists to exercise and
-demonstrate the model until the shell (change 7) replaces it.
+naming every session whose chain includes it, and a context preview of
+the selected session's tip (an empty context when the tip is null).
+All entity text SHALL render inertly, never as markup. The surface is
+disposable: the shell (change 7) replaces it.
 
 #### Scenario: Badges track shared ancestry
 - **WHEN** a session is split at block X and both sessions continue
 - **THEN** blocks up to and including X carry both sessions' badges and
   each side's later blocks carry only their own
+
+#### Scenario: Peer-authored markup renders as text
+- **WHEN** a project or session name contains HTML markup
+- **THEN** every client displays it verbatim as literal text

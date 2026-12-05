@@ -14,8 +14,10 @@ blocks were dropped.
 #### Scenario: Preview matches what a turn would send
 - **WHEN** a context is previewed at a block and then a real turn is
   submitted with that block as parent
-- **THEN** the provider request's messages equal the previewed list
-  (same assembler, dry-run versus live)
+- **THEN** the provider request's messages equal the same assembler's
+  output over the previewed list extended by the new prompt as a final
+  user message (the preview is the pre-prompt form; the live +1 can
+  shift truncation by one dropped ancestor)
 
 #### Scenario: Preview commits nothing
 - **WHEN** any number of previews are requested
