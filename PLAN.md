@@ -11,14 +11,15 @@ bottom).
 Done: `settings` (defaults < file resolve ladder, fail-fast), `logging`
 (tracing facade, stderr + opt-in file sink), CLI skeleton (`volhv` with
 `settings` subcommand, `--config`), (1) `server-block-store` (append-only
-SQLite spine, test-proven), (2) `walking-skeleton` (HTTP + WS sync, pinned
-WASM serving, scripted turn end to end, stub page), (3) `llm-turn` plus
-follow-ups (real OpenAI-compatible streaming client, usage/timing/
-provenance envelope, busy slot + retry budgets, ephemeral token fan-out).
+SQLite spine, test-proven), (2) `walking-skeleton` (HTTP + WS sync,
+pinned WASM serving, scripted turn end to end, one global busy slot, stub
+page), (3) `llm-turn` plus follow-ups (real OpenAI-compatible streaming
+client, usage/timing/provenance envelope, retry budgets, ephemeral token
+fan-out).
 
 Not yet built: context assembly (change 4 — turns are stateless today,
 `provider.rs` sends exactly one message), sessions/projects (change 5),
-the web shell (change 7).
+the render registry (change 6), the web shell (change 7).
 
 ## Design pivot (2026-12-05)
 
@@ -52,13 +53,27 @@ the web shell (change 7).
   project storage, forever-split forks, additive compaction) and
   opencode (folder-scoped session store; layout form only, not a stack
   basis).
+- **Opinion write-back lane (prerequisite, lands with change 5).**
+  Today replicas are read-only: the realtime-sync spec forbids peer-sent
+  document updates (a writer is severed). The session model only works
+  once the server accepts, relays, and persists client-authored Loro
+  updates — restricted to opinion containers (projects, sessions, tips).
+  Change 5 MODIFIES that requirement; its design.md must decide which
+  containers clients may write, how opinion updates are validated
+  (schema, not meaning — server stays session-blind), and how they
+  persist when no block row accompanies them.
 - **Tip contract.** Tip = a response block id (null = empty session).
-  The client that posts a turn moves the tip optimistically from the 202
-  response (response ids are pre-minted). On code-3 failure the client
-  restores the pre-turn tip; the failed pair stays as an off-path branch
-  (append-only; retries feed the model its own errors by default). The
-  global busy slot (change 3) serializes turns, confining multi-tab
-  races to visible, recoverable sibling branches.
+  The client moves the tip when the turn's response commit arrives on
+  the sync plane — the id is learned where it is already published; the
+  202 body carries only the prompt id, and the prompt is not the tip
+  (the next turn must parent under the response). A failed turn commits
+  no response block (turn-streaming spec), so the tip never moved and no
+  restore is needed: the orphaned prompt stays an off-path sibling whose
+  text can never enter a context walk, and a retry parents under the
+  unchanged tip. The global busy slot (change 2) serializes turns,
+  confining multi-tab races to visible, recoverable sibling branches.
+  A tip move is a client-authored Loro update — it rides the opinion
+  write-back lane above.
 - **No active-form pointer.** Context = the SQLite parent-walk from tip;
   branch alternatives are siblings, provably off-path. The tree itself
   encodes which form is active (the child the chain continued through).
@@ -93,7 +108,7 @@ the web shell (change 7).
 | # | Change | Lands | Check that can fail alone |
 |---|--------|-------|---------------------------|
 | 4 | `context-turns` | Server assembles the ancestor path from the `parent` param (pure SQLite walk, no Loro read at query time); `Provider::generate` takes a messages list, not a string; ScriptedProvider follows; tip contract recorded in design.md | Witness: the 2nd turn's provider request carries turn 1's prompt+response; a split sibling's blocks are provably excluded from the walk |
-| 5 | `sessions` | projects/sessions Loro containers (ordered list + side map, `{id, title, project, tip}`); split op (new session, tip pointer, shared history, forever-split); delete = tombstone, blocks stay; settings root allow-list, project path validated at creation (may not exist — future fs anchor); context-preview debug endpoint = the assembler in dry-run; disposable vanilla inspector (session tree, tips, split button, per-message session badges, context preview) | Split session A at block X: A and B preview divergent contexts; zero duplicate blocks created by the split; deleted session's blocks still readable; a path outside the roots is refused |
+| 5 | `sessions` | opinion write-back lane (server accepts/relays/persists client-authored Loro updates for opinion containers; MODIFIES realtime-sync's read-only-replica requirement); projects/sessions Loro containers (ordered list + side map, `{id, title, project, tip}`); split op (new session, tip pointer, shared history, forever-split); delete = tombstone, blocks stay; settings root allow-list, project path validated at creation (may not exist — future fs anchor); context-preview debug endpoint = the assembler in dry-run; disposable vanilla inspector (session tree, tips, split button, per-message session badges, context preview) | A client-authored split in one browser appears in a second browser (write-back relays); A and B preview divergent contexts; zero duplicate blocks created by the split; deleted session's blocks still readable; a path outside the roots is refused; a peer still cannot write block placement or content |
 | 6 | `rich-render` | Renderer registry on the vanilla page: remark -> rehype -> directives -> fences -> custom -> math -> DOMPurify; fenced `mermaid`, `chart` (Vega-Lite), `svg`, `dot`; GFM tables + task lists; KaTeX on `$..$`; failed specs fall back to code view; lazy-loaded, fully self-hosted assets | Vanilla page renders fenced mermaid + vega + table + math with data-testid hooks; a broken vega spec shows the code, not an error; dist byte-scan finds zero CDN URLs |
 | 7 | `web-shell` | React 19 + Tailwind 4 + vendored shadcn/ui replaces the stub; react-resizable-panels three columns (collapse state localStorage); react-virtuoso chat wired to the registry; column 1 = the real session tree with the split gesture; tabbed workspace shell | Two browsers: real session list syncs live, a split appears in both, collapse state persists; `pnpm build` + CDN scan green |
 | 8 | `fragments` | Content-as-reference: a fragment is a block referencing doc blocks; fragment tree as a second Loro root container beside the doc tree; the LLM copies referenced content at commit; reference-jump semantics settled in design.md | A fragment grafted at another point still leaves every block with exactly one path to root; context assembly includes referenced content per the agreed rule |
@@ -137,8 +152,13 @@ context assembly (now change 4 — the load-bearing server gap), the shell
   corruption in loro-dev/loro: #1055, #1182, #1361; #1308 is a missing
   feature, not corruption).
 - Server is session-blind: `parent` is the whole handoff; split, rename,
-  tip-move and delete are pure client Loro operations. Once split,
-  forever split.
+  tip-move and delete are client Loro operations relayed (from change 5)
+  through the opinion write-back lane, which the server validates by
+  schema, never by meaning. Once split, forever split.
+- Replicas write only opinions: the sole client-authored Loro updates in
+  the system are project/session/tip entries; block placement, order,
+  and all content stay server-authored. Peer writes outside opinion
+  containers remain a protocol violation.
 - Deleting a session tombstones an opinion and never deletes blocks;
   retention policy is a future thread, not a gap.
 - Server serves the pinned loro-crdt WASM itself (never a CDN);
@@ -164,9 +184,12 @@ context assembly (now change 4 — the load-bearing server gap), the shell
   (React 19); canvas-as-base (dead); session/project model and tip
   contract; declarative-only rendering.
 - Open for change 4: ancestor truncation cap and marker form.
-- Open for change 5: split from any block vs prompts-only; exact
-  settings grammar for the roots list; debug endpoint shape. design.md
-  items, not gaps.
+- Open for change 5: the write-back lane's validation model and the
+  persistence path for opinion updates that accompany no block row;
+  split from any block vs prompts-only; exact settings grammar for the
+  roots list; debug endpoint shape. design.md items, not gaps — except
+  the write-back lane, which is a real contract inversion and the
+  heaviest thing change 5 carries.
 - Open for change 7: Loro-synced viewport vs localStorage-only (defer;
   localStorage stands until multi-user cameras have a use-case).
 - Open for change 8: fragment reference-jump semantics in the context

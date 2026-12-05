@@ -41,7 +41,9 @@
               pkgs.openssl # native-tls for SQLx/Axum
               pkgs.sqlite
 
-              # frontend: Nuxt 4 (engines: ^22.22.3 || ^24.15.0 || >=26)
+              # frontend tooling: web/ pnpm workspace (chat-first React
+              # shell planned, PLAN.md change 7; engines: ^22.22.3 ||
+              # ^24.15.0 || >=26)
               pkgs.nodejs # 24.x
               pkgs.pnpm
               pkgs.bun
