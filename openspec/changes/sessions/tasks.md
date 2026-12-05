@@ -46,21 +46,28 @@
       frame over bound → close before doc work; rate breach → close,
       other peers unaffected; nonexistent tip rejected; path outside
       roots, `..`-bearing, look-alike sibling, and live-path-colliding
-      projects each rejected; unknown extra field relayed verbatim;
-      restart → fresh joiner's catch-up carries full entity state.
+      projects each rejected; path under a declared root that does not
+      exist on disk ACCEPTED; dangling project ref and absurd-but-
+      well-shaped title/name/tombstone values accepted and relayed
+      verbatim; unknown extra field relayed verbatim; restart → fresh
+      joiner's catch-up carries full entity state.
 
 ## 3. Context preview endpoint
 
-- [ ] 3.1 Extract the change-4 assembler so `/debug/context?parent=<id>`
-      and `run_turn` call the same function; GET handler returns
-      `{parent, truncated:{applied, dropped}, messages:[…]}`; unknown id
-      404; walk failure 500 opaque.
-- [ ] 3.2 Test: preview at X (chain-ending-at-X form) plus the new
-      prompt as a final user message reproduces the exact messages a
-      real turn at parent X sends, run through the same assembler so
-      cap interplay matches (shared fixture with the change-4
-      witnesses); previews leave store+doc byte-unchanged; unknown id
-      404.
+- [ ] 3.1 Call the change-4 assembler from `/debug/context?parent=<id>`
+      (shared entry with `run_turn`), extending its return to
+      `{messages, dropped: Option<usize>}` if needed — the truncation
+      marker is formatted by `run_turn` at request build and is NOT
+      part of the returned list; GET handler returns
+      `{parent, truncated:{applied, dropped}, messages:[…]}`; unknown
+      id 404; walk failure 500 opaque.
+- [ ] 3.2 Test: preview at X (chain-ending-at-X, pre-marker form) plus
+      the new prompt as a final user message reproduces the exact
+      ancestor messages a real turn at parent X sends (marker included
+      in the live request only when its dropped count is non-null),
+      run through the same assembler so cap interplay matches (shared
+      fixture with the change-4 witnesses); previews leave store+doc
+      byte-unchanged; unknown id 404.
 
 ## 4. Web: disposable inspector
 
@@ -77,9 +84,9 @@
 - [ ] 4.2 Session model client-side: entity map + order list readers
       (order-list ids may reference missing/tombstoned entries —
       filter); block→session badge derivation (block on tip's `parents`
-      chain); vitest units for chain membership, badges across a split,
-      tombstone filtering, inert text rendering (markup in names/titles
-      yields text nodes, not elements).
+      chain); vitest units in `web/test/` for chain membership, badges
+      across a split, tombstone filtering, inert text rendering (markup
+      in names/titles yields text nodes, not elements).
 - [ ] 4.3 Inspector UI on the stub page: projects▸sessions tree with
       tips and pending/unsaved markers, per-message split button
       (authors session entry + order insert), project-creation form
@@ -96,8 +103,10 @@
       blocked-store assertion proves splits created zero block rows;
       B's `/debug/context` at each tip shows the shared prefix and the
       divergent tails; after a turn completes, A's staged tip-move lands
-      and B observes the session tip equal to the new response id; a
-      write touching `order` from a client still severs.
+      and B observes the session tip equal to the new response id; the
+      null-tip session's first prompt commits as a root block; after a
+      tombstone, `GET /blocks` still serves that session's full history;
+      a write touching `order` from a client still severs.
 
 ## 6. Gates and scope
 
@@ -105,7 +114,7 @@
       `cargo test -p server`, `pnpm -C web build`, `pnpm -C web test`,
       `openspec validate sessions --strict` green.
 - [ ] 6.2 `git diff --stat` confined to `server/src/{doc,sync,app,
-      settings*,store/mod}`, `server/tests/*`, `web/src/*`, migrations
-      untouched, and this change directory; realtime-sync requirement
-      text replaced at archive (REMOVED + ADDED delta), not edited in
-      place now.
+      settings*,store/mod,context}`, `server/tests/*`, `web/{src,test}/*`,
+      migrations untouched, and this change directory; realtime-sync
+      requirement text replaced at archive (REMOVED + ADDED delta), not
+      edited in place now.

@@ -107,13 +107,13 @@ peer.
   (tombstoning releases the path)
 
 ### Requirement: The inspector makes the session model visible
-The client page SHALL render, from the synced document alone: the
-project/session tree in display order, each session's tip marked, a
-split affordance on every displayed message, a badge on each block
-naming every session whose chain includes it, and a context preview of
-the selected session's tip (an empty context when the tip is null).
-All entity text SHALL render inertly, never as markup. The surface is
-disposable: the shell (change 7) replaces it.
+The client page SHALL render the project/session tree in display order
+with tips marked, a split affordance on every displayed message, and
+per-block session badges — all derived from the synced document alone —
+plus a context preview of the selected tip sourced from the
+context-preview read surface (empty when the tip is null). All entity
+text SHALL render inertly, never as markup. The surface is disposable:
+the shell (change 7) replaces it.
 
 #### Scenario: Badges track shared ancestry
 - **WHEN** a session is split at block X and both sessions continue

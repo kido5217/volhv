@@ -65,14 +65,17 @@ ops (all ops already known — benign resend) ⇒ inert drop: no persist,
 no relay, no close. Touched containers outside the allow-list (mixed
 included — the whole frame is the unit) ⇒ apply nothing, close
 (preserves today's sever semantics verbatim for content writes).
-All-clean-and-inside ⇒ schema pass (D3) on entries the frame creates or
-modifies; failure ⇒ `err` frame, connection stays open; success ⇒
-import into the live doc under the commits guard, persist the BLOB via
-a new `Store::persist_opinion_update` (one-statement transaction on the
+All-clean-and-inside (the fork phase is the transport/container
+prefilter — no state-dependent checks) ⇒ take the commits guard and
+run the schema pass (D3) against the LIVE doc, so the state-dependent
+check (path uniqueness) sees exactly the state the import will mutate;
+failure ⇒ `err` frame, connection stays open; success ⇒ import within
+the same guard hold, persist the BLOB via a new
+`Store::persist_opinion_update` (one-statement transaction on the
 existing `loro_update` table — update-only, no block row; triggers and
-boot replay unchanged), broadcast to all peers. The commits guard
-serializes validate-then-import, so two concurrent same-path creates
-cannot both pass (D3). Double-failure unwind follows `commit_with`'s
+boot replay unchanged), broadcast to all peers. Validating under the
+guard is what makes two concurrent same-path creates impossible to both
+pass (D3): the loser's uniqueness check sees the winner's entry. Double-failure unwind follows `commit_with`'s
 sticky `recovery_required` posture (#345). Fork-per-frame replays full
 history: acceptable at LAN interactive rates (hundreds of ops), and the
 same recovery-tested pattern; a future perf pass may apply directly with
@@ -121,8 +124,9 @@ immediately behind a pending marker, and sends
 satisfied at the server. The ordinary relay echo (the author receives
 it like every peer) is the commit ack: applied to the syncing doc,
 staging re-forks from it. Schema rejection returns `err` (new code
-**4 = opinion-schema-violation**, extending the D6 byte table's error
-codes; container-gate sever needs no code — the connection dies as
+**4 = opinion-schema-violation**, extending the walking-skeleton frame
+byte table's error codes (sync.rs); container-gate sever needs no code
+— the connection dies as
 today); the client discards the staged ops — they existed only in
 staging, so nothing needs compensating away. A pending marker past its
 timeout marks the entry unsynced (retry re-exports staging after
@@ -140,17 +144,22 @@ validity is existence-only; "prompts-only" would be a UI filter, not a
 domain rule.
 
 ### D6 `/debug/context?parent=<id>`
-GET, no auth beyond the LAN posture, no side effects. Reuses the exact
-change-4 assembly function; response
-`{parent, truncated: {applied, dropped}, messages: [{role, content}]}`.
-Unknown id → 404 like block reads; a walk failure → 500 with the same
-opaque posture as other read-surface errors. The preview is the
-**pre-prompt form**: the chain ends at `parent`. A live turn adds its
-own prompt as the final user message, so its request is the same
-assembler's output over `preview.messages ++ [user: prompt]` — the +1
-can shift truncation by one dropped ancestor near the cap. It is
-deliberately named `debug`: not a product API, expected to keep pace
-with the assembler but free to change shape.
+GET, no auth beyond the LAN posture, no side effects. Calls the change-4
+assembler (its second consumer, named in context-turns task 2.1),
+extending the assembler's return shape to `{messages,
+dropped: Option<usize>}` if change 4's landed form lacks the structured
+count — the truncation marker stays a REQUEST-formatting concern
+(run_turn builds it from `dropped`; change 4's spec: markers never
+count against the 512 cap), never part of the returned `messages`.
+Response `{parent, truncated: {applied, dropped}, messages:
+[{role, content}]}` — messages pre-prompt, pre-marker. Unknown id →
+404 like block reads; a walk failure → 500 with the same opaque posture
+as other read-surface errors. A live turn's ancestor list is the same
+assembler over `preview.messages ++ [user: prompt]` — the +1 can shift
+truncation by one dropped ancestor near the cap, and the marker appears
+iff the LIVE dropped count is non-null. Deliberately named `debug`: not
+a product API, expected to keep pace with the assembler but free to
+change shape.
 
 ### D7 Inspector on the vanilla page, derived not stored
 All tree/badge math derives client-side: a block belongs to session S
@@ -162,8 +171,9 @@ entities render struck-through, un-deletable from UI but allowed by
 protocol (D8 below). All entity text — names, titles, paths — renders
 inertly (plain text nodes, never HTML-interpreted): opinion entries are
 peer-authored and this is the first client→all-peers text channel.
-No new web deps; the inspector is TS in the existing stub page, deleted
-by change 7.
+No new web deps — client-minted ULIDs (D1) come from a small hand-rolled
+module in `web/src`, not an npm package; the inspector is TS in the
+existing stub page, deleted by change 7.
 
 ### D8 Tombstone is a flag, order lists never churn
 Delete sets `deleted: true` on the entry; the order lists stay as-is
