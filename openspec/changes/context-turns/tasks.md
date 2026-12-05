@@ -36,7 +36,10 @@
       block-messages (prompt included) with leading marker naming the
       drop count; chain of exactly the cap has no marker; wrong-shape
       payload appended via the store's valid-JSON path (e.g.
-      `{"nope":1}`) fails assembly, not silent skip; over-cap chain
+      `{"nope":1}`) fails assembly, not silent skip; raw-planted
+      non-JSON payload (out-of-band INSERT into the TEXT column,
+      cycle-test precedent) also fails — guarding D3's
+      store-unreachable-but-named invalid-JSON branch; over-cap chain
       whose oldest ancestors carry wrong-shape payloads (blocks
       truncation would drop) still fails — D3 checks envelopes over the
       full walked path before truncation (reuses the over-cap fixture);

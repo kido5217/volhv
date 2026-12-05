@@ -55,8 +55,12 @@ useful chat UI (change 7).
 
 ## Impact
 
-- `server/src/app.rs` — `run_turn` assembles context before calling the
-  provider; walk-failure path joins the existing code-3 failure route.
+- `server/src/context.rs` (new; `pub mod context;` in `lib.rs`) — the
+  assembler: ancestor walk, kind→role mapping, envelope decode, cap and
+  truncation.
+- `server/src/app.rs` — `run_turn` calls the assembler before starting
+  its timing clock; walk-failure path joins the existing code-3 failure
+  route.
 - `server/src/provider.rs` — `Provider::generate` signature; new
   `ChatMessage`/role types; `HttpProvider` request body;
   `ScriptedProvider` request recording.
