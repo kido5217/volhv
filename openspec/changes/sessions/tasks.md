@@ -18,9 +18,10 @@
       fields + types, `deleted` absent-or-true, entry ≤ 64 KiB, unknown
       fields ignored; `tip` null-or-existing-block via `store.get`;
       project path: component-wise containment (no `.`/`..`,
-      strict-descendant only), uniqueness among live projects, no fs
-      access); lane bounds (frame ≤ 1 MiB checked before the fork,
-      per-connection token bucket).
+      strict-descendant only), uniqueness among live projects on
+      normalized paths enforced on every write leaving a project live
+      (create, re-point, undelete), no fs access); lane bounds (frame
+      ≤ 1 MiB checked before the fork, per-connection token bucket).
 - [ ] 2.2 Gate path: on peer `0x02` frames, fork the doc, import with
       outcome inspection (touched containers, pending ops, rolled-back
       ops, applied count): undecodable/pending/rolled-back ⇒ sever,
@@ -32,7 +33,9 @@
       validate-then-import for path uniqueness), persist the BLOB via
       a new `Store::persist_opinion_update` (update-only transaction
       on the existing table, no block row), broadcast to all peers.
-      Bound breach ⇒ sever. Double-failure keeps the sticky
+      Entry check mirrors `commit_with`'s `recovery_ok()?`: while the
+      doc requires recovery, sever with nothing imported/persisted/
+      relayed. Bound breach ⇒ sever. Double-failure sets the sticky
       `recovery_required` posture.
 - [ ] 2.3 Integration tests (`server/tests/opinion_writeback.rs`,
       doc-service + ws level): content-container write severed with
@@ -49,8 +52,10 @@
       projects each rejected; path under a declared root that does not
       exist on disk ACCEPTED; dangling project ref and absurd-but-
       well-shaped title/name/tombstone values accepted and relayed
-      verbatim; unknown extra field relayed verbatim; restart → fresh
-      joiner's catch-up carries full entity state.
+      verbatim; undelete into a since-claimed folder → err-4 (path
+      `/a/b` equals `/a/b/`); opinion frame while recovery-required →
+      severed, nothing persisted; unknown extra field relayed verbatim;
+      restart → fresh joiner's catch-up carries full entity state.
 
 ## 3. Context preview endpoint
 
@@ -66,7 +71,10 @@
       ancestor messages a real turn at parent X sends (marker included
       in the live request only when its dropped count is non-null),
       run through the same assembler so cap interplay matches (shared
-      fixture with the change-4 witnesses); previews leave store+doc
+      fixture with the change-4 witnesses); UPDATE the change-4
+      context_assembly witnesses to the re-shaped assembler (marker
+      asserted at request-build via `last_messages`, not in the
+      assembler return) — green; previews leave store+doc
       byte-unchanged; unknown id 404.
 
 ## 4. Web: disposable inspector
@@ -78,15 +86,21 @@
       from the synced doc); err-4 discards staged ops (nothing to
       compensate in the syncing doc — never stage into it); pending
       marker past timeout → unsynced state, retry re-exports after
-      resync or user discards; tip-move authored here: when a turn's
+      resync or user discards; ids minted by the 4.2 hand-rolled
+      module; tip-move authored here: when a turn's
       response commit arrives on the sync plane, rewrite the session
       entry `tip` to that response id (one op, staged like any write).
 - [ ] 4.2 Session model client-side: entity map + order list readers
       (order-list ids may reference missing/tombstoned entries —
       filter); block→session badge derivation (block on tip's `parents`
-      chain); vitest units in `web/test/` for chain membership, badges
-      across a split, tombstone filtering, inert text rendering (markup
-      in names/titles yields text nodes, not elements).
+      chain); hand-rolled ULID module (26-char Crockford, same-ms
+      monotonic increment) in `web/src/` — no npm dep; vitest units in
+      `web/test/` for chain membership, badges across a split,
+      tombstone filtering, inert text rendering (markup in names/titles
+      yields text nodes, not elements), id uniqueness (two mints in one
+      ms differ and sort, N rapid mints unique), ack-applies-once (a
+      staged entry already in the synced doc renders once after
+      re-fork).
 - [ ] 4.3 Inspector UI on the stub page: projects▸sessions tree with
       tips and pending/unsaved markers, per-message split button
       (authors session entry + order insert), project-creation form

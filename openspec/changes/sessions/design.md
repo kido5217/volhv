@@ -102,9 +102,12 @@ orphaned). Path check — component-wise, no filesystem access: reject any
 continue** one `projects.roots` entry's components (exact match or true
 descendant — `/srv/workx` is not under `/srv/work`, which a naive
 string-prefix check would accept); and the path must be unique among
-live (untombstoned) projects at create and rename — re-pointing a live
-project onto a sibling's folder would collapse PLAN's "folder =
-project"; tombstoning releases the path. Existence is explicitly not
+live (untombstoned) projects — enforced on ANY accepted write that
+leaves a project live (create, re-point, or flipping `deleted` away),
+compared on normalized component-wise paths (`/a/b` = `/a/b/`) under
+the commits guard: re-pointing onto a sibling's folder would collapse
+PLAN's "folder = project"; tombstoning releases the path, undeleting
+contends for it again. Existence is explicitly not
 required; symlinks that escape a root are an operator-trust boundary,
 stated in Risks. Lane bounds ride the same frame path: frame ≤ 1 MiB
 (check before the fork), token-bucket rate per connection (constants;

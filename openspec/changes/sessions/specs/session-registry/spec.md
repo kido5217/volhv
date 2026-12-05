@@ -101,8 +101,9 @@ peer.
 - **THEN** the write is rejected without any filesystem resolution
 
 #### Scenario: Live path collision rejected
-- **WHEN** a create or rename points a live project at a folder another
-  live project already claims
+- **WHEN** a create, rename, or undelete points a live project at a
+  folder another live project already claims (paths compared normalized,
+  component-wise)
 - **THEN** the write is rejected, so no folder ever names two projects
   (tombstoning releases the path)
 

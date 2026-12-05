@@ -24,6 +24,18 @@ SHALL be dropped inertly: no persist, no relay, no close.
 - **THEN** the frame changes nothing, persists nothing, relays nothing,
   and the connection stays open
 
+### Requirement: The opinion lane refuses an untrusted document
+While the document is in its recovery-required state, the server SHALL
+sever peer update frames as protocol violations, importing, persisting,
+and relaying nothing — the posture that already refuses block commits
+and sync handshakes extends to the opinion lane unchanged.
+
+#### Scenario: Opinion frame during recovery is severed
+- **WHEN** a peer sends an opinion update frame while the document
+  requires recovery
+- **THEN** the connection is closed and the frame is imported into no
+  document, persisted in no log, and relayed to no peer
+
 ### Requirement: Peer document updates are accepted only within opinion containers
 A frame whose import fully applies but changes any container outside
 the opinion allow-list (project and session entries and their display
