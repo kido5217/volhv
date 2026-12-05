@@ -1,0 +1,103 @@
+# Spec Delta
+
+## ADDED Requirements
+
+### Requirement: Projects and sessions are client-authored opinions
+The synced document SHALL provide named opinion containers holding
+projects (`{id, name, path}`) and sessions (`{id, project, title, tip}`)
+plus a display order for each kind, created and edited by clients
+through the write-back lane. The block tree SHALL remain the only
+server-side conversation truth: a session's context is defined entirely
+by its tip block, and submitting a turn SHALL require nothing beyond the
+existing prompt submission whose parent is the tip.
+
+#### Scenario: Session created in one browser appears in another
+- **WHEN** one client creates a project and a session inside it
+- **THEN** a second connected client's session tree shows the same
+  project and session with identical fields
+
+#### Scenario: A turn needs only the tip
+- **WHEN** a client submits a prompt with a session's tip block as
+  parent
+- **THEN** the turn proceeds like any other, and the session fields play
+  no part server-side beyond being synced text
+
+### Requirement: Split forks a session at any block, forever
+A client SHALL be able to create a session whose tip is any committed
+block id (a split). The new session's context is the walked chain from
+that block to root — physically shared with any session whose chain
+passes through the same block. No block SHALL be copied or created by a
+split. No operation SHALL merge or re-parent sessions: once split,
+forever split.
+
+#### Scenario: Split shares history and diverges forward
+- **WHEN** a session is split at a block, the original continues to a
+  second response, and the fork turns from the split block
+- **THEN** the original's later blocks are absent from the fork's
+  context and vice versa, while everything up to the split block appears
+  in both, and the store gained no blocks from the split itself
+
+#### Scenario: Duplicate split mints no blocks
+- **WHEN** a split is performed
+- **THEN** the block store's contents are byte-identical before and
+  after, apart from blocks any subsequent turn commits
+
+### Requirement: Tip identifies the session's next turn parent
+Each session's tip SHALL be either null (empty session: the next prompt
+commits as a root under that session) or an existing committed block id,
+validated for existence (never for meaning) when written. Clients move
+the tip when the turn's response commit arrives on the sync plane.
+
+#### Scenario: Empty session tips null
+- **WHEN** a session is created without a split point
+- **THEN** its tip is null, and its first prompt commits as a root block
+
+#### Scenario: Nonexistent tip refused at write
+- **WHEN** a client authors a session entry whose tip names no committed
+  block
+- **THEN** the write is rejected by the server's schema gate and no peer
+  observes the entry
+
+### Requirement: Deleting a session or project tombstones the opinion only
+Deletion of a session or project SHALL set a tombstone flag on the
+entity entry. Tombstoned entities SHALL render as deleted and SHALL NOT
+be offered for new turns. Every block the session ever touched SHALL
+remain readable, and the tombstone flag SHALL itself be an editable
+opinion (un-deleting is permitted; blocks are unaffected either way).
+
+#### Scenario: Deleted session's blocks outlive it
+- **WHEN** a session with committed history is deleted
+- **THEN** its entity renders as tombstoned, while every block of its
+  history is still served by the block read surfaces
+
+### Requirement: Project paths are confined to declared roots
+A project entry's path SHALL be an absolute path under one of the
+`projects.roots` declared in settings, checked by the server when the
+entry is written. The path SHALL NOT be required to exist. Entries
+naming a path outside every declared root SHALL be rejected and SHALL
+not reach any peer.
+
+#### Scenario: Path outside the roots rejected
+- **WHEN** a client authors a project whose path is outside every
+  declared root
+- **THEN** the write is rejected, peers never see it, and the rejecting
+  client can detect the rejection
+
+#### Scenario: Not-yet-existing path accepted
+- **WHEN** a project's path lies under a declared root but does not
+  exist on the server's filesystem
+- **THEN** the write is accepted (the anchor is validated, not created)
+
+### Requirement: The inspector makes the session model visible
+The client page SHALL render, from the synced document alone: the
+project/session tree in display order, each session's tip marked, a
+split affordance on every displayed message, a badge on each block
+naming every session whose chain currently includes it, and a context
+preview pane showing the assembled context of the selected session's
+tip. This surface is explicitly disposable: it exists to exercise and
+demonstrate the model until the shell (change 7) replaces it.
+
+#### Scenario: Badges track shared ancestry
+- **WHEN** a session is split at block X and both sessions continue
+- **THEN** blocks up to and including X carry both sessions' badges and
+  each side's later blocks carry only their own
