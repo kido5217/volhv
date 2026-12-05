@@ -81,7 +81,10 @@ settings — one knob, no config surface until there is a second user.
 
 ### D5 Walk failures ride the existing turn-failure route
 Assembly runs at the top of `run_turn` (the task detached from the
-connection, #344). Walk error, cycle, or payload-decode error ⇒ provider
+connection, #344), **before the timing clock starts**: `t0` stays
+immediately before `generate` (app.rs:339-340, contractual per its
+comment), so provenance `ttft_ms`/`total_ms` keep meaning provider work,
+not DB walks. Walk error, cycle, or payload-decode error ⇒ provider
 never called, no response block committed, `end_turn` clears the turn's
 ephemeral presence, `broadcast_turn_failure(prompt_id)` notifies replicas
 (code-3) — identical to pre-stream provider failure semantics; the busy

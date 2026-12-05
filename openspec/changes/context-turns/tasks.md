@@ -42,14 +42,17 @@
       `ancestors_reports_a_planted_cycle_instead_of_hanging`); content
       fidelity fixture — a prompt with leading/trailing whitespace,
       quotes, and non-ASCII (POST /turn commits the untrimmed text) —
-      appears byte-equal as message content; assembly stores nothing —
-      `history()` payloads and provenance byte-identical before and
-      after assembly-served turns.
+      appears byte-equal as message content; `{"text":5}` (valid JSON,
+      non-string `text`) as a second planted shape — the other branch of
+      2.1's decode error; assembly stores nothing — calling assembly
+      directly leaves `history()` zero-diff, including length.
 
 ## 3. Wire into the turn
 
 - [ ] 3.1 `run_turn` assembles at task start (detached task, before any
-      provider call) and calls `generate(&messages)`; on assembly error
+      provider call and before `t0` — the timing clock stays immediately
+      before `generate`, app.rs:339) and calls `generate(&messages)`;
+      on assembly error
       follow D5: `end_turn` + `broadcast_turn_failure(prompt_id)`, no
       response block, provider never called.
 - [ ] 3.2 Turn-level test: second scripted turn's `last_messages()`
@@ -70,7 +73,10 @@
 - [ ] 4.1 Process e2e over that socket (`signature_e2e` precedent):
       second turn's HTTP body `messages` array is exactly
       `[{"role":"user","content":P1},{"role":"assistant","content":R1},{"role":"user","content":P2}]`
-      — byte-level proof of the assembled request.
+      — byte-level proof of the assembled request. The literal is
+      role-first, which requires serde field-order serialization of the
+      `ChatMessage` struct (a `json!` map would alphabetize keys to
+      `content`-first; the repo's own hazard note: app.rs:523-525).
 
 ## 5. Gates and cleanup
 

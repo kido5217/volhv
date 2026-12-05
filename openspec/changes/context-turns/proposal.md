@@ -60,8 +60,10 @@ useful chat UI (change 7).
 - `server/src/provider.rs` — `Provider::generate` signature; new
   `ChatMessage`/role types; `HttpProvider` request body;
   `ScriptedProvider` request recording.
-- Existing integration/process tests (scripted provider contract tests,
-  `signature_e2e` fake-provider socket) adapt to the new trait shape;
-  the fake-provider socket witness asserts the `messages` array.
+- The shared loopback fake socket in `server/tests/common` gains
+  request-body capture (task 4.0) so the process witness can assert the
+  `messages` array; the provider contract tests
+  (`provider_http`/`_retry`/`_budgets`/`_scripted`) and `lifecycle`
+  adapt to the trait-shape change.
 - No wire-format change: `POST /turn`, the sync plane, the block schema,
   and the provenance envelope are untouched. No new settings.
