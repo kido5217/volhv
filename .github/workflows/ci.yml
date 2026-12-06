@@ -27,6 +27,14 @@ jobs:
       - name: Cargo tests
         run: nix develop --command cargo test --workspace
 
+      - name: Test runs leave the checkout clean
+        run: |
+          # Generated test artifacts (e.g. the Loro fixtures) must be git-
+          # ignored, never tracked: a tracked output dirties every local run
+          # and invites accidental binary commits. Any dirt here fails.
+          git status --porcelain
+          test -z "$(git status --porcelain)"
+
       - name: Loro lockstep guard
         run: nix develop --command ./scripts/check-loro-pair.sh
 
