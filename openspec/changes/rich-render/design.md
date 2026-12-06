@@ -92,9 +92,14 @@ insertion (find `[data-render-state="hydrating"]` → dynamic `import()`
 the module → `render(source, el)`; throw ⇒ `fallback` + one-line
 reason (reason line and any chrome built via `createElement` +
 `textContent` — no raw-HTML strings in this path either), source was
-already visible; a sanitized graphic that comes
-back **empty** also lands in `fallback` with a "content removed by the
-sanitizer" reason — blank silence is banned). A message-level guard
+already visible; a sanitized graphic whose output
+carries **no renderable content** — byte-empty, or only empty
+containers survive (`<svg></svg>`, `<svg><g></g></svg>`: probed on
+dompurify 3.5.1 — root-wrapped forbidden children always leave the
+root; byte-emptiness is the rare rootless case) — lands in `fallback`
+with a "content removed by the sanitizer" reason; the trigger is
+content-emptiness, never byte-emptiness alone — blank silence is
+banned). A message-level guard
 wraps each block's render: a throw below block scope anywhere in the
 shared pipeline (parser, router, bridge, serializer, sanitizer) lands
 the whole message in its plain `textContent` view with the container
@@ -177,10 +182,12 @@ init guard (keeps vitest able to import modules without a page).
 Every class passes `htmlProfile` or `svgProfile` — no exemptions,
 including `chart` (D3 renders through `svgProfile` now). Adversarial
 fixture file: `<script>`, `img onerror`, SVG `<script>` +
-`href="javascript:"`, MathML mutation-XSS probe, and a wholly
-forbidden `<foreignObject>` svg whose sanitized output is empty —
-task 2.1 pins that empty-output trigger; task 4.3 asserts the
-`fallback` landing at the hydrator's stage, not a blank block (D2).
+`href="javascript:"`, MathML mutation-XSS probe, and two wholly-
+forbidden svg shapes — a rootless content-free fragment (sanitizes
+byte-empty; probed) and a root-wrapped foreignObject/animate/set-only
+fence (sanitizes to contentless `<svg></svg>`; probed). Task 2.1 pins
+both D2 content-emptiness triggers; task 4.3 asserts the `fallback`
+landing at the hydrator's stage, not a blank block (D2).
 
 ### D5 Streaming = same pipeline + repair pre-pass + block cache
 Ephemeral onChange calls `renderInto(pane, text)` where `text` passes a

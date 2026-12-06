@@ -19,9 +19,12 @@
       being `htmlProfile` anchors keeping their href); adversarial
       fixture suite
       (script tag, `img onerror`, SVG script + javascript href, MathML
-      mutation probe, and a wholly forbidden `<foreignObject>` svg
-      sanitizing to empty output — the trigger for D2's empty-output
-      fallback) plus the egress-channel set (CSS `@import
+      mutation probe, and both wholly-forbidden svg shapes —
+      rootless content-free (byte-empty after sanitize) and
+      root-wrapped `foreignObject`/animate/set-only (contentless
+      `<svg></svg>` after sanitize; probed) — the pair pinning D2's
+      content-emptiness triggers) plus the egress-channel set (CSS
+      `@import
       url(http://…)`, style- and paint-attribute `url()`, `<set>`
       SMIL, svg `<a href>`, svg `<image href>`, markdown `img` with
       absolute src, and an absolute-URL `srcset` case; positive
@@ -30,7 +33,8 @@
       every fixture renders with
       zero executable trace, no fetch-triggering absolute or
       protocol-relative URL survives, and the positive controls are
-      untouched. Gate: vitest.
+      untouched, and the absolutely-sourced markdown `img` keeps its
+      alt text. Gate: vitest.
 
 ## 3. Pipeline + router
 
@@ -83,16 +87,18 @@
       rejecting loader, SVG renderer → `View#toSVG()` → `svgProfile`
       sanitize): valid spec renders; malformed JSON and invalid schema
       each fall back naming the reason; a `data.url` fixture and a
-      signal-expression fixture (`fetch('http://evil')`) each fall
-      back with a rejection reason and a fetch spy shows zero
-      requests.
+      signal-expression fixture (`fetch('http://evil')`) each land
+      with `data-render-class="chart"` and
+      `data-render-state="fallback"` plus the rejection reason — the
+      fetch spy shows zero requests.
 - [ ] 4.3 `svg` fence: parse + svgProfile only; malicious-svg fixture
       renders stripped, benign renders whole. Check: vitest — the
       malicious fixture renders benign with zero `script` elements;
-      a wholly forbidden `svg` fence (everything stripped) lands with
+      wholly forbidden `svg` fences of BOTH shapes (byte-empty output
+      and contentless `<svg></svg>`) land with
       `data-render-state="fallback"` and the sanitizer reason — never
-      an empty region (asserts D2's empty-output fallback here, at
-      the hydrator's stage).
+      an empty region (asserts D2's content-emptiness fallback here,
+      at the hydrator's stage).
 - [ ] 4.4 `dot` via @viz-js/viz (wasm embedded in the engine's own JS
       — probed; no separate `.wasm` asset exists): valid digraph
       renders; garbage falls back. Check: the lazy `dot` chunk sits
@@ -136,5 +142,6 @@
       every fence class renders, plus a markdown image and a
       CSS/paint-URL svg fixture attempted, browser Network tab shows
       zero requests leaving the origin, and a fresh fence-free page
-      load requests zero renderer chunks — the chunk-level proof of
-      lazy loading that 3.2's import spy cannot make).
+      load paints with zero renderer-chunk requests — the
+      chunk-level proof of lazy loading that 3.2's import spy cannot
+      make).
