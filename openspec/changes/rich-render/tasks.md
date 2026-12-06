@@ -16,8 +16,12 @@
       `href`/`src`); adversarial fixture suite (script tag, `img
       onerror`, SVG script + javascript href, MathML mutation probe,
       and a wholly forbidden `<foreignObject>` svg sanitizing to empty
-      output — the trigger for D2's empty-output fallback) — every
-      fixture renders with zero executable trace. Gate: vitest.
+      output — the trigger for D2's empty-output fallback) plus the
+      egress-channel set (CSS `@import url(http://…)`, style- and
+      paint-attribute `url()`, `<set>` SMIL, svg `<a href>`, markdown
+      `img` with absolute src) — every fixture renders with zero
+      executable trace and no absolute URL or protocol-relative ref
+      survives any attribute or CSS value. Gate: vitest.
 
 ## 3. Pipeline + router
 
@@ -59,12 +63,17 @@
       `foreignObject` control is stripped) and assert the
       stub-contract captures `securityLevel: "strict"`,
       `startOnLoad: false`, `htmlLabels: false` on the `initialize`
-      call; stub-contract test for the engine interface.
+      call; a fence carrying a `%%{init}%%`/frontmatter directive that
+      re-enables HTML labels lands in `fallback` via the
+      engine-output `<foreignObject` guard (not a silent
+      label-less `rendered`); stub-contract test for the engine
+      interface.
 - [ ] 4.2 `chart` (vegaLite.validate → `compile` → vega View with
       rejecting loader, SVG renderer → `View#toSVG()` → `svgProfile`
       sanitize): valid spec renders; malformed JSON and invalid schema
-      each fall back naming the reason; a `data.url` fixture falls
-      back with a load-rejection reason and a fetch spy shows zero
+      each fall back naming the reason; a `data.url` fixture and a
+      signal-expression fixture (`fetch('http://evil')`) each fall
+      back with a rejection reason and a fetch spy shows zero
       requests.
 - [ ] 4.3 `svg` fence: parse + svgProfile only; malicious-svg fixture
       renders stripped, benign renders whole.
@@ -107,5 +116,6 @@
       happy-paths run headless in vitest and which shipped as
       stub-contract + manual README check line; PR body carries the
       list and the manual offline-LAN verification (isolated host,
-      every fence class renders, browser Network tab shows zero
-      requests leaving the origin).
+      every fence class renders, plus a markdown image and a
+      CSS/paint-URL svg fixture attempted, and browser Network tab
+      shows zero requests leaving the origin).

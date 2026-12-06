@@ -44,7 +44,8 @@ in the client.
   executes nothing
 
 #### Scenario: Malicious svg fence is neutered
-- **WHEN** an `svg` fence embeds a script element or event handler
+- **WHEN** an `svg` fence embeds a script element, an event handler, or
+  an external `url()`/`href` reference
 - **THEN** the displayed graphic omits them and the rest of the SVG
   renders
 
@@ -97,15 +98,20 @@ message-card list.
 
 ### Requirement: Model content never triggers network egress
 Rendering model-authored content SHALL NOT issue network requests:
-fence sources and their rendered forms (chart data URLs, svg image
-references, remote map or theme lookups) get no fetch from the render
-path.
+chart data URLs, markdown image sources, svg `url()`/`href`/`xlink:href`
+references (including inside CSS and paint attributes), and theme or
+map lookups all get no fetch from the render path.
 
 #### Scenario: Chart with remote data URL fetches nothing
 - **WHEN** a `chart` fence embeds a `data.url` pointing at an external
   host
 - **THEN** the block falls back to its source with a load-rejection
   reason and the network layer shows zero requests to that host
+
+#### Scenario: Markdown image with absolute URL fetches nothing
+- **WHEN** model text contains `![x](http://evil.example/pixel.png)`
+- **THEN** the network layer shows zero requests and the image renders
+  its alt text instead of a fetched bitmap
 
 ### Requirement: In-flight text renders progressively with fence repair
 Streaming text SHALL render through the same pipeline as committed text.

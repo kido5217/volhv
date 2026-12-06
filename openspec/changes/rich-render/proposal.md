@@ -27,8 +27,8 @@ framework exists to hide behind.
   `svg` fences, KaTeX HTML — passes DOMPurify before touching the DOM;
   raw model HTML stays off; no iframe, no eval, no executable artifact
   surface (declarative-only invariant); model content never triggers
-  a browser fetch (chart data-URL loaders reject, svg fetch channels
-  close).
+  a browser fetch (chart data-URL loaders reject; markdown images
+  and svg url()/href channels are scrubbed by the sanitizer hook).
 - **Honest failure**: a renderer error (bad spec, bad SVG) swaps that
   one block to a code view of its source plus a one-line reason; the
   rest of the message renders; the page never crashes and never shows a

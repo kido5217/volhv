@@ -114,9 +114,21 @@ into its own self-hosted chunk.
   old per-flowchart slot is deprecated in favor of the global one),
   and htmlLabels renders every label inside `<foreignObject>` — which
   `svgProfile` forbids — so leaving the default would strip all label
-  text and render "successfully". Security-driven tradeoff: SVG-text
-  labels (admitted by the profile) instead of HTML labels; a fixture
-  asserts label text survives the sanitize round-trip (task 4.1).
+  text and render "successfully". Per-diagram directives
+  (`%%{init}%%` / YAML frontmatter) then deep-merge **over** the
+  site config at render time (pinned-bundle `updateCurrentConfig`;
+  directive `sanitize()` only scrubs entities), so model text can
+  flip `htmlLabels` back on for its own fence — the initialize pin is
+  necessary but not sufficient. The load-bearing guard inspects the
+  engine's output **before** sanitize: an SVG containing
+  `<foreignObject` routes that block to `fallback` with an
+  "HTML-label directive rejected" reason (mechanism-independent —
+  holds whatever config surface directives reach). `securityLevel`
+  is directive-overridable the same way and grants nothing: `on*`
+  attributes are stripped, absolute URLs (svg `<a href>` included)
+  are dropped, and foreign content is refused regardless. Tradeoff:
+  SVG-text labels instead of HTML labels; fixtures pin label
+  survival and the directive override (task 4.1).
 - `chart`: `vegaLite.validate(spec)` first (errors ⇒ fallback with the
   validation messages); then `vegaLite.compile(spec).spec` into a
   `vega.View` (SVG renderer, no page container, and an explicit
@@ -126,10 +138,14 @@ into its own self-hosted chunk.
   loader()` and ResourceLoader falls back to the same, so a
   model-authored `data.url` would fetch a model-chosen URL **before
   any sanitizer sees the output** — rejection fails the load into
-  `fallback`. Spec-embedded signal expressions run inside vega's own
-  dataflow (the declarative DSL, same posture as Graphviz-dot), which
-  is why the spec's no-egress rule is the chart fence's belt-and-braces
-  where svgProfile is the svg fence's. The single-gate rule
+  `fallback`. Signal expressions are whitelist-compiled — probed on
+  the pinned build: unknown functions throw `Unrecognized function:
+  fetch` at parse (⇒ `fallback`), assignments fail to parse, and
+  unknown identifiers never resolve to JS globals (`parseInt` →
+  `undefined`) — so expressions add no execution or egress channel
+  beyond the declarative DSL; no `exprGlobalScope` pin is needed
+  (probed: no difference), and a signal-fetch fixture holds the claim
+  under the fetch spy (task 4.2). The single-gate rule
   stays literal: chart output passes the sanitizer like every other
   class — PLAN.md names DOMPurify the only security gate.
   `vega-embed` is deliberately NOT used or installed: with actions and
@@ -153,8 +169,8 @@ init guard (keeps vitest able to import modules without a page).
 | surface | setting | why |
 |---|---|---|
 | Markdown HTML, KaTeX HTML | `htmlProfile`: `USE_PROFILES: { html: true }` | DOMPurify's raw **default allows HTML, SVG and MathML** (its own readme) — the html profile is what excludes the foreign namespaces; "defaults keep MathML off" is false and must not be relied on |
-| mermaid / vega / graphviz SVG, `svg` fences | `svgProfile`: `USE_PROFILES: { svg: true, svgFilters: true }` + `FORBID_TAGS: [script, foreignObject, animate, embed, object]` | SVG-only surface; FORBID prunes vectors the profile still admits |
-| both profiles | shared hook: strip `on*` attributes and `javascript:` URIs; `svgProfile` additionally drops absolute/protocol-relative `href`, `xlink:href`, and `src` values (`data:` stays; internal `#fragment` refs survive) | one belt-and-braces code path for all classes; a model-authored svg `<image href="http://…">` fetch channel is closed (markdown `<a href>` stays — link activation is a user gesture) |
+| mermaid / vega / graphviz SVG, `svg` fences | `svgProfile`: `USE_PROFILES: { svg: true, svgFilters: true }` + `FORBID_TAGS: [script, foreignObject, animate, animateTransform, animateMotion, set, embed, object]` | SVG-only surface; FORBID prunes vectors the profile still admits — SMIL survives the bare profile (probed), and it can mutate `href` after sanitize |
+| both profiles | shared hook: strip `on*` attributes and `javascript:` URIs; then scrub URLs generally — **no attribute value and no CSS (`<style>`, style-attribute) carries an absolute or protocol-relative URL after sanitization**, `url(...)` forms included; `data:` and `#fragment` survive | load-bearing, not belt-and-braces: probed on pinned dompurify 3.5.1, profile-only sanitization leaves `@import url(http://…)`, style- and paint-attribute `url()`, `<image href>`, `<set>` targets, and svg `<a href>` intact. The rule also covers markdown `<img src>` (absolute src dropped, alt text stands): anchor activation is a user gesture, image load is not |
 | KaTeX engine | option `output: "html"` (its default is `htmlAndMathml`) | MathML is dropped at the generator, so the html-profile gate never fights it; recorded tradeoff: the MathML branch's screen-reader semantics go away, visual HTML is unchanged — deliberate v1 posture under the single-gate model |
 
 Every class passes `htmlProfile` or `svgProfile` — no exemptions,
@@ -187,10 +203,13 @@ cards rebuild each tick, but a second module-level memo — text key →
 serialized sanitized HTML, same bounded-eviction discipline — lets a
 rebuild of unchanged text re-insert cached HTML without re-running the
 pipeline (KaTeX and the parser otherwise re-execute for every
-committed card every ~100 ms tick). Only the transient pane re-runs
-the pipeline per batch; closed fences there hit the same memo, and
-hydrated graphics hit the engine cache, so committed content never
-re-runs while its text is unchanged. The committed path renders unrepaired text; repair never
+committed card every ~100 ms tick). *Refresh* (= *repaint*) = one
+re-run of the pane pipeline. The memo stores **pre-hydration** HTML;
+the hydrator sweep runs on every re-insertion, committed cards
+included, and engine-cache hits resolve synchronously — an unchanged
+diagram never flashes its source `<pre>` between ticks. Only the
+transient pane refreshes per batch; committed content re-runs only on
+cache eviction. The committed path renders unrepaired text; repair never
 round-trips anywhere (the store owns the bytes; the transient pane is
 deleted at commit like today).
 
