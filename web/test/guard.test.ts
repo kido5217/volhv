@@ -9,8 +9,18 @@ import { EphemeralStore, LoroDoc } from "loro-crdt";
 import { describe, expect, test } from "vitest";
 
 const FIXTURES = new URL("../../server/tests/fixtures/loro/", import.meta.url);
-const fixture = (name: string): Uint8Array =>
-  new Uint8Array(readFileSync(new URL(name, FIXTURES)));
+const fixture = (name: string): Uint8Array => {
+  try {
+    return new Uint8Array(readFileSync(new URL(name, FIXTURES)));
+  } catch (e) {
+    // The Rust spike captures these bytes (untracked; CI runs it before this
+    // guard). On a bare checkout they don't exist yet — say what to run.
+    throw new Error(
+      `fixture ${name} unreadable — run \`cargo test -p server --test loro_spike\` from the repo root to capture it, then re-run this test (${(e as Error).message})`,
+      { cause: e },
+    );
+  }
+};
 
 // Values written by server/tests/loro_spike.rs when it captured these bytes.
 const META_TITLE = "walking skeleton";
@@ -18,14 +28,15 @@ const ORDER_EXPECTED = ["01JBLOCKPROMPT0000000000G", "01JBLOCKRESPONSE0000000000
 const TURN_KEY = "turn:01JBPROMPT00000000000000";
 
 // apply() re-checks each entry's timestamp against the RECEIVER's timeout
-// (stale entries are silently dropped), and committed fixtures age past any
-// finite TTL eventually — so the guard store carries ~100 years. The guard
-// verifies BYTE DECODING, not TTL expiry (loro_spike covers expiry); the
-// fixtures must decode on CI tomorrow as surely as today. A day's TTL here
-// was a silent 24 h time bomb. Live peers use 60 s; semantics under test
-// are TTL-independent. (loro-crdt logs a benign setTimeout-overflow warning
-// for the internal sweep timer; expiry itself is timestamp-gated — verified
-// on 1.19.1: entries survive past the clamped 1 ms timer.)
+// (stale entries are silently dropped), and fixtures can be applied long
+// after capture (a stale local run on dev machines) — so the guard store
+// carries ~100 years. The guard verifies BYTE DECODING, not TTL expiry
+// (loro_spike covers expiry); the fixtures must decode whenever the guard
+// runs. A day's TTL here was a silent 24 h time bomb. Live peers use 60 s;
+// semantics under test are TTL-independent. (loro-crdt logs a benign
+// setTimeout-overflow warning for the internal sweep timer; expiry itself is
+// timestamp-gated — verified on 1.19.1: entries survive past the clamped
+// 1 ms timer.)
 const FIXTURE_TTL = 3_153_600_000_000;
 
 describe("Rust -> wasm doc updates decode with the pinned loro-crdt", () => {

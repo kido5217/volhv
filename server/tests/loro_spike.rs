@@ -11,11 +11,13 @@
 //! 3. `loro::awareness::EphemeralStore` round-trips across stores: delta apply,
 //!    LWW ordering, `encode_all` snapshot, and `remove_outdated` expiry (D2).
 //!
-//! The captured byte fixtures land in `tests/fixtures/loro/` and are COMMITTED:
-//! task 7.2's cross-language guard applies them with the pinned npm `loro-crdt`
-//! before any client module is written. Running this test regenerates the
-//! fixtures (timestamps inside the bytes differ per run; the apply-and-assert
-//! contract does not).
+//! The captured byte fixtures land in `tests/fixtures/loro/` UNTRACKED (they
+//! embed per-run identity bytes and ms timestamps — no run reproduces them):
+//! task 7.2's cross-language guard (web/test/guard.test.ts) applies whatever
+//! the last capture wrote, and CI orders this suite before the web tests, so
+//! the guard always decodes bytes from the current locked `loro`. Running
+//! this test regenerates them; a bare checkout needs `cargo test -p server
+//! --test loro_spike` before the web guard can run.
 
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
