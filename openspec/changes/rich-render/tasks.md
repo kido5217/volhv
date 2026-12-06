@@ -21,14 +21,18 @@
       (script tag, `img onerror`, SVG script + javascript href, MathML
       mutation probe, and the three content-empty svg shapes —
       rootless content-free (byte-empty after sanitize; probed),
-      nested `foreignObject`, written
-      indented across lines as a model would emit it
+      root-wrapped `foreignObject`/animate-family/`<set>`-only
+      fences — the nested form written indented across lines as a
+      model would emit it
       (`<svg>\n  <g>\n    <foreignObject>…</foreignObject>\n  </g>\n</svg>`
       → whitespace-laden `<svg><g></g></svg>` residue; probed) —
-      pins RECURSIVE emptiness AND that whitespace residue does not
-      count, and the stripped-`image` remnant
-      (`<svg><image href="http://…"/></svg>` reduced by the hook to
-      a URL-less element; all three probed) — the set pinning D2's
+      pinning RECURSIVE emptiness AND that whitespace residue does
+      not count — and the URL-emptied remnant: hook-stripped
+      `<svg><image href="http://…"/></svg>` (no URL left) and the
+      stripped-husk fragment
+      (`<svg><defs><g id="i"><foreignObject>…</foreignObject></g>
+      </defs><use href="#i"/></svg>` — target survives as a husk,
+      paints nothing); all three probed) — the set pinning D2's
       content-emptiness triggers) plus the
       egress-channel set (CSS `@import url(http://…)`, style- and
       paint-attribute `url()`, `<set>` SMIL, svg `<a href>`, svg
@@ -102,7 +106,8 @@
       malicious fixture renders benign with zero `script` elements;
       wholly content-empty `svg` fences of all three 2.1 shapes
       (byte-empty, nested (`<svg><g></g></svg>` residue, indented
-      input), stripped-`image` remnant) land with
+      input), URL-emptied remnant incl. the stripped-husk `<use>`
+      sub-case) land with
       `data-render-state="fallback"` and the
       sanitizer reason — never an empty region (asserts D2's
       content-emptiness fallback here, at the hydrator's stage); a
