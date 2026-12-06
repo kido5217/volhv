@@ -3,10 +3,19 @@
 //! as "provider_scripted" and as "lifecycle". Keep the files in sync.
 
 use futures_util::StreamExt;
-use server::provider::{CompletionMeta, Provider, ProviderError, ProviderEvent, ScriptedProvider};
+use server::provider::{
+    ChatMessage, ChatRole, CompletionMeta, Provider, ProviderError, ProviderEvent, ScriptedProvider,
+};
+
+fn user(text: &str) -> ChatMessage {
+    ChatMessage {
+        role: ChatRole::User,
+        content: text.to_string(),
+    }
+}
 
 async fn collect(p: &ScriptedProvider) -> Vec<Result<ProviderEvent, ProviderError>> {
-    p.generate("ignored").collect().await
+    p.generate(&[user("ignored")]).collect().await
 }
 
 fn deltas(items: &[Result<ProviderEvent, ProviderError>]) -> Vec<String> {
@@ -17,6 +26,24 @@ fn deltas(items: &[Result<ProviderEvent, ProviderError>]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn records_the_last_request() {
+    // context-turns 1.3: replay stays byte-compatible (every test here),
+    // and the provider additionally records what it was asked for —
+    // byte-equal messages, in order; nothing before the first call.
+    let p = ScriptedProvider::new("x");
+    assert!(p.last_messages().is_none(), "no call, no record");
+    let messages = [
+        user("a"),
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: "b".to_string(),
+        },
+    ];
+    let _items: Vec<Result<ProviderEvent, ProviderError>> = p.generate(&messages).collect().await;
+    assert_eq!(p.last_messages().unwrap(), messages.to_vec());
 }
 
 #[tokio::test]

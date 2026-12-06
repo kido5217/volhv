@@ -11,7 +11,7 @@ use axum::http::{Request, StatusCode};
 use common::{End, Plan};
 use futures_util::StreamExt;
 use server::app::AppState;
-use server::provider::{HttpProvider, Provider, ProviderEvent};
+use server::provider::{ChatMessage, ChatRole, HttpProvider, Provider, ProviderEvent};
 use server::settings::{
     DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ServerSettings, Settings,
 };
@@ -43,10 +43,17 @@ fn delta(text: &str) -> String {
     format!(r#"{{"choices":[{{"delta":{{"content":"{text}"}}}}]}}"#)
 }
 
+fn user(text: &str) -> ChatMessage {
+    ChatMessage {
+        role: ChatRole::User,
+        content: text.to_string(),
+    }
+}
+
 async fn collect_all(
     p: &HttpProvider,
 ) -> Vec<Result<ProviderEvent, server::provider::ProviderError>> {
-    p.generate("x").collect().await
+    p.generate(&[user("x")]).collect().await
 }
 
 #[tokio::test]

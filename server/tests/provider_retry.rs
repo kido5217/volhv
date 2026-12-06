@@ -7,7 +7,7 @@ mod common;
 
 use common::Plan;
 use futures_util::StreamExt;
-use server::provider::{HttpProvider, Provider, ProviderEvent};
+use server::provider::{ChatMessage, ChatRole, HttpProvider, Provider, ProviderEvent};
 use std::time::{Duration, Instant};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -29,8 +29,15 @@ fn fast_backoff(url: &str) -> HttpProvider {
         .with_backoff_base(Duration::from_millis(10))
 }
 
+fn user(text: &str) -> ChatMessage {
+    ChatMessage {
+        role: ChatRole::User,
+        content: text.to_string(),
+    }
+}
+
 async fn collect_err(p: &HttpProvider) -> String {
-    let items: Vec<_> = p.generate("x").collect().await;
+    let items: Vec<_> = p.generate(&[user("x")]).collect().await;
     assert_eq!(items.len(), 1, "retry policy is terminal Err: {items:?}");
     assert!(items[0].is_err());
     items[0].as_ref().unwrap_err().to_string()
@@ -52,7 +59,7 @@ async fn rate_limit_obeys_retry_after_then_succeeds() {
         .await;
     let t0 = Instant::now();
     let items = fast_backoff(&srv.uri())
-        .generate("x")
+        .generate(&[user("x")])
         .collect::<Vec<_>>()
         .await;
     let elapsed = t0.elapsed();
@@ -107,7 +114,7 @@ async fn request_timeout_then_success() {
         .mount(&srv)
         .await;
     let items = fast_backoff(&srv.uri())
-        .generate("x")
+        .generate(&[user("x")])
         .collect::<Vec<_>>()
         .await;
     assert!(
@@ -204,7 +211,7 @@ async fn a_non_seconds_retry_after_counts_as_absent() {
         .await;
     let t0 = Instant::now();
     let items = fast_backoff(&srv.uri())
-        .generate("x")
+        .generate(&[user("x")])
         .collect::<Vec<_>>()
         .await;
     assert!(
@@ -243,7 +250,7 @@ async fn the_retry_wait_is_not_charged_to_the_first_delta_budget() {
     let provider = HttpProvider::new(srv.uri(), "gpt-test", Some("sk-test".to_string()))
         .with_first_token_budget(Duration::from_millis(300))
         .with_idle_budget(Duration::from_millis(300));
-    let items = provider.generate("x").collect::<Vec<_>>().await;
+    let items = provider.generate(&[user("x")]).collect::<Vec<_>>().await;
     assert_eq!(
         items.len(),
         2,

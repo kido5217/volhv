@@ -7,10 +7,15 @@
 //!
 //! Included by every test file that needs it (`mod common;`); subsets of
 //! the surface are used per file, hence the allow.
+//!
+//! context-turns 4.0: every request's FULL body bytes are recorded too,
+//! exposed via [`Fake::request_bodies`] — the wire-shape witness asserts
+//! what the provider actually wrote (uninterpreted, in arrival order).
 
 #![allow(dead_code)]
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -68,36 +73,59 @@ pub struct Fake {
     /// `http://{addr}` — the settings-shaped base url.
     pub url: String,
     pub requests: Arc<AtomicUsize>,
+    bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Fake {
+    /// Every recorded request body, in arrival order (context-turns 4.0).
+    pub fn request_bodies(&self) -> Vec<Vec<u8>> {
+        self.bodies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 pub fn spawn(plans: Vec<Plan>) -> Fake {
     let requests = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback bind");
     std_listener.set_nonblocking(true).unwrap();
     let listener = TcpListener::from_std(std_listener).expect("tokio adopt");
     let addr = listener.local_addr().unwrap();
     let counter = requests.clone();
+    let recorder = bodies.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(serve(listener, counter, plans));
+        rt.block_on(serve(listener, counter, recorder, plans));
     });
     Fake {
         url: format!("http://{addr}"),
         requests,
+        bodies,
     }
 }
 
-async fn serve(listener: TcpListener, counter: Arc<AtomicUsize>, plans: Vec<Plan>) {
+async fn serve(
+    listener: TcpListener,
+    counter: Arc<AtomicUsize>,
+    recorder: Arc<Mutex<Vec<Vec<u8>>>>,
+    plans: Vec<Plan>,
+) {
     // Held-open sockets for Stall/HeadersThenStall: parked forever so the
     // client experiences a live-but-silent stream.
     let mut parked: Vec<TcpStream> = Vec::new();
     loop {
         let (mut sock, _) = listener.accept().await.unwrap();
         let n = counter.fetch_add(1, Ordering::SeqCst);
-        read_request(&mut sock).await;
+        let body = read_request(&mut sock).await;
+        recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(body);
         let plan = plans[n.min(plans.len() - 1)].clone();
         match plan {
             Plan::CloseNow => drop(sock),
@@ -198,14 +226,15 @@ async fn serve(listener: TcpListener, counter: Arc<AtomicUsize>, plans: Vec<Plan
     }
 }
 
-async fn read_request(sock: &mut TcpStream) {
+async fn read_request(sock: &mut TcpStream) -> Vec<u8> {
     // Read headers, then the Content-Length body: the provider always
-    // sends a small JSON body; nothing here interprets it.
+    // sends a small JSON body; nothing here interprets it — the caller
+    // records the bytes exactly as they arrived.
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     while !buf.ends_with(b"\r\n\r\n") {
         if sock.read(&mut byte).await.unwrap_or(0) == 0 {
-            return;
+            return Vec::new();
         }
         buf.push(byte[0]);
     }
@@ -219,6 +248,7 @@ async fn read_request(sock: &mut TcpStream) {
     if length > 0 {
         let _ = sock.read_exact(&mut body).await;
     }
+    body
 }
 
 async fn write_chunk(sock: &mut TcpStream, event_line: &str) {

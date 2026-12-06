@@ -12,11 +12,12 @@ use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use server::app::AppState;
 use server::commands::serve;
-use server::provider::{HttpProvider, ScriptedProvider};
+use server::doc::SyncFrame;
+use server::provider::{ChatMessage, ChatRole, HttpProvider, ScriptedProvider};
 use server::settings::{
     DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ServerSettings, Settings,
 };
-use server::store::BlockStore;
+use server::store::{BlockDraft, BlockKind, BlockStore};
 use server::sync::{ERR_TURN_FAILURE, TAG_ERR, TAG_HELLO, frame, hello_payload};
 use sqlx::Connection as _;
 use std::net::SocketAddr;
@@ -89,6 +90,14 @@ async fn body_json(res: Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+/// A well-formed ULID, absent from any store. POST /turn parses `parent`
+/// as a ULID (400 before the assembler otherwise), so planted ids must be
+/// well-formed too: the walk guard, not the id syntax, is what's tested.
+fn fresh_ulid() -> String {
+    let mut generator = ulid::Generator::new();
+    generator.generate().unwrap().to_string()
+}
+
 async fn wait_for_history(store: &BlockStore, len: usize) -> Vec<server::store::Block> {
     for _ in 0..200 {
         let h = store.history().await.unwrap();
@@ -101,12 +110,6 @@ async fn wait_for_history(store: &BlockStore, len: usize) -> Vec<server::store::
 }
 
 const TEXT: &str = "the quick brown fox";
-
-/// An id shaped like a real one but absent from any store.
-fn ghost_id() -> String {
-    let mut g = ulid::Generator::new();
-    g.generate().unwrap().to_string()
-}
 
 // ------------------------------------------------------------ POST /turn
 
@@ -252,7 +255,7 @@ async fn unknown_parent_404_commits_nothing() {
     let store = open_store(&dir).await;
     let state = app_await(ScriptedProvider::new(TEXT), store.clone()).await;
 
-    let ghost = ghost_id();
+    let ghost = fresh_ulid();
     let res = post(&state, format!(r#"{{"parent": "{ghost}", "text": "x"}}"#)).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     assert!(
@@ -396,7 +399,7 @@ async fn read_surface_returns_exact_bytes_and_history_order() {
         ":id route is byte-exact too"
     );
 
-    let missing = get(&state, format!("/blocks/{}", ghost_id())).await;
+    let missing = get(&state, format!("/blocks/{}", fresh_ulid())).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     let garbage = get(&state, "/blocks/not-an-id".into()).await;
     assert_eq!(
@@ -1211,4 +1214,319 @@ async fn keyless_refusal_leaves_no_slot_keyed_boot_accepts() {
         "the keyed turn ran against the fake"
     );
     assert_eq!(fake.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+// -------------------------------------------- context-turns (tasks 3.2)
+
+#[tokio::test]
+async fn second_turn_request_carries_the_whole_conversation_path() {
+    // Spec "Multi-turn conversation": the SECOND turn's provider request
+    // is the full ancestor path — first prompt, the committed answer,
+    // second prompt — root-first with mapped roles (the scripted
+    // provider records what `generate` received).
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let scripted = Arc::new(ScriptedProvider::new("answer"));
+    let state = Arc::new(
+        AppState::open(store.clone(), scripted.clone())
+            .await
+            .unwrap(),
+    );
+
+    let res = post(&state, r#"{"text":"first question"}"#.to_string()).await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    drop(body_json(res).await);
+    wait_for_history(&store, 2).await;
+
+    let history = store.history().await.unwrap();
+    assert_eq!(history[1].kind, BlockKind::Response, "turn 1 answered");
+    let response_id = history[1].id.clone();
+    let res = post_accepted(
+        &state,
+        format!(r#"{{"text":"second question","parent":"{response_id}"}}"#),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    wait_for_history(&store, 4).await;
+
+    let messages = scripted.last_messages().expect("a request was recorded");
+    assert_eq!(
+        messages,
+        vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "first question".into(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "answer".into(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "second question".into(),
+            },
+        ],
+        "the second turn's request is the full ancestor path, root-first"
+    );
+}
+
+#[tokio::test]
+async fn context_walk_failure_fails_the_turn_without_response() {
+    // Spec "Context walk failure" (design D5): a committed prompt whose
+    // walked ancestor violates the text envelope takes the PRE-STREAM
+    // route — provider never called, nothing committed, ephemeral
+    // presence cleared, code-3 broadcast naming the prompt — and the
+    // prompt itself stays readable as an off-path orphan while the
+    // server keeps serving.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let scripted = Arc::new(ScriptedProvider::new("never generated"));
+    let state = Arc::new(
+        AppState::open(store.clone(), scripted.clone())
+            .await
+            .unwrap(),
+    );
+
+    // Store-legal but app-illegal: valid JSON that is not the text
+    // envelope — the door the app can never open, the guard must close.
+    let bad = store
+        .append(BlockDraft {
+            parent_id: None,
+            kind: BlockKind::Prompt,
+            payload: r#"{"nope":1}"#.to_string(),
+            provenance: None,
+        })
+        .await
+        .unwrap();
+
+    // Registered BEFORE the POST: the fan-out frame is the code-3
+    // witness (the WS layer renders TurnFailure as err code 3; the
+    // socket-level mapping is signature_e2e's process proof).
+    let mut frames = state.service.subscribe_frames();
+
+    let res = post(
+        &state,
+        format!(r#"{{"text":"poisoned lineage","parent":"{}"}}"#, bad.id),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED, "the prompt committed");
+    let prompt_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    // Frames en route may precede: the prompt's placement update and the
+    // turn-key tombstone share the ordered channel with the failure.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let frame = tokio::time::timeout_at(deadline, frames.recv())
+            .await
+            .expect("the turn failure never reached the fan-out")
+            .expect("fan-out open");
+        match frame {
+            SyncFrame::TurnFailure { prompt_id: pid } => {
+                assert_eq!(pid, prompt_id, "the failure names the failed turn");
+                break;
+            }
+            SyncFrame::Update(_) | SyncFrame::Ephemeral(_) => continue,
+        }
+    }
+
+    // Nothing committed as an answer; the prompt rides on, readable.
+    let history = store.history().await.unwrap();
+    assert_eq!(history.len(), 2, "bad ancestor + the committed prompt");
+    assert_eq!(
+        history
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Response))
+            .count(),
+        0,
+        "a failed walk commits no response"
+    );
+    let orphan = get(&state, format!("/blocks/{prompt_id}")).await;
+    assert_eq!(
+        orphan.status(),
+        StatusCode::OK,
+        "the committed prompt stays readable"
+    );
+
+    // Ephemeral presence cleared (never grew; end_turn ran anyway), and
+    // the provider never received a request.
+    assert_eq!(state.service.turn_text(&prompt_id), None);
+    assert!(
+        scripted.last_messages().is_none(),
+        "generate must never run for an unassemblable context"
+    );
+
+    // The server stays serving: a fresh turn on a clean path succeeds.
+    let res = post_accepted(&state, r#"{"text":"recovery"}"#.to_string()).await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    wait_for_history(&store, 4).await;
+    assert_eq!(
+        scripted.last_messages().unwrap(),
+        vec![ChatMessage {
+            role: ChatRole::User,
+            content: "recovery".into(),
+        }],
+        "the recovery turn rides a clean single-message context"
+    );
+}
+
+#[tokio::test]
+async fn context_dangling_parent_fails_the_turn_without_response() {
+    // Spec scenario "Dangling parent fails the turn" at turn level: the
+    // shortened chain must not ride to the provider either. FK-disabled
+    // planting (context_assembly's precedent) puts a committed row whose
+    // parent names nothing; `ancestors` stops there SILENTLY, so only the
+    // assembler's terminal check can catch it — before generate runs.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let scripted = Arc::new(ScriptedProvider::new("never generated"));
+    let state = Arc::new(
+        AppState::open(store.clone(), scripted.clone())
+            .await
+            .unwrap(),
+    );
+
+    let child = fresh_ulid();
+    let ghost = fresh_ulid();
+    let mut conn = store.pool().acquire().await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO block (id, parent_id, kind, payload, created)
+         VALUES (?, ?, 'prompt', '{\"text\":\"child\"}', 1)",
+    )
+    .bind(&child)
+    .bind(&ghost)
+    .execute(&mut *conn)
+    .await
+    .expect("dangling-parent planting simulates the out-of-band door");
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let mut frames = state.service.subscribe_frames();
+    let res = post(
+        &state,
+        format!(r#"{{"text":"orphan-lineage turn","parent":"{child}"}}"#),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED, "the prompt committed");
+    let prompt_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let frame = tokio::time::timeout_at(deadline, frames.recv())
+            .await
+            .expect("the turn failure never reached the fan-out")
+            .expect("fan-out open");
+        match frame {
+            SyncFrame::TurnFailure { prompt_id: pid } => {
+                assert_eq!(pid, prompt_id, "the failure names the failed turn");
+                break;
+            }
+            SyncFrame::Update(_) | SyncFrame::Ephemeral(_) => continue,
+        }
+    }
+
+    // Planted row + the committed prompt, no answer; the provider never
+    // saw the shortened chain.
+    let history = store.history().await.unwrap();
+    assert_eq!(history.len(), 2, "planted ancestor + the committed prompt");
+    assert_eq!(
+        history
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Response))
+            .count(),
+        0,
+        "a dangling walk commits no response"
+    );
+    assert_eq!(state.service.turn_text(&prompt_id), None);
+    assert!(
+        scripted.last_messages().is_none(),
+        "the truncated chain must not reach generate"
+    );
+}
+
+#[tokio::test]
+async fn context_planted_cycle_fails_the_turn_without_response() {
+    // Spec scenario "Walk error yields failure" at turn level with the
+    // store's cycle guard: planting per context_assembly's verbatim
+    // pattern, then a turn under the cycle. The walk refuses with
+    // AncestryCycle mid-chain — the turn takes the same D5 route.
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let scripted = Arc::new(ScriptedProvider::new("never generated"));
+    let state = Arc::new(
+        AppState::open(store.clone(), scripted.clone())
+            .await
+            .unwrap(),
+    );
+
+    let c_a = fresh_ulid();
+    let c_b = fresh_ulid();
+    let mut conn = store.pool().acquire().await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO block (id, parent_id, kind, payload, created)
+         VALUES (?, ?, 'prompt', '{\"text\":\"a\"}', 0),
+                (?, ?, 'prompt', '{\"text\":\"b\"}', 1)",
+    )
+    .bind(&c_a)
+    .bind(&c_b)
+    .bind(&c_b)
+    .bind(&c_a)
+    .execute(&mut *conn)
+    .await
+    .expect("cycle planting simulates the out-of-band door");
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let mut frames = state.service.subscribe_frames();
+    let res = post(
+        &state,
+        format!(r#"{{"text":"cyclic-lineage turn","parent":"{c_a}"}}"#),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED, "the prompt committed");
+    let prompt_id = body_json(res).await["id"].as_str().unwrap().to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let frame = tokio::time::timeout_at(deadline, frames.recv())
+            .await
+            .expect("the turn failure never reached the fan-out")
+            .expect("fan-out open");
+        match frame {
+            SyncFrame::TurnFailure { prompt_id: pid } => {
+                assert_eq!(pid, prompt_id, "the failure names the failed turn");
+                break;
+            }
+            SyncFrame::Update(_) | SyncFrame::Ephemeral(_) => continue,
+        }
+    }
+
+    let history = store.history().await.unwrap();
+    assert_eq!(history.len(), 3, "cycle pair + the committed prompt");
+    assert_eq!(
+        history
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Response))
+            .count(),
+        0,
+        "a cycling walk commits no response"
+    );
+    assert_eq!(state.service.turn_text(&prompt_id), None);
+    assert!(
+        scripted.last_messages().is_none(),
+        "generate must never run against a cycle"
+    );
 }
