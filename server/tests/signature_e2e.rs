@@ -445,13 +445,20 @@ async fn two_turn_conversation_rides_the_wire_root_first() {
     assert_eq!(history[1]["payload"]["text"], "first answer");
     let response_id = history[1]["id"].as_str().unwrap().to_string();
 
-    let (status, body) = http(
-        addr,
-        "POST",
-        "/turn",
-        &format!(r#"{{"text":"second question","parent":"{response_id}"}}"#),
-    )
-    .await;
+    // The response row commits before run_turn returns and frees the busy
+    // slot, so the row can be visible while a 409 still stands. Retry only
+    // the 409 under a deadline — a refused turn commits nothing, so a retry
+    // cannot duplicate a turn (the window `post_accepted` absorbs in
+    // `http_api.rs`; its helper is file-private, so this file loops inline).
+    let follow_up = format!(r#"{{"text":"second question","parent":"{response_id}"}}"#);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (status, body) = loop {
+        let (status, body) = http(addr, "POST", "/turn", &follow_up).await;
+        if status != 409 || std::time::Instant::now() >= deadline {
+            break (status, body);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     assert_eq!(status, 202, "accepted, got {status} {body}");
     let history = wait_history(addr, 4).await;
     assert_eq!(history[3]["payload"]["text"], "second answer");
