@@ -33,36 +33,39 @@
       becomes a `div` — block-level markdown is invalid inside the
       current `<p>`). Check: vitest routing tests — registered langs
       produce placeholders (stub renderers) and prose/table blocks
-      carry the `markdown` class; a `brainfuck` fence stays code and
-      triggers zero renderer import calls (registry spy); a
-      fence-free page shows zero renderer-module import calls
-      (dynamic-import spy; chunk-level proof is the 6.2 manual pass);
-      a `python` fence carries hljs token markup; raw HTML
-      in
-      markdown leaves no element or attribute trace in the DOM (text
-      survives, tags dropped — probed); KaTeX math typesets with no
-      `<math>` reaching the DOM; GFM table renders with header
-      semantics + task checkboxes; a directive fixture pins the
-      content-in-wrapper shape; an unknown-language (`brainfuck`) and
-      an unlabeled fence render as plain code without throwing; a
-      deferred stub renderer is observed `hydrating` before `rendered`;
-      a mixed message (valid + throwing stub + prose) isolates to
-      exactly one `fallback` block; a fixture throwing below block
-      scope (spied pipeline stage) degrades that message to plain text
-      with state `degraded` on its container and the other messages'
-      cards rendered.
+      carry the `markdown` class; an unlabeled fence and a
+      `brainfuck` fence render as plain code without throwing and
+      trigger zero renderer imports (registry spy); a fence-free page
+      shows zero renderer-module import calls (dynamic-import spy;
+      chunk-level proof is the 6.2 manual pass); a `python` fence
+      carries hljs token markup; raw HTML in markdown leaves no
+      element or attribute trace in the DOM (text survives, tags
+      dropped — probed); KaTeX math typesets with no `<math>`
+      reaching the DOM; GFM table renders with header semantics +
+      task checkboxes; a directive fixture pins the content-in-wrapper
+      shape; a deferred stub renderer is observed `hydrating` before
+      `rendered`; a mixed message (valid + throwing stub + prose)
+      isolates to exactly one `fallback` block; a fixture throwing
+      below block scope (spied pipeline stage) degrades that message
+      to plain text with state `degraded` on its container and the
+      other messages' cards rendered.
 
 ## 4. Fence renderers
 
-- [ ] 4.1 `mermaid` (strict securityLevel, `htmlLabels: false`, render
-      → svgProfile sanitize → DOM): valid diagram renders; invalid
-      shows state `fallback` + reason; a labeled diagram's label text
-      survives the sanitize round-trip (guards the foreignObject ban);
-      stub-contract test for the engine interface.
-- [ ] 4.2 `chart` (vegaLite.validate → `compile` → vega View, SVG
-      renderer → `View#toSVG()` → `svgProfile` sanitize): valid spec
-      renders; malformed JSON and invalid schema each fall back naming
-      the reason.
+- [ ] 4.1 `mermaid` (render → svgProfile sanitize → DOM): valid
+      diagram renders; invalid shows state `fallback` + reason;
+      engine-free guard for the foreignObject ban: sanitize a
+      synthetic labeled SVG (svg-text labels survive, a
+      `foreignObject` control is stripped) and assert the
+      stub-contract captures `securityLevel: "strict"`,
+      `startOnLoad: false`, `htmlLabels: false` on the `initialize`
+      call; stub-contract test for the engine interface.
+- [ ] 4.2 `chart` (vegaLite.validate → `compile` → vega View with
+      rejecting loader, SVG renderer → `View#toSVG()` → `svgProfile`
+      sanitize): valid spec renders; malformed JSON and invalid schema
+      each fall back naming the reason; a `data.url` fixture falls
+      back with a load-rejection reason and a fetch spy shows zero
+      requests.
 - [ ] 4.3 `svg` fence: parse + svgProfile only; malicious-svg fixture
       renders stripped, benign renders whole.
 - [ ] 4.4 `dot` via @viz-js/viz (wasm embedded in the engine's own JS
@@ -74,7 +77,8 @@
       tripwire, add a generic detector for fetchable `http(s)://` and
       protocol-relative `//host/` URLs, with a per-reason allowlist
       for inert strings (XML namespace constants, engine attribution
-      lines); keep the fail-closed empty-set rule; land green against
+      lines), each entry pinning the exact accepted string plus its
+      reason; keep the fail-closed empty-set rule; land green against
       the real vendor chunks.
 
 ## 5. Streaming integration
@@ -86,8 +90,10 @@
       Check: vitest — partial `mermaid` fence shows streaming code,
       closes into rendered; after a fence closes, three further pane
       repaints (sibling text growing) leave that renderer's call count
-      at 1; the committed path re-renders a block only when its text
-      changed; three synchronous `onChange` batches in one frame
+      at 1; rebuilding a committed card with unchanged text re-runs
+      zero pipeline stages (stage spy) and re-inserts the memoized
+      HTML; a committed block whose text changed renders exactly
+      once; three synchronous `onChange` batches in one frame
       coalesce to ≤1 render pass (pass counter); commit replaces the
       pane and stores bytes untouched (client renders the string it
       was given, unrepaired).

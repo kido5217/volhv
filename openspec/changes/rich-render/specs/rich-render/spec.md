@@ -85,15 +85,27 @@ SHALL break the page or leave a blank region.
 ### Requirement: Pipeline failure degrades the message to plain text
 If rendering a message throws below block scope — parser, router,
 bridge, serializer, or sanitizer — the whole message SHALL degrade to
-its plain text with its container marked `data-render-state=
-"degraded"`; a shared-pipeline fault SHALL NOT blank or erase the
-page's message-card list.
+its plain text with its container marked `data-render-state="degraded"`;
+a shared-pipeline fault SHALL NOT blank or erase the page's
+message-card list.
 
 #### Scenario: Pipeline failure degrades to text
 - **WHEN** rendering a message throws below block scope (a parser,
   router, or sanitizer fault)
 - **THEN** the message shows as plain text, its container reads state
   `degraded`, and other messages' cards render normally
+
+### Requirement: Model content never triggers network egress
+Rendering model-authored content SHALL NOT issue network requests:
+fence sources and their rendered forms (chart data URLs, svg image
+references, remote map or theme lookups) get no fetch from the render
+path.
+
+#### Scenario: Chart with remote data URL fetches nothing
+- **WHEN** a `chart` fence embeds a `data.url` pointing at an external
+  host
+- **THEN** the block falls back to its source with a load-rejection
+  reason and the network layer shows zero requests to that host
 
 ### Requirement: In-flight text renders progressively with fence repair
 Streaming text SHALL render through the same pipeline as committed text.
@@ -145,7 +157,8 @@ Every top-level block of a rendered message — plain prose and code
 blocks included — SHALL carry the attributes `data-render-class` (one
 of `markdown`, `mermaid`, `chart`, `svg`, `dot`, `code`) and
 `data-render-state` (one of `rendered`, `hydrating`, `streaming`,
-`fallback`).
+`fallback`). `degraded` is the message-container value defined by the
+pipeline-degrade requirement, not a block state.
 
 #### Scenario: Fallback state is machine-visible
 - **WHEN** a chart fence fails to render

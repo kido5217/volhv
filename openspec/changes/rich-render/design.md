@@ -83,8 +83,8 @@ For every top-level node the router stamps a `data-render-class`
 (`streaming` while that block's own text is still arriving — the
 repaired open fence only, finished blocks above stay rendered;
 `hydrating` for a placeholder awaiting its renderer;
-`rendered`; `fallback`). For a registered `code` node the placeholder
-carries the **source as a `<pre>`**, built as real hast nodes through a
+`rendered`; `fallback`). For a fence node with a registered language the
+placeholder carries the **source as a `<pre>`**, built as real hast nodes through a
 custom bridge handler — no raw-HTML strings in the tree, the
 serializer escapes the text. Renderers hydrate placeholders after
 insertion (find `[data-render-state="hydrating"]` → dynamic `import()`
@@ -96,9 +96,10 @@ back **empty** also lands in `fallback` with a "content removed by the
 sanitizer" reason — blank silence is banned). A message-level guard
 wraps each block's render: a throw below block scope anywhere in the
 shared pipeline (parser, router, bridge, serializer, sanitizer) lands
-the whole message in its plain `textContent` view — a shared-pipeline
-failure degrades like a renderer failure, and the page never loses
-already-rendered blocks. Consequences: failed
+the whole message in its plain `textContent` view with the container
+marked `data-render-state="degraded"` (a container-level value, not a
+block state) — a shared-pipeline failure degrades like a renderer
+failure, and the page never loses already-rendered blocks. Consequences: failed
 import still shows source; renderer crash cannot blank the block; the
 code view is the fallback, not a second renderer path.
 Registry: `Map<lang, () => import(...)>` — Vite splits each renderer
@@ -118,8 +119,17 @@ into its own self-hosted chunk.
   asserts label text survives the sanitize round-trip (task 4.1).
 - `chart`: `vegaLite.validate(spec)` first (errors ⇒ fallback with the
   validation messages); then `vegaLite.compile(spec).spec` into a
-  `vega.View` (SVG renderer, no page container) → `View#toSVG()` (a
-  documented string export) → `svgProfile` → DOM. The single-gate rule
+  `vega.View` (SVG renderer, no page container, and an explicit
+  **rejecting loader**) → `View#toSVG()` (a documented string export)
+  → `svgProfile` → DOM. The loader pin is load-bearing, verified in
+  the pinned 6.4.0 build: View's default context runs `this._loader =
+  loader()` and ResourceLoader falls back to the same, so a
+  model-authored `data.url` would fetch a model-chosen URL **before
+  any sanitizer sees the output** — rejection fails the load into
+  `fallback`. Spec-embedded signal expressions run inside vega's own
+  dataflow (the declarative DSL, same posture as Graphviz-dot), which
+  is why the spec's no-egress rule is the chart fence's belt-and-braces
+  where svgProfile is the svg fence's. The single-gate rule
   stays literal: chart output passes the sanitizer like every other
   class — PLAN.md names DOMPurify the only security gate.
   `vega-embed` is deliberately NOT used or installed: with actions and
@@ -172,10 +182,15 @@ block list via `replaceChildren` every tick, so an element-keyed cache
 dies each batch and a finished diagram would re-run its engine every
 ~100 ms. Terminology: *rebuild* = DOM re-insertion (`main.ts` rebuilds every
 card each tick via `replaceChildren` — unavoidable today); *re-run* =
-engine execution. A committed card's DOM may rebuild while its engine
-never re-runs as long as its text is unchanged (cache hit on
-lang+source); only the transient pane repaints per batch, hitting the
-same cache for closed fences. The committed path renders unrepaired text; repair never
+executing the pipeline (parse → sanitize) or an engine. Committed
+cards rebuild each tick, but a second module-level memo — text key →
+serialized sanitized HTML, same bounded-eviction discipline — lets a
+rebuild of unchanged text re-insert cached HTML without re-running the
+pipeline (KaTeX and the parser otherwise re-execute for every
+committed card every ~100 ms tick). Only the transient pane re-runs
+the pipeline per batch; closed fences there hit the same memo, and
+hydrated graphics hit the engine cache, so committed content never
+re-runs while its text is unchanged. The committed path renders unrepaired text; repair never
 round-trips anywhere (the store owns the bytes; the transient pane is
 deleted at commit like today).
 
@@ -201,7 +216,7 @@ known coverage edge in the PR, not hidden).
 ## Risks / Trade-offs
 
 - **Chunk weights**: mermaid ≈ 2–3 MB raw (lazy, only when a fence
-  appears); vega trio similar. Accepted for an opt-in rich-output
+  appears); the two vega packages plus transitive utils similar. Accepted for an opt-in rich-output
   harness; the alternative (server-side pre-rendering) would leak
   renderer code paths into the content authority — worse.
 - **jsdom smoke edges**: mermaid/viz happy-paths may not run headless;
