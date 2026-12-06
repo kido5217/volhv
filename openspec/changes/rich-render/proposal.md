@@ -72,9 +72,10 @@ framework exists to hide behind.
   committed and ephemeral text through it.
 - No server change of any kind: fence conventions live in model output,
   payloads stay opaque, provenance untouched.
-- `web/scripts/scan-dist.mjs` — text pass widened from a three-host-
-  name tripwire to a generic `http(s)://` detector with a documented
-  inert-string allowlist; it becomes the enforced gate for the new
+- `web/scripts/scan-dist.mjs` — text pass keeps its host-name
+  tripwire and gains a generic `http(s)://` + protocol-relative
+  detector with a documented inert-string allowlist; it becomes the
+  enforced gate for the new
   assets (KaTeX fonts, lazy renderer chunks, viz-js's embedded wasm
   bytes), with a PR-disclosed offline-LAN manual check as the runtime
   guarantee.

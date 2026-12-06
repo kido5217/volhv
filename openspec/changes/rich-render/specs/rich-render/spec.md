@@ -6,14 +6,18 @@
 The client SHALL parse model text as GitHub-flavored Markdown and route
 every fenced code block whose language is registered to that language's
 renderer; `mermaid`, `chart` (Vega-Lite JSON), `svg`, and `dot`
-(Graphviz) SHALL be registered. Unregistered and unlabeled fences SHALL
-render as plain code when the highlighter bundles no matching grammar,
-and an unbundled grammar SHALL NOT fail the render. Renderer modules
-SHALL load only when their fence type first appears.
+(Graphviz) SHALL be registered. Renderer modules SHALL load only when
+their fence type first appears.
 
 #### Scenario: Diagram fence renders as graphic
 - **WHEN** a response contains a `mermaid` fence with a valid diagram
 - **THEN** the block displays the rendered diagram, not the source text
+
+### Requirement: Code fences highlight or degrade honestly
+Unregistered and unlabeled fences SHALL render as plain code when the
+highlighter bundles no matching grammar, and an unbundled grammar SHALL
+NOT fail the render. A fence naming a bundled grammar SHALL be
+syntax-highlighted.
 
 #### Scenario: Unknown language stays code
 - **WHEN** a response contains a fence labeled `brainfuck`
@@ -33,7 +37,7 @@ attributes, and foreign content removed. Raw HTML inside model Markdown
 SHALL NOT render as HTML. No model-authored code SHALL execute anywhere
 in the client.
 
-#### Scenario: Script fence in markdown is inert
+#### Scenario: Raw script HTML in markdown is inert
 - **WHEN** model output contains raw `<script>` HTML or an
   `onerror=` attribute inside Markdown
 - **THEN** the rendered block shows no executable trace and the page
@@ -81,14 +85,15 @@ SHALL break the page or leave a blank region.
 ### Requirement: Pipeline failure degrades the message to plain text
 If rendering a message throws below block scope — parser, router,
 bridge, serializer, or sanitizer — the whole message SHALL degrade to
-its plain text; a shared-pipeline fault SHALL NOT blank or partially
-erase the block list.
+its plain text with its container marked `data-render-state=
+"degraded"`; a shared-pipeline fault SHALL NOT blank or erase the
+page's message-card list.
 
 #### Scenario: Pipeline failure degrades to text
 - **WHEN** rendering a message throws below block scope (a parser,
   router, or sanitizer fault)
-- **THEN** the message shows as plain text and the remaining blocks
-  render normally
+- **THEN** the message shows as plain text, its container reads state
+  `degraded`, and other messages' cards render normally
 
 ### Requirement: In-flight text renders progressively with fence repair
 Streaming text SHALL render through the same pipeline as committed text.
@@ -96,7 +101,8 @@ While a fence is unterminated it SHALL display as streaming code; on
 fence close it SHALL switch to its routed rendering. Repair exists only
 in the display path; committed payload bytes SHALL never be altered by
 it. Render refreshes SHALL be coalesced so token batches do not thrash
-the DOM, and an unchanged rendered block SHALL NOT re-run its renderer.
+the DOM, and an unchanged rendered block SHALL NOT re-run its renderer,
+except when its cached output has been evicted.
 
 #### Scenario: Partial fence streams as code
 - **WHEN** an ephemeral turn's text ends inside an open `mermaid` fence
@@ -120,12 +126,13 @@ SHALL NOT wait on chart, diagram, or graphviz engines.
 - **THEN** paint completes without fetching any renderer chunk
 
 ### Requirement: The self-host rule is enforced at build and release
-The fail-closed dist byte-scan SHALL flag any fetchable `http(s)://`
-URL in built JS/CSS/HTML bytes — widened by this change from its
-three-host-name tripwire — except a documented allowlist of inert
-strings (XML namespace constants, named attribution lines), and each
-release SHALL carry a manual offline-LAN verification whose browser
-Network tab shows zero requests leaving the origin.
+The fail-closed dist byte-scan SHALL flag, in built JS/CSS/HTML
+bytes, every fetchable `http(s)://` or protocol-relative (`//host/`)
+URL plus its host-name tripwire patterns, except a documented
+allowlist of inert strings (XML namespace constants, named
+attribution lines); each release's PR SHALL record a manual
+offline-LAN verification whose browser Network tab shows zero
+requests leaving the origin.
 
 #### Scenario: Offline LAN renders everything
 - **WHEN** the server and clients run on an isolated LAN and a response
@@ -135,9 +142,10 @@ Network tab shows zero requests leaving the origin.
 
 ### Requirement: Rendered classes are test-addressable
 Every top-level block of a rendered message — plain prose and code
-blocks included — SHALL expose stable test identifiers naming its class
-(`markdown`, `mermaid`, `chart`, `svg`, `dot`, `code`) and its state
-(`rendered`, `hydrating`, `streaming`, `fallback`).
+blocks included — SHALL carry the attributes `data-render-class` (one
+of `markdown`, `mermaid`, `chart`, `svg`, `dot`, `code`) and
+`data-render-state` (one of `rendered`, `hydrating`, `streaming`,
+`fallback`).
 
 #### Scenario: Fallback state is machine-visible
 - **WHEN** a chart fence fails to render

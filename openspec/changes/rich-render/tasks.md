@@ -35,7 +35,9 @@
       produce placeholders (stub renderers) and prose/table blocks
       carry the `markdown` class; a `brainfuck` fence stays code and
       triggers zero renderer import calls (registry spy); a
-      fence-free page fetches zero renderer chunks at paint; raw HTML
+      fence-free page shows zero renderer-module import calls
+      (dynamic-import spy; chunk-level proof is the 6.2 manual pass);
+      a `python` fence carries hljs token markup; raw HTML
       in
       markdown leaves no element or attribute trace in the DOM (text
       survives, tags dropped — probed); KaTeX math typesets with no
@@ -47,13 +49,16 @@
       a mixed message (valid + throwing stub + prose) isolates to
       exactly one `fallback` block; a fixture throwing below block
       scope (spied pipeline stage) degrades that message to plain text
-      with the other blocks rendered.
+      with state `degraded` on its container and the other messages'
+      cards rendered.
 
 ## 4. Fence renderers
 
-- [ ] 4.1 `mermaid` (strict securityLevel, render → svgProfile
-      sanitize → DOM): valid diagram renders; invalid shows state
-      `fallback` + reason; stub-contract test for the engine interface.
+- [ ] 4.1 `mermaid` (strict securityLevel, `htmlLabels: false`, render
+      → svgProfile sanitize → DOM): valid diagram renders; invalid
+      shows state `fallback` + reason; a labeled diagram's label text
+      survives the sanitize round-trip (guards the foreignObject ban);
+      stub-contract test for the engine interface.
 - [ ] 4.2 `chart` (vegaLite.validate → `compile` → vega View, SVG
       renderer → `View#toSVG()` → `svgProfile` sanitize): valid spec
       renders; malformed JSON and invalid schema each fall back naming
@@ -65,12 +70,12 @@
       renders; garbage falls back. Check: the lazy `dot` chunk sits
       inside scan-dist's JS-text scan set and the byte-scan still
       fails closed and passes; the engine fetches no asset at runtime.
-- [ ] 4.5 Widen `scan-dist.mjs`'s text pass from the three-host-name
-      tripwire to flag any fetchable `http(s)://` URL in JS/CSS/HTML
-      bytes, with a per-reason allowlist for inert strings (XML
-      namespace constants, engine attribution lines); keep the
-      fail-closed empty-set rule; land green against the real vendor
-      chunks.
+- [ ] 4.5 Extend `scan-dist.mjs`'s text pass: keep the host-name
+      tripwire, add a generic detector for fetchable `http(s)://` and
+      protocol-relative `//host/` URLs, with a per-reason allowlist
+      for inert strings (XML namespace constants, engine attribution
+      lines); keep the fail-closed empty-set rule; land green against
+      the real vendor chunks.
 
 ## 5. Streaming integration
 
@@ -82,8 +87,10 @@
       closes into rendered; after a fence closes, three further pane
       repaints (sibling text growing) leave that renderer's call count
       at 1; the committed path re-renders a block only when its text
-      changed; commit replaces the pane and stores bytes untouched
-      (client renders the string it was given, unrepaired).
+      changed; three synchronous `onChange` batches in one frame
+      coalesce to ≤1 render pass (pass counter); commit replaces the
+      pane and stores bytes untouched (client renders the string it
+      was given, unrepaired).
 
 ## 6. Gates and disclosure
 

@@ -73,7 +73,8 @@ per-token hooks (chosen by Open WebUI) — rejected: no AST to route on;
 the fence-node interception is the point. PLAN's "remark → rehype →
 directives → … → math → DOMPurify" enumerates components, not strict
 order: gfm/math/directive extend the remark side; katex and highlight
-run on hast.
+run on hast; PLAN's "custom" slot is this change's fence registry
+(D2).
 
 ### D2 Router placeholders double as fallback
 For every top-level node the router stamps a `data-render-class`
@@ -104,8 +105,17 @@ Registry: `Map<lang, () => import(...)>` — Vite splits each renderer
 into its own self-hosted chunk.
 
 ### D3 Engines per class
-- `mermaid`: `initialize({ startOnLoad: false, securityLevel: "strict" })`,
-  `render(id, src)` → SVG string → D4 sanitizer profile → DOM.
+- `mermaid`: `initialize({ startOnLoad: false, securityLevel: "strict",
+  htmlLabels: false })` → `render(id, src)` → SVG string → D4
+  sanitizer profile → DOM. `htmlLabels: false` is load-bearing,
+  verified in the pinned 12.4.1 bundle: the effective default is
+  **true** (`config.htmlLabels ?? flowchart?.htmlLabels ?? true`; the
+  old per-flowchart slot is deprecated in favor of the global one),
+  and htmlLabels renders every label inside `<foreignObject>` — which
+  `svgProfile` forbids — so leaving the default would strip all label
+  text and render "successfully". Security-driven tradeoff: SVG-text
+  labels (admitted by the profile) instead of HTML labels; a fixture
+  asserts label text survives the sanitize round-trip (task 4.1).
 - `chart`: `vegaLite.validate(spec)` first (errors ⇒ fallback with the
   validation messages); then `vegaLite.compile(spec).spec` into a
   `vega.View` (SVG renderer, no page container) → `View#toSVG()` (a
@@ -134,7 +144,7 @@ init guard (keeps vitest able to import modules without a page).
 |---|---|---|
 | Markdown HTML, KaTeX HTML | `htmlProfile`: `USE_PROFILES: { html: true }` | DOMPurify's raw **default allows HTML, SVG and MathML** (its own readme) — the html profile is what excludes the foreign namespaces; "defaults keep MathML off" is false and must not be relied on |
 | mermaid / vega / graphviz SVG, `svg` fences | `svgProfile`: `USE_PROFILES: { svg: true, svgFilters: true }` + `FORBID_TAGS: [script, foreignObject, animate, embed, object]` | SVG-only surface; FORBID prunes vectors the profile still admits |
-| both profiles | shared hook: strip `on*` attributes and `javascript:` URIs; `svgProfile` additionally drops absolute/protocol-relative `href`/`src` values (`data:` stays) | one belt-and-braces code path for all classes; a model-authored svg `<image href="http://…">` fetch channel is closed (markdown `<a href>` stays — link activation is a user gesture) |
+| both profiles | shared hook: strip `on*` attributes and `javascript:` URIs; `svgProfile` additionally drops absolute/protocol-relative `href`, `xlink:href`, and `src` values (`data:` stays; internal `#fragment` refs survive) | one belt-and-braces code path for all classes; a model-authored svg `<image href="http://…">` fetch channel is closed (markdown `<a href>` stays — link activation is a user gesture) |
 | KaTeX engine | option `output: "html"` (its default is `htmlAndMathml`) | MathML is dropped at the generator, so the html-profile gate never fights it; recorded tradeoff: the MathML branch's screen-reader semantics go away, visual HTML is unchanged — deliberate v1 posture under the single-gate model |
 
 Every class passes `htmlProfile` or `svgProfile` — no exemptions,
@@ -150,23 +160,29 @@ repair pre-pass: if the text ends inside an open fence, close it
 display-side and mark that block `data-render-state="streaming"`.
 Refresh coalescing: tokens already arrive batched (~100 ms); the pane
 additionally coalesces via `requestAnimationFrame`. Hydrated renderer
-output is cached in a module-level `Map<lang + source, output>`
-(lang-qualified so identical text under two langs cannot collide),
-bounded at 64 entries with oldest-first eviction — rendered SVGs are
-heavy and a long session must not grow it — and it survives element
-replacement: `main.ts`'s `render()` rebuilds the whole
+output is cached in a module-level `Map<"lang\u0000source", output>`
+(NUL-delimited composite key — bare concatenation would alias
+`a`+`bc` with `ab`+`c`), bounded at 64 entries with oldest-first
+eviction — rendered SVGs are heavy and a long session must not grow
+it (an evicted block may re-run its engine; the spec allows exactly
+this exception) — and it survives element replacement. The hydrator
+consults the cache **before** invoking a renderer, so a hit never
+re-runs an engine (task 5.1's call-count check depends on this): `main.ts`'s `render()` rebuilds the whole
 block list via `replaceChildren` every tick, so an element-keyed cache
 dies each batch and a finished diagram would re-run its engine every
-~100 ms. Committed blocks re-render only when their text changes
-(block id + text identity); the transient pane is the only per-batch
-repaint. The committed path renders unrepaired text; repair never
+~100 ms. Terminology: *rebuild* = DOM re-insertion (`main.ts` rebuilds every
+card each tick via `replaceChildren` — unavoidable today); *re-run* =
+engine execution. A committed card's DOM may rebuild while its engine
+never re-runs as long as its text is unchanged (cache hit on
+lang+source); only the transient pane repaints per batch, hitting the
+same cache for closed fences. The committed path renders unrepaired text; repair never
 round-trips anywhere (the store owns the bytes; the transient pane is
 deleted at commit like today).
 
 ### D6 Test hooks are the contract, not conveniences
 `data-render-class` + `data-render-state` are the change-7 shell's and
-future e2e's stable selectors — specified in the spec delta precisely so
-renaming them is a breaking change later. PLAN.md's acceptance line
+future e2e's stable selectors — the spec delta names both attributes
+verbatim so renaming them is a breaking change later. PLAN.md's acceptance line
 calls them "data-testid hooks" — this pair IS that hook; no separate
 `data-testid` attribute is minted.
 
