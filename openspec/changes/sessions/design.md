@@ -132,7 +132,7 @@ delete in the syncing doc itself is unimplementable: Loro ops form a
 causal chain, so the delete and every later local op would depend on
 the rejected op the server never imported — those updates land in
 `ImportStatus.pending` forever and the author's lane silently dies
-(#267). Instead: the client keeps a **staging replica** (fork of the
+(#478; #267 covers the snapshot-exclusion half). Instead: the client keeps a **staging replica** (fork of the
 current syncing doc), applies optimistic writes there, renders them
 immediately behind a pending marker, and sends
 `staging.export({ mode: "update", from:
