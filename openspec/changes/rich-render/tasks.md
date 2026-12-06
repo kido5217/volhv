@@ -21,10 +21,11 @@
       sanitizing to empty output — the trigger for D2's empty-output
       fallback) plus the egress-channel set (CSS `@import
       url(http://…)`, style- and paint-attribute `url()`, `<set>`
-      SMIL, svg `<a href>`, markdown `img` with absolute src, and an
-      absolute-URL `srcset` case; positive controls: markdown anchor
-      with absolute href survives, `data:` img survives, `xmlns`
-      survives) — every fixture renders with
+      SMIL, svg `<a href>`, svg `<image href>`, markdown `img` with
+      absolute src, and an absolute-URL `srcset` case; positive
+      controls: markdown anchor with absolute href survives, `data:`
+      img survives, `#fragment` refs survive, `xmlns` survives) —
+      every fixture renders with
       zero executable trace, no fetch-triggering absolute or
       protocol-relative URL survives, and the positive controls are
       untouched. Gate: vitest.

@@ -28,9 +28,9 @@ framework exists to hide behind.
   raw model HTML stays off; no iframe, no eval of model code outside
   the renderers' whitelisted expression surface, no executable
   artifact surface (declarative-only invariant); model content never
-  triggers
-  a browser fetch (chart data-URL loaders reject; markdown images
-  and svg url()/href channels are scrubbed by the sanitizer hook).
+  triggers a browser request beyond the application's own origin
+  (chart data-URL loaders reject; markdown images and svg url()/href
+  channels are scrubbed by the sanitizer hook).
 - **Honest failure**: a renderer error (bad spec, bad SVG) swaps that
   one block to a code view of its source plus a one-line reason; the
   rest of the message renders; the page never crashes and never shows a

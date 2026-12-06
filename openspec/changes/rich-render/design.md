@@ -37,8 +37,9 @@ Vega View directly).
 
 **Non-Goals:**
 - Model-side prompting for these conventions (the harness's system
-  prompt is change-5-adjacent product surface; renderers must degrade
-  sanely to whatever models emit), executable artifacts (banned by the
+  prompt is a later context-files lane's product surface; renderers
+  must degrade sanely to whatever models emit), executable artifacts
+  (banned by the
   declarative-only lock), framework integration, table virtualization
   (datahub-era concern for huge tables; ordinary chat tables stay
   plain), print/export.
