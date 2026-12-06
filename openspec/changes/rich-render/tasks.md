@@ -3,10 +3,12 @@
 ## 1. Dependencies and skeleton
 
 - [ ] 1.1 Add the grounded deps (proposal list, current npm versions)
-      via pnpm, plus devDep `jsdom`; commit the lockfile; `tsc --noEmit
-      && vite build` green with renderer chunks split (verify a
-      per-renderer chunk appears in dist output listing; `pnpm why
-      katex` shows a single version — the Context katex constraint).
+      via pnpm, plus devDep `jsdom`; scaffold `web/src/render/` with
+      typed placeholder modules (wired by tasks 2–3); commit the
+      lockfile; `tsc --noEmit && vite build` green; `pnpm why katex`
+      shows a single version — the Context katex constraint. (Chunk
+      splitting is verified in 3.1, where the dynamic-import registry
+      first makes the engines reachable.)
 
 ## 2. Sanitization core
 
@@ -39,6 +41,8 @@
       `data-render-class`/`data-render-state` on every top-level block
       (D2), fence placeholders embedding the escaped source via the
       custom bridge handler; registry maps lang → lazy module import.
+      Check: `vite build` output listing shows a per-renderer chunk
+      for each engine (none bundled into the main chunk).
 - [ ] 3.2 Wire `main.ts`: committed blocks and the transient pane call
       `renderInto(el, text)` instead of `textContent` (the host
       becomes a `div` — block-level markdown is invalid inside the
@@ -112,9 +116,8 @@
       once; three synchronous `onChange` batches in one frame
       coalesce to ≤1 pane refresh (refresh counter; the full
       committed-card DOM rebuild is counted separately); commit
-      replaces the
-      pane and stores bytes untouched (client renders the string it
-      was given, unrepaired).
+      replaces the pane and stores bytes untouched (client renders the
+      string it was given, unrepaired).
 
 ## 6. Gates and disclosure
 

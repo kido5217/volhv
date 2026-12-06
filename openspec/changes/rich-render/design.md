@@ -41,7 +41,7 @@ Vega View directly).
   must degrade sanely to whatever models emit), executable artifacts
   (banned by the
   declarative-only lock), framework integration, table virtualization
-  (datahub-era concern for huge tables; ordinary chat tables stay
+  (survey-era concern for huge tables; ordinary chat tables stay
   plain), print/export.
 
 ## Decisions
