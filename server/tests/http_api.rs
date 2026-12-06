@@ -90,10 +90,10 @@ async fn body_json(res: Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+/// A well-formed ULID, absent from any store. POST /turn parses `parent`
+/// as a ULID (400 before the assembler otherwise), so planted ids must be
+/// well-formed too: the walk guard, not the id syntax, is what's tested.
 fn fresh_ulid() -> String {
-    // Post /turn parses `parent` as a ULID (400 before the assembler
-    // otherwise), so planted ids must be well-formed: the walk guard, not
-    // the id syntax, is the thing under test.
     let mut generator = ulid::Generator::new();
     generator.generate().unwrap().to_string()
 }
@@ -110,12 +110,6 @@ async fn wait_for_history(store: &BlockStore, len: usize) -> Vec<server::store::
 }
 
 const TEXT: &str = "the quick brown fox";
-
-/// An id shaped like a real one but absent from any store.
-fn ghost_id() -> String {
-    let mut g = ulid::Generator::new();
-    g.generate().unwrap().to_string()
-}
 
 // ------------------------------------------------------------ POST /turn
 
@@ -261,7 +255,7 @@ async fn unknown_parent_404_commits_nothing() {
     let store = open_store(&dir).await;
     let state = app_await(ScriptedProvider::new(TEXT), store.clone()).await;
 
-    let ghost = ghost_id();
+    let ghost = fresh_ulid();
     let res = post(&state, format!(r#"{{"parent": "{ghost}", "text": "x"}}"#)).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     assert!(
@@ -405,7 +399,7 @@ async fn read_surface_returns_exact_bytes_and_history_order() {
         ":id route is byte-exact too"
     );
 
-    let missing = get(&state, format!("/blocks/{}", ghost_id())).await;
+    let missing = get(&state, format!("/blocks/{}", fresh_ulid())).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     let garbage = get(&state, "/blocks/not-an-id".into()).await;
     assert_eq!(
