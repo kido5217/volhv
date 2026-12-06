@@ -11,8 +11,8 @@ a recursive CTE), returning nearest-first `Vec<Block>` with `payload` as
 the caller's exact stored JSON text (#313: exact text, never
 normalized). That text is the **envelope** `{"text": "…"}` the app
 writes for both prompt and response blocks via `json_text`
-(app.rs:543-545; asserted in `http_api.rs:206`, `serve_e2e.rs:137`,
-`signature_e2e.rs:354`). Block kinds are exactly `Prompt` and
+(the `app.rs` helper; asserted by the envelope tests in `http_api.rs`,
+`serve_e2e.rs`, `signature_e2e.rs`). Block kinds are exactly `Prompt` and
 `Response` today (Rust enum, no SQL CHECK, #300).
 
 Constraints in force: content never rides the sync stream; the store is
@@ -69,7 +69,7 @@ envelope check runs over the **full walked path before truncation** —
 integrity is a property of the chain, so a corrupt ancestor fails the
 turn even when truncation would have dropped it. Dangling parents are
 the same class: the inherited walk stops silently at a missing parent
-row (`store/mod.rs:257-260`), so the assembler additionally requires
+row (`ancestors` in `store/mod.rs`), so the assembler additionally requires
 the walked chain to end parentless — ending on a non-null `parent_id`
 means the named block is absent (FK-off DB surgery is the only plant),
 and that fails the turn like any integrity violation.
@@ -96,8 +96,8 @@ never called, no response block committed, `end_turn` clears the turn's
 ephemeral presence, `broadcast_turn_failure(prompt_id)` notifies replicas
 (code-3) — identical to pre-stream provider failure semantics; the busy
 slot frees with the driver task's `SlotRelease` guard, as on every
-failure path (not by `end_turn`, which touches only the ephemeral key,
-doc.rs:331). The committed prompt stays as an off-path orphan.
+failure path (not by `end_turn` in `doc.rs`, which touches only the
+ephemeral key). The committed prompt stays as an off-path orphan.
 
 ### D6 ScriptedProvider records its request
 `ScriptedProvider` gains a `Mutex<Option<Vec<ChatMessage>>>` storing the
@@ -105,8 +105,8 @@ last request (accessor `last_messages()`), so contract tests assert
 assembly through the scripted lane while its replay behavior stays
 byte-compatible. The process-e2e witness asserts the real wire shape via
 the loopback fake-provider socket (`tests/common`) **extended to
-capture per-request bodies** — today `read_request` drains the body and
-discards it (common/mod.rs:201-222), so the capture is an explicit
+capture per-request bodies** — `read_request` in `tests/common` drained
+the body and discarded it, so the capture is an explicit
 prerequisite task (4.0), written back-compatibly for the existing
 provider tests that use the fake.
 

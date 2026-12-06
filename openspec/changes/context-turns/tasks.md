@@ -80,8 +80,8 @@
 ## 4. Wire-shape witness
 
 - [x] 4.0 Extend the loopback fake-provider socket in `tests/common`
-      to record each request's body (today `read_request` drains and
-      discards it, common/mod.rs:201-222), exposing captured bodies to
+      to record each request's body (`read_request` in `tests/common`
+      drained and discarded it), exposing captured bodies to
       tests without changing behavior the existing provider tests rely
       on.
 - [x] 4.1 Process e2e over that socket (`signature_e2e` precedent):
@@ -90,7 +90,8 @@
       — byte-level proof of the assembled request. The literal is
       role-first, which requires serde field-order serialization of the
       `ChatMessage` struct (a `json!` map would alphabetize keys to
-      `content`-first; the repo's own hazard note: app.rs:523-525).
+      `content`-first; see the repo's own hazard note on `Provenance`
+      serialization in `app.rs`).
 
 ## 5. Gates and cleanup
 
