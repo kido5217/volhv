@@ -113,10 +113,14 @@ EXCLUDING `use`, whose external and `data:` hrefs no browser paints
 fragments (only `use`, via `href`/`xlink:href`), resolvable to a
 target that is itself not content-empty under this predicate (a
 `<use>` into a `<g id>` husk whose children were stripped paints
-nothing); a `use` whose resolution re-enters a target already visited
-in this check counts as empty — SVG defines `use` cycles as
-inoperative, so a cycle paints nothing and the visited set
-terminates the recursion. Dangling fragment references, fragment
+nothing); a `use` whose resolution re-enters a target already on
+the CURRENT `use` resolution chain counts as empty — SVG defines
+`use` cycles as inoperative, so a cycle paints nothing and the
+chain marking terminates the recursion. Chains are per-`use` (each
+top-level `use` starts a fresh one) and the walk short-circuits on
+the first paintable node, so two live `<use>` references to one
+paintable `<symbol>` both paint — a target merely seen in a
+sibling chain is not 'visited'. Dangling fragment references, fragment
 URLs on elements that cannot paint from them (`image href="#…"`),
 and `use href="data:…"` likewise count as empty; an `image`/`use`
 reduced to no URL by the shared hook paints nothing and counts as

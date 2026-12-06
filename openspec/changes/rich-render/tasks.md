@@ -111,14 +111,15 @@
       wholly content-empty `svg` fences of all three 2.1 shapes
       (byte-empty, nested (`<svg><g></g></svg>` residue, indented
       input), URL-emptied remnant incl. stripped-husk and
-      cyclic-`use` sub-cases
-      sub-case) land with
+      cyclic-`use` sub-cases) land with
       `data-render-state="fallback"` and the
       sanitizer reason — never an empty region (asserts D2's
       content-emptiness fallback here, at the hydrator's stage); a
       benign text-free shape-only `<svg><path …/></svg>` renders
       whole — the predicate must not false-trigger on text-free
-      graphics.
+      graphics; two live `<use href="#icon">` references to one
+      paintable `<symbol>` render — chain-scoped marking must not
+      let a sibling chain's walk empty the second reference.
 - [ ] 4.4 `dot` via @viz-js/viz (wasm embedded in the engine's own JS
       — probed; no separate `.wasm` asset exists): valid digraph
       renders; garbage falls back. Check: the lazy `dot` chunk sits
