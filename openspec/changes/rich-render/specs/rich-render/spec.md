@@ -98,10 +98,11 @@ message-card list.
   `degraded`, and other messages' cards render normally
 
 ### Requirement: Model content never triggers network egress
-Rendering model-authored content SHALL NOT issue network requests:
-chart data URLs, markdown image sources, svg `url()`/`href`/`xlink:href`
-references (including inside CSS and paint attributes), and theme or
-map lookups all get no fetch from the render path.
+Rendering model-authored content SHALL NOT issue network requests
+beyond the application's own origin: chart data URLs, markdown image
+sources, svg `url()`/`href`/`xlink:href` references (including inside
+CSS and paint attributes), and theme or map lookups all get no
+off-origin fetch from the render path.
 
 #### Scenario: Chart with remote data URL fetches nothing
 - **WHEN** a `chart` fence embeds a `data.url` pointing at an external

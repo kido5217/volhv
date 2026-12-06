@@ -12,17 +12,19 @@
 
 - [ ] 2.1 `web/src/render/sanitize.ts`: `htmlProfile` + `svgProfile`
       per design D4 (shared hooks: `on*` attrs, `javascript:` URIs,
-      and the fetch-channel URL scrub — CSS under both profiles,
-      URL-bearing attributes under `svgProfile`; markdown anchors keep
-      their href under `htmlProfile`); adversarial fixture suite
+      and the fetch-channel URL scrub over both profiles — CSS
+      anywhere, URL-bearing attributes everywhere, the one exception
+      being `htmlProfile` anchors keeping their href); adversarial
+      fixture suite
       (script tag, `img onerror`, SVG script + javascript href, MathML
       mutation probe, and a wholly forbidden `<foreignObject>` svg
       sanitizing to empty output — the trigger for D2's empty-output
       fallback) plus the egress-channel set (CSS `@import
       url(http://…)`, style- and paint-attribute `url()`, `<set>`
-      SMIL, svg `<a href>`, markdown `img` with absolute src; positive
-      controls: markdown anchor with absolute href survives, `data:`
-      img survives, `xmlns` survives) — every fixture renders with
+      SMIL, svg `<a href>`, markdown `img` with absolute src, and an
+      absolute-URL `srcset` case; positive controls: markdown anchor
+      with absolute href survives, `data:` img survives, `xmlns`
+      survives) — every fixture renders with
       zero executable trace, no fetch-triggering absolute or
       protocol-relative URL survives, and the positive controls are
       untouched. Gate: vitest.

@@ -25,8 +25,10 @@ framework exists to hide behind.
 - **Security collapses to one gate**: every rendered artifact —
   Markdown HTML, Mermaid and Graphviz SVG, Vega chart SVG, sanitized
   `svg` fences, KaTeX HTML — passes DOMPurify before touching the DOM;
-  raw model HTML stays off; no iframe, no eval, no executable artifact
-  surface (declarative-only invariant); model content never triggers
+  raw model HTML stays off; no iframe, no eval of model code outside
+  the renderers' whitelisted expression surface, no executable
+  artifact surface (declarative-only invariant); model content never
+  triggers
   a browser fetch (chart data-URL loaders reject; markdown images
   and svg url()/href channels are scrubbed by the sanitizer hook).
 - **Honest failure**: a renderer error (bad spec, bad SVG) swaps that
