@@ -95,13 +95,19 @@ reason (reason line and any chrome built via `createElement` +
 already visible; a sanitized graphic whose output is
 **content-empty** also lands in `fallback` with a "content removed by
 the sanitizer" reason. The predicate is evaluated on the sanitized
-DOM tree, not the serialized string: content-empty means no text
-node survives and no descendant can paint — painting geometry counts
-(a text-free `<path>`-only icon is a whole render, not emptiness), a
-retained URL counts (a `data:` survivor is renderable), but an
-`image`/`use` reduced to no URL by the shared hook paints nothing
-and counts as empty, recursively. Probed on dompurify 3.5.1:
-root-wrapped forbidden children always leave the root
+DOM tree, not the serialized string: content-empty means no
+**non-whitespace** text node survives — whitespace residue from a
+formatted fence survives sanitize and does not count (probed on
+dompurify 3.5.1: an indented nested-`foreignObject` fence comes back
+as `"<svg>\n  <g>\n    \n  </g>\n</svg>"`) — and no descendant can
+paint: painting geometry counts (a text-free `<path>`-only icon is a
+whole render, not emptiness), a retained URL counts only when
+self-contained (`data:`) or resolvable inside the sanitized tree (a
+`use href="#id"` whose target survived) — a dangling fragment
+reference paints nothing and counts as empty — but an `image`/`use`
+reduced to no URL by the shared hook paints nothing and counts as
+empty, recursively. Probed on dompurify 3.5.1: root-wrapped forbidden
+children always leave the root
 (`<svg><foreignObject>…</foreignObject></svg>` → `<svg></svg>`,
 nested → `<svg><g></g></svg>`), so byte-emptiness (the rootless case)
 alone misses them — the trigger is content-emptiness, never
@@ -188,12 +194,15 @@ init guard (keeps vitest able to import modules without a page).
 Every class passes `htmlProfile` or `svgProfile` — no exemptions,
 including `chart` (D3 renders through `svgProfile` now). Adversarial
 fixture file: `<script>`, `img onerror`, SVG `<script>` +
-`href="javascript:"`, MathML mutation-XSS probe, and two wholly-
-forbidden svg shapes — a rootless content-free fragment (sanitizes
-byte-empty; probed) and a root-wrapped foreignObject/animate/set-only
-fence (sanitizes to contentless `<svg></svg>`; probed). Task 2.1 pins
-both D2 content-emptiness triggers; task 4.3 asserts the `fallback`
-landing at the hydrator's stage, not a blank block (D2).
+`href="javascript:"`, MathML mutation-XSS probe, and three wholly-
+content-empty svg shapes — a rootless content-free fragment
+(sanitizes byte-empty; probed), a foreignObject/animate/set-only
+fence under an allowed root (sanitizes to `<svg></svg>`, or
+whitespace-laden `<svg><g></g></svg>` when nested and indented;
+probed), and a URL-emptied `image`/`use` remnant (the hook strips
+the only element's URL). Task 2.1 pins all three D2 content-emptiness
+triggers; task 4.3 asserts the `fallback` landing at the hydrator's
+stage, not a blank block (D2).
 
 ### D5 Streaming = same pipeline + repair pre-pass + block cache
 Ephemeral onChange calls `renderInto(pane, text)` where `text` passes a

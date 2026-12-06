@@ -21,12 +21,15 @@
       (script tag, `img onerror`, SVG script + javascript href, MathML
       mutation probe, and the three content-empty svg shapes —
       rootless content-free (byte-empty after sanitize; probed),
-      nested `foreignObject`
-      (`<svg><g><foreignObject>…</foreignObject></g></svg>` →
-      `<svg><g></g></svg>` — pins RECURSIVE emptiness), and the
-      stripped-`image` remnant (`<svg><image href="http://…"/></svg>`
-      reduced by the hook to a URL-less element; all three probed) —
-      the set pinning D2's content-emptiness triggers) plus the
+      nested `foreignObject`, written
+      indented across lines as a model would emit it
+      (`<svg>\n  <g>\n    <foreignObject>…</foreignObject>\n  </g>\n</svg>`
+      → whitespace-laden `<svg><g></g></svg>` residue; probed) —
+      pins RECURSIVE emptiness AND that whitespace residue does not
+      count, and the stripped-`image` remnant
+      (`<svg><image href="http://…"/></svg>` reduced by the hook to
+      a URL-less element; all three probed) — the set pinning D2's
+      content-emptiness triggers) plus the
       egress-channel set (CSS `@import url(http://…)`, style- and
       paint-attribute `url()`, `<set>` SMIL, svg `<a href>`, svg
       `<image href>`, markdown `img` with absolute src, and an
@@ -98,8 +101,9 @@
       renders stripped, benign renders whole. Check: vitest — the
       malicious fixture renders benign with zero `script` elements;
       wholly content-empty `svg` fences of all three 2.1 shapes
-      (byte-empty, contentless `<svg></svg>`, stripped-`image`
-      remnant) land with `data-render-state="fallback"` and the
+      (byte-empty, nested (`<svg><g></g></svg>` residue, indented
+      input), stripped-`image` remnant) land with
+      `data-render-state="fallback"` and the
       sanitizer reason — never an empty region (asserts D2's
       content-emptiness fallback here, at the hydrator's stage); a
       benign text-free shape-only `<svg><path …/></svg>` renders
