@@ -19,15 +19,18 @@
       being `htmlProfile` anchors keeping their href); adversarial
       fixture suite
       (script tag, `img onerror`, SVG script + javascript href, MathML
-      mutation probe, and both wholly-forbidden svg shapes —
-      rootless content-free (byte-empty after sanitize) and
-      root-wrapped `foreignObject`/animate/set-only (contentless
-      `<svg></svg>` after sanitize; probed) — the pair pinning D2's
-      content-emptiness triggers) plus the egress-channel set (CSS
-      `@import
-      url(http://…)`, style- and paint-attribute `url()`, `<set>`
-      SMIL, svg `<a href>`, svg `<image href>`, markdown `img` with
-      absolute src, and an absolute-URL `srcset` case; positive
+      mutation probe, and the three content-empty svg shapes —
+      rootless content-free (byte-empty after sanitize; probed),
+      nested `foreignObject`
+      (`<svg><g><foreignObject>…</foreignObject></g></svg>` →
+      `<svg><g></g></svg>` — pins RECURSIVE emptiness), and the
+      stripped-`image` remnant (`<svg><image href="http://…"/></svg>`
+      reduced by the hook to a URL-less element; all three probed) —
+      the set pinning D2's content-emptiness triggers) plus the
+      egress-channel set (CSS `@import url(http://…)`, style- and
+      paint-attribute `url()`, `<set>` SMIL, svg `<a href>`, svg
+      `<image href>`, markdown `img` with absolute src, and an
+      absolute-URL `srcset` case; positive
       controls: markdown anchor with absolute href survives, `data:`
       img survives, `#fragment` refs survive, `xmlns` survives) —
       every fixture renders with
@@ -94,11 +97,14 @@
 - [ ] 4.3 `svg` fence: parse + svgProfile only; malicious-svg fixture
       renders stripped, benign renders whole. Check: vitest — the
       malicious fixture renders benign with zero `script` elements;
-      wholly forbidden `svg` fences of BOTH shapes (byte-empty output
-      and contentless `<svg></svg>`) land with
-      `data-render-state="fallback"` and the sanitizer reason — never
-      an empty region (asserts D2's content-emptiness fallback here,
-      at the hydrator's stage).
+      wholly content-empty `svg` fences of all three 2.1 shapes
+      (byte-empty, contentless `<svg></svg>`, stripped-`image`
+      remnant) land with `data-render-state="fallback"` and the
+      sanitizer reason — never an empty region (asserts D2's
+      content-emptiness fallback here, at the hydrator's stage); a
+      benign text-free shape-only `<svg><path …/></svg>` renders
+      whole — the predicate must not false-trigger on text-free
+      graphics.
 - [ ] 4.4 `dot` via @viz-js/viz (wasm embedded in the engine's own JS
       — probed; no separate `.wasm` asset exists): valid digraph
       renders; garbage falls back. Check: the lazy `dot` chunk sits

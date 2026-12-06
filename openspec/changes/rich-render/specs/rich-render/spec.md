@@ -79,8 +79,10 @@ SHALL break the page or leave a blank region.
 - **THEN** exactly one block shows the fallback and the rest renders
 
 #### Scenario: Wholly stripped graphic shows its source
-- **WHEN** sanitization removes everything a rendered graphic contained
-  (e.g. an `svg` fence built entirely of forbidden elements)
+- **WHEN** sanitization leaves a rendered graphic content-empty — no
+  text and nothing that can paint (e.g. an `svg` fence built entirely
+  of forbidden elements, or of URL-bearing elements the sanitizer
+  emptied)
 - **THEN** the block falls back to its fence source with a sanitizer
   reason instead of an empty region
 

@@ -92,14 +92,20 @@ insertion (find `[data-render-state="hydrating"]` → dynamic `import()`
 the module → `render(source, el)`; throw ⇒ `fallback` + one-line
 reason (reason line and any chrome built via `createElement` +
 `textContent` — no raw-HTML strings in this path either), source was
-already visible; a sanitized graphic whose output
-carries **no renderable content** — byte-empty, or only empty
-containers survive (`<svg></svg>`, `<svg><g></g></svg>`: probed on
-dompurify 3.5.1 — root-wrapped forbidden children always leave the
-root; byte-emptiness is the rare rootless case) — lands in `fallback`
-with a "content removed by the sanitizer" reason; the trigger is
-content-emptiness, never byte-emptiness alone — blank silence is
-banned). A message-level guard
+already visible; a sanitized graphic whose output is
+**content-empty** also lands in `fallback` with a "content removed by
+the sanitizer" reason. The predicate is evaluated on the sanitized
+DOM tree, not the serialized string: content-empty means no text
+node survives and no descendant can paint — painting geometry counts
+(a text-free `<path>`-only icon is a whole render, not emptiness), a
+retained URL counts (a `data:` survivor is renderable), but an
+`image`/`use` reduced to no URL by the shared hook paints nothing
+and counts as empty, recursively. Probed on dompurify 3.5.1:
+root-wrapped forbidden children always leave the root
+(`<svg><foreignObject>…</foreignObject></svg>` → `<svg></svg>`,
+nested → `<svg><g></g></svg>`), so byte-emptiness (the rootless case)
+alone misses them — the trigger is content-emptiness, never
+byte-emptiness alone; blank silence is banned). A message-level guard
 wraps each block's render: a throw below block scope anywhere in the
 shared pipeline (parser, router, bridge, serializer, sanitizer) lands
 the whole message in its plain `textContent` view with the container
