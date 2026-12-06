@@ -11,17 +11,21 @@
 ## 2. Sanitization core
 
 - [ ] 2.1 `web/src/render/sanitize.ts`: `htmlProfile` + `svgProfile`
-      per design D4 (shared hooks for `on*` attrs and `javascript:`
-      URIs; `svgProfile` also drops absolute/protocol-relative
-      `href`/`src`); adversarial fixture suite (script tag, `img
-      onerror`, SVG script + javascript href, MathML mutation probe,
-      and a wholly forbidden `<foreignObject>` svg sanitizing to empty
-      output — the trigger for D2's empty-output fallback) plus the
-      egress-channel set (CSS `@import url(http://…)`, style- and
-      paint-attribute `url()`, `<set>` SMIL, svg `<a href>`, markdown
-      `img` with absolute src) — every fixture renders with zero
-      executable trace and no absolute URL or protocol-relative ref
-      survives any attribute or CSS value. Gate: vitest.
+      per design D4 (shared hooks: `on*` attrs, `javascript:` URIs,
+      and the fetch-channel URL scrub — CSS under both profiles,
+      URL-bearing attributes under `svgProfile`; markdown anchors keep
+      their href under `htmlProfile`); adversarial fixture suite
+      (script tag, `img onerror`, SVG script + javascript href, MathML
+      mutation probe, and a wholly forbidden `<foreignObject>` svg
+      sanitizing to empty output — the trigger for D2's empty-output
+      fallback) plus the egress-channel set (CSS `@import
+      url(http://…)`, style- and paint-attribute `url()`, `<set>`
+      SMIL, svg `<a href>`, markdown `img` with absolute src; positive
+      controls: markdown anchor with absolute href survives, `data:`
+      img survives, `xmlns` survives) — every fixture renders with
+      zero executable trace, no fetch-triggering absolute or
+      protocol-relative URL survives, and the positive controls are
+      untouched. Gate: vitest.
 
 ## 3. Pipeline + router
 
@@ -103,7 +107,9 @@
       zero pipeline stages (stage spy) and re-inserts the memoized
       HTML; a committed block whose text changed renders exactly
       once; three synchronous `onChange` batches in one frame
-      coalesce to ≤1 render pass (pass counter); commit replaces the
+      coalesce to ≤1 pane refresh (refresh counter; the full
+      committed-card DOM rebuild is counted separately); commit
+      replaces the
       pane and stores bytes untouched (client renders the string it
       was given, unrepaired).
 

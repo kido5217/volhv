@@ -34,8 +34,9 @@ Every artifact the pipeline produces — Markdown-generated HTML, Mermaid
 or Graphviz SVG, Vega chart SVG, user-fenced SVG, KaTeX HTML — SHALL
 pass DOMPurify before entering the DOM, with scripts, event-handler
 attributes, and foreign content removed. Raw HTML inside model Markdown
-SHALL NOT render as HTML. No model-authored code SHALL execute anywhere
-in the client.
+SHALL NOT render as HTML. No model-authored script, eval, or
+event-handler code SHALL execute in the client; engine evaluation stays
+inside each renderer's declarative, whitelisted expression surface.
 
 #### Scenario: Raw script HTML in markdown is inert
 - **WHEN** model output contains raw `<script>` HTML or an

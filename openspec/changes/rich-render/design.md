@@ -170,7 +170,7 @@ init guard (keeps vitest able to import modules without a page).
 |---|---|---|
 | Markdown HTML, KaTeX HTML | `htmlProfile`: `USE_PROFILES: { html: true }` | DOMPurify's raw **default allows HTML, SVG and MathML** (its own readme) — the html profile is what excludes the foreign namespaces; "defaults keep MathML off" is false and must not be relied on |
 | mermaid / vega / graphviz SVG, `svg` fences | `svgProfile`: `USE_PROFILES: { svg: true, svgFilters: true }` + `FORBID_TAGS: [script, foreignObject, animate, animateTransform, animateMotion, set, embed, object]` | SVG-only surface; FORBID prunes vectors the profile still admits — SMIL survives the bare profile (probed), and it can mutate `href` after sanitize |
-| both profiles | shared hook: strip `on*` attributes and `javascript:` URIs; then scrub URLs generally — **no attribute value and no CSS (`<style>`, style-attribute) carries an absolute or protocol-relative URL after sanitization**, `url(...)` forms included; `data:` and `#fragment` survive | load-bearing, not belt-and-braces: probed on pinned dompurify 3.5.1, profile-only sanitization leaves `@import url(http://…)`, style- and paint-attribute `url()`, `<image href>`, `<set>` targets, and svg `<a href>` intact. The rule also covers markdown `<img src>` (absolute src dropped, alt text stands): anchor activation is a user gesture, image load is not |
+| both profiles | shared hook: strip `on*` attributes and `javascript:` URIs; then close every **fetch-triggering** channel — no absolute or protocol-relative URL survives in `src`/`srcset`/`href`/`xlink:href`/`action`-family values **under `svgProfile`**, or in any CSS (`<style>`, style-attribute, `url(...)`, `@import`) under either profile. Survivors: `data:`, `#fragment`, namespace constants (`xmlns` et al.), and — `htmlProfile` only — `<a href>`: anchor activation is a user gesture, not render-path egress (accepted posture; svg `<a href>` is a non-interactive graphic's URL and is dropped) | load-bearing, not belt-and-braces: probed on pinned dompurify 3.5.1, profile-only sanitization leaves `@import url(http://…)`, style- and paint-attribute `url()`, `<image href>`, `<set>` targets, and svg `<a href>` intact. Markdown `<img src>` is fetch-triggering under either profile: absolute src dropped, alt text stands |
 | KaTeX engine | option `output: "html"` (its default is `htmlAndMathml`) | MathML is dropped at the generator, so the html-profile gate never fights it; recorded tradeoff: the MathML branch's screen-reader semantics go away, visual HTML is unchanged — deliberate v1 posture under the single-gate model |
 
 Every class passes `htmlProfile` or `svgProfile` — no exemptions,
@@ -208,8 +208,8 @@ re-run of the pane pipeline. The memo stores **pre-hydration** HTML;
 the hydrator sweep runs on every re-insertion, committed cards
 included, and engine-cache hits resolve synchronously — an unchanged
 diagram never flashes its source `<pre>` between ticks. Only the
-transient pane refreshes per batch; committed content re-runs only on
-cache eviction. The committed path renders unrepaired text; repair never
+transient pane refreshes per batch; unchanged committed content
+re-runs only on cache eviction. The committed path renders unrepaired text; repair never
 round-trips anywhere (the store owns the bytes; the transient pane is
 deleted at commit like today).
 
