@@ -19,7 +19,8 @@
       being `htmlProfile` anchors keeping their href); adversarial
       fixture suite
       (script tag, `img onerror`, SVG script + javascript href, MathML
-      mutation probe, and the three content-empty svg shapes —
+      mutation probe, `<embed>`/`<object>` controls per profile, and
+      the three content-empty svg shapes —
       rootless content-free (byte-empty after sanitize; probed),
       root-wrapped `foreignObject`/animate-family/`<set>`-only
       fences — the nested form written indented across lines as a
@@ -32,8 +33,11 @@
       stripped-husk fragment
       (`<svg><defs><g id="i"><foreignObject>…</foreignObject></g>
       </defs><use href="#i"/></svg>` — target survives as a husk,
-      paints nothing); all three probed) — the set pinning D2's
-      content-emptiness triggers) plus the
+      paints nothing), and the mutually-referential `use` cycle
+      (`<svg><g id="a"><use href="#b"/></g><g id="b"><use
+      href="#a"/></g><use href="#a"/></svg>`; visited-set
+      termination, paints nothing); all three shapes probed — the
+      set pinning D2's content-emptiness triggers — plus the
       egress-channel set (CSS `@import url(http://…)`, style- and
       paint-attribute `url()`, `<set>` SMIL, svg `<a href>`, svg
       `<image href>`, markdown `img` with absolute src, and an
@@ -106,7 +110,8 @@
       malicious fixture renders benign with zero `script` elements;
       wholly content-empty `svg` fences of all three 2.1 shapes
       (byte-empty, nested (`<svg><g></g></svg>` residue, indented
-      input), URL-emptied remnant incl. the stripped-husk `<use>`
+      input), URL-emptied remnant incl. stripped-husk and
+      cyclic-`use` sub-cases
       sub-case) land with
       `data-render-state="fallback"` and the
       sanitizer reason — never an empty region (asserts D2's

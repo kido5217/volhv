@@ -88,36 +88,47 @@ repaired open fence only, finished blocks above stay rendered;
 placeholder carries the **source as a `<pre>`**, built as real hast nodes through a
 custom bridge handler — no raw-HTML strings in the tree, the
 serializer escapes the text. Renderers hydrate placeholders after
-insertion (find `[data-render-state="hydrating"]` → dynamic `import()`
+insertion: find `[data-render-state="hydrating"]` → dynamic `import()`
 the module → `render(source, el)`; throw ⇒ `fallback` + one-line
 reason (reason line and any chrome built via `createElement` +
-`textContent` — no raw-HTML strings in this path either), source was
-already visible; a sanitized graphic whose output is
-**content-empty** also lands in `fallback` with a "content removed by
-the sanitizer" reason. The predicate is evaluated on the sanitized
-DOM tree, not the serialized string: content-empty means no
-**non-whitespace** text node survives — whitespace residue from a
-formatted fence survives sanitize and does not count (probed on
+`textContent` — no raw-HTML strings in this path either); the source
+was already visible. A sanitized graphic whose output is
+**content-empty** lands in `fallback` with a "content removed by the
+sanitizer" reason. The predicate is evaluated on the sanitized DOM
+tree, not the serialized string — a walk with a visited set over the
+id-reference graph `use` targets create — and content-empty means no
+**non-whitespace** text node survives (whitespace residue from a
+formatted fence survives sanitize and does not count; probed on
 dompurify 3.5.1: an indented nested-`foreignObject` fence comes back
-as `"<svg>\n  <g>\n    \n  </g>\n</svg>"`) — and no descendant can
-paint: painting geometry counts (a text-free `<path>`-only icon is a
-whole render, not emptiness), a retained URL counts only when
-self-contained (`data:`), or — for the element types that paint from
-fragments, `use` via `href`/`xlink:href` — resolvable to a target
-that is itself not content-empty under this predicate (a `<use>` into
-a `<g id>` husk whose children were stripped paints nothing);
-dangling fragment references, and fragment URLs on elements that
-cannot paint from them (`image href="#…"`), likewise count as empty;
-but an `image`/`use` reduced to no URL by the shared hook paints
-nothing and counts as empty, recursively. Acknowledged settled edge:
-a graphic whose only survivor is `<title>`/`<desc>` text is
-content-full by the text clause and renders near-invisibly (tooltip
-only) — the spec's "no text" criterion agrees; not a fallback. Probed on dompurify 3.5.1: root-wrapped forbidden
-children always leave the root
+as `"<svg>\n  <g>\n    \n  </g>\n</svg>"`) and no descendant can
+paint. Counting follows actual SVG painting rules: painting geometry
+counts (a text-free `<path>`-only icon is a whole render, not
+emptiness), but geometry or text inside a NON-rendering container
+(`defs`, `symbol`, `clipPath`, `mask`, `pattern`, `marker`) counts
+only once a live element renders that container — and a dangling
+`textPath href` renders nothing, its text not counting. A retained
+URL counts only when self-contained (`data:`) — the `data:` branch
+EXCLUDING `use`, whose external and `data:` hrefs no browser paints
+(SVG 2 removed them) — or, for element types that paint from
+fragments (only `use`, via `href`/`xlink:href`), resolvable to a
+target that is itself not content-empty under this predicate (a
+`<use>` into a `<g id>` husk whose children were stripped paints
+nothing); a `use` whose resolution re-enters a target already visited
+in this check counts as empty — SVG defines `use` cycles as
+inoperative, so a cycle paints nothing and the visited set
+terminates the recursion. Dangling fragment references, fragment
+URLs on elements that cannot paint from them (`image href="#…"`),
+and `use href="data:…"` likewise count as empty; an `image`/`use`
+reduced to no URL by the shared hook paints nothing and counts as
+empty, recursively. Acknowledged settled edge: a graphic whose only
+survivor is `<title>`/`<desc>` text is content-full by the text
+clause and renders near-invisibly (tooltip only) — the spec's
+"no text" criterion agrees; not a fallback. Also probed on dompurify
+3.5.1: root-wrapped forbidden children always leave the root
 (`<svg><foreignObject>…</foreignObject></svg>` → `<svg></svg>`,
 nested → `<svg><g></g></svg>`), so byte-emptiness (the rootless case)
 alone misses them — the trigger is content-emptiness, never
-byte-emptiness alone; blank silence is banned). A message-level guard
+byte-emptiness alone; blank silence is banned. A message-level guard
 wraps each block's render: a throw below block scope anywhere in the
 shared pipeline (parser, router, bridge, serializer, sanitizer) lands
 the whole message in its plain `textContent` view with the container
@@ -206,8 +217,8 @@ content-empty svg shapes — a rootless content-free fragment
 only fence under an allowed root (sanitizes to `<svg></svg>`, or
 whitespace-laden `<svg><g></g></svg>` when nested and indented;
 probed), and a URL-emptied remnant (the hook strips the only
-element's URL, or a `use` targets a stripped husk whose children
-were removed). Task 2.1 pins all three D2 content-emptiness
+element's URL, or a `use` targets a stripped husk or a reference
+cycle). Task 2.1 pins all three D2 content-emptiness
 triggers; task 4.3 asserts the `fallback` landing at the hydrator's
 stage, not a blank block (D2).
 
