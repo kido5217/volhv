@@ -66,7 +66,11 @@
       becomes a `div` — block-level markdown is invalid inside the
       current `<p>`). Check: vitest routing tests — registered langs
       produce placeholders (stub renderers) and prose/table blocks
-      carry the `markdown` class; an unlabeled fence and a
+      carry the `markdown` class; a registered fence nested in a
+      list item or blockquote produces a placeholder and hydrates
+      (defeats a root.children-only router against the spec's
+      "every fenced code block"; enclosing block keeps its
+      `markdown` class); an unlabeled fence and a
       `brainfuck` fence render as plain code without throwing and
       trigger zero renderer imports (registry spy); a fence-free page
       shows zero renderer-module import calls (dynamic-import spy;

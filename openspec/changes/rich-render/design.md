@@ -78,13 +78,18 @@ run on hast; PLAN's "custom" slot is this change's fence registry
 (D2).
 
 ### D2 Router placeholders double as fallback
-For every top-level node the router stamps a `data-render-class`
-(registered lang / `code` for unregistered & unlabeled fences /
-`markdown` for everything else) and a `data-render-state`
-(`streaming` while that block's own text is still arriving — the
-repaired open fence only, finished blocks above stay rendered;
-`hydrating` for a placeholder awaiting its renderer;
-`rendered`; `fallback`). For a fence node with a registered language the
+The router walks the whole tree, so a registered fence nested in a
+list item or blockquote routes too — the spec says *every* fenced
+block; hook stamping stays block-granular: for every top-level node
+it stamps a `data-render-class` (registered lang / `code` for
+unregistered & unlabeled fences / `markdown` for everything else,
+nested fences inheriting their enclosing block's class) and a
+`data-render-state` (`streaming` while that block's own text is
+still arriving — the repaired open fence only, finished blocks above
+stay rendered; `hydrating` for a placeholder awaiting its renderer;
+`rendered`; `fallback`) — a routed fence carries its own
+`data-render-state` at any nesting depth, so the hydrator's
+selector finds nested placeholders. For a fence node with a registered language the
 placeholder carries the **source as a `<pre>`**, built as real hast nodes through a
 custom bridge handler — no raw-HTML strings in the tree, the
 serializer escapes the text. Renderers hydrate placeholders after
@@ -95,8 +100,9 @@ reason (reason line and any chrome built via `createElement` +
 was already visible. A sanitized graphic whose output is
 **content-empty** lands in `fallback` with a "content removed by the
 sanitizer" reason. The predicate is evaluated on the sanitized DOM
-tree, not the serialized string — a walk with a visited set over the
-id-reference graph `use` targets create — and content-empty means no
+tree, not the serialized string — a walk with a chain-scoped visited
+set over the id-reference graph `use` targets create — and
+content-empty means no
 **non-whitespace** text node survives (whitespace residue from a
 formatted fence survives sanitize and does not count; probed on
 dompurify 3.5.1: an indented nested-`foreignObject` fence comes back
