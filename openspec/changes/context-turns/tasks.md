@@ -28,9 +28,9 @@
       including the turn's prompt, marker additional; oldest-first drop
       with the D4 system marker (dropped count exact);
       walked chain must end parentless (a dangling-parent end is an
-      error — the inherited walk stops there silently, store/mod.rs
-      257-260); walk/cycle/decode errors surface as one assembly error
-      type.
+      error — the inherited walk (`ancestors` in `store/mod.rs`)
+      stops there silently); walk/cycle/decode errors surface as one
+      assembly error type.
 - [x] 2.2 Integration tests (`server/tests/context_assembly.rs`):
       two-exchange chain maps to user/assistant/user root-first;
       sibling branches (two responses under one prompt, two prompts
