@@ -87,7 +87,12 @@
       back with a rejection reason and a fetch spy shows zero
       requests.
 - [ ] 4.3 `svg` fence: parse + svgProfile only; malicious-svg fixture
-      renders stripped, benign renders whole.
+      renders stripped, benign renders whole. Check: vitest — the
+      malicious fixture renders benign with zero `script` elements;
+      a wholly forbidden `svg` fence (everything stripped) lands with
+      `data-render-state="fallback"` and the sanitizer reason — never
+      an empty region (asserts D2's empty-output fallback here, at
+      the hydrator's stage).
 - [ ] 4.4 `dot` via @viz-js/viz (wasm embedded in the engine's own JS
       — probed; no separate `.wasm` asset exists): valid digraph
       renders; garbage falls back. Check: the lazy `dot` chunk sits
@@ -129,5 +134,7 @@
       stub-contract + manual README check line; PR body carries the
       list and the manual offline-LAN verification (isolated host,
       every fence class renders, plus a markdown image and a
-      CSS/paint-URL svg fixture attempted, and browser Network tab
-      shows zero requests leaving the origin).
+      CSS/paint-URL svg fixture attempted, browser Network tab shows
+      zero requests leaving the origin, and a fresh fence-free page
+      load requests zero renderer chunks — the chunk-level proof of
+      lazy loading that 3.2's import spy cannot make).

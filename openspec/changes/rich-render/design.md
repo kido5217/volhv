@@ -178,8 +178,9 @@ Every class passes `htmlProfile` or `svgProfile` — no exemptions,
 including `chart` (D3 renders through `svgProfile` now). Adversarial
 fixture file: `<script>`, `img onerror`, SVG `<script>` +
 `href="javascript:"`, MathML mutation-XSS probe, and a wholly
-forbidden `<foreignObject>` svg whose sanitized output is empty
-(asserts D2's empty-output fallback, not a blank block).
+forbidden `<foreignObject>` svg whose sanitized output is empty —
+task 2.1 pins that empty-output trigger; task 4.3 asserts the
+`fallback` landing at the hydrator's stage, not a blank block (D2).
 
 ### D5 Streaming = same pipeline + repair pre-pass + block cache
 Ephemeral onChange calls `renderInto(pane, text)` where `text` passes a
