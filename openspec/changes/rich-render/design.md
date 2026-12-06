@@ -80,16 +80,21 @@ run on hast; PLAN's "custom" slot is this change's fence registry
 ### D2 Router placeholders double as fallback
 The router walks the whole tree, so a registered fence nested in a
 list item or blockquote routes too — the spec says *every* fenced
-block; hook stamping stays block-granular: for every top-level node
+block; class stamping stays block-granular: for every top-level node
 it stamps a `data-render-class` (registered lang / `code` for
 unregistered & unlabeled fences / `markdown` for everything else,
-nested fences inheriting their enclosing block's class) and a
-`data-render-state` (`streaming` while that block's own text is
+nested ROUTED fences inheriting their enclosing block's class —
+non-routed nested content carries no stamp, it is part of the
+block's markdown body) and a `data-render-state` (`streaming` while that block's own text is
 still arriving — the repaired open fence only, finished blocks above
 stay rendered; `hydrating` for a placeholder awaiting its renderer;
 `rendered`; `fallback`) — a routed fence carries its own
-`data-render-state` at any nesting depth, so the hydrator's
-selector finds nested placeholders. For a fence node with a registered language the
+`data-render-state` at any nesting depth, following the same
+ladder: while its fence is the display-side-repaired OPEN fence it
+is `streaming`, not `hydrating` (the hydrator's selector skips it,
+so no engine ever renders partial source), flipping to `hydrating`
+when the fence closes; a closed nested fence is a completed render
+mid-stream and hydrates. For a fence node with a registered language the
 placeholder carries the **source as a `<pre>`**, built as real hast nodes through a
 custom bridge handler — no raw-HTML strings in the tree, the
 serializer escapes the text. Renderers hydrate placeholders after
@@ -235,7 +240,11 @@ stage, not a blank block (D2).
 ### D5 Streaming = same pipeline + repair pre-pass + block cache
 Ephemeral onChange calls `renderInto(pane, text)` where `text` passes a
 repair pre-pass: if the text ends inside an open fence, close it
-display-side and mark that block `data-render-state="streaming"`.
+display-side and mark that block
+`data-render-state="streaming"` — when the open fence is nested,
+the mark lands on the fence's own placeholder at that depth, not on
+the enclosing block (D2), so the enclosing blockquote still renders
+its finished prose above.
 Refresh coalescing: tokens already arrive batched (~100 ms); the pane
 additionally coalesces via `requestAnimationFrame`. Hydrated renderer
 output is cached in a module-level `Map<"lang\u0000source", output>`

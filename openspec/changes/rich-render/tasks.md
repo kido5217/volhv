@@ -17,8 +17,8 @@
       and the fetch-channel URL scrub over both profiles — CSS
       anywhere, URL-bearing attributes everywhere, the one exception
       being `htmlProfile` anchors keeping their href); adversarial
-      fixture suite
-      (script tag, `img onerror`, SVG script + javascript href, MathML
+      fixture suite (
+      script tag, `img onerror`, SVG script + javascript href, MathML
       mutation probe, `<embed>`/`<object>` controls per profile, and
       the three content-empty svg shapes —
       rootless content-free (byte-empty after sanitize; probed),
@@ -48,7 +48,7 @@
       zero executable trace, no fetch-triggering absolute or
       protocol-relative URL survives, and the positive controls are
       untouched, and the absolutely-sourced markdown `img` keeps its
-      alt text. Gate: vitest.
+      alt text). Gate: vitest.
 
 ## 3. Pipeline + router
 
@@ -140,8 +140,13 @@
 ## 5. Streaming integration
 
 - [ ] 5.1 Transient pane renders through the pipeline each batch with
-      rAF coalescing; fence-repair pre-pass marks the open final fence
-      `streaming`; a module-level per-fence-source cache survives
+      rAF coalescing; fence-repair pre-pass marks the open final
+      fence, nested case included — ephemeral text ending inside an
+      open `mermaid` fence in a blockquote leaves the nested
+      placeholder `streaming` with the stub renderer's import/call
+      count at 0 across batches, flipping
+      `hydrating`→`rendered` on close; a module-level
+      per-fence-source cache survives
       element replacement and skips renderer re-runs across repaints.
       Check: vitest — partial `mermaid` fence shows streaming code,
       closes into rendered; after a fence closes, three further pane
