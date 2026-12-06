@@ -143,8 +143,9 @@
       rAF coalescing; fence-repair pre-pass marks the open final
       fence, nested case included — ephemeral text ending inside an
       open `mermaid` fence in a blockquote leaves the nested
-      placeholder `streaming` with the stub renderer's import/call
-      count at 0 across batches, flipping
+      placeholder `streaming` (and the enclosing blockquote
+      `rendered`, `markdown` class) with the stub renderer's
+      import/call count at 0 across batches, flipping
       `hydrating`→`rendered` on close; a module-level
       per-fence-source cache survives
       element replacement and skips renderer re-runs across repaints.

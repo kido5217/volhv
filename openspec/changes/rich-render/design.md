@@ -85,8 +85,11 @@ it stamps a `data-render-class` (registered lang / `code` for
 unregistered & unlabeled fences / `markdown` for everything else,
 nested ROUTED fences inheriting their enclosing block's class —
 non-routed nested content carries no stamp, it is part of the
-block's markdown body) and a `data-render-state` (`streaming` while that block's own text is
-still arriving — the repaired open fence only, finished blocks above
+block's markdown body) and a `data-render-state` (`streaming`
+reserved for the block that IS the repaired open fence — the
+enclosing block of a nested open fence is NOT marked streaming, it
+stays `rendered` while its prose body renders and the nested
+placeholder reads `streaming`; finished blocks above
 stay rendered; `hydrating` for a placeholder awaiting its renderer;
 `rendered`; `fallback`) — a routed fence carries its own
 `data-render-state` at any nesting depth, following the same
@@ -270,7 +273,11 @@ the hydrator sweep runs on every re-insertion, committed cards
 included, and engine-cache hits resolve synchronously — an unchanged
 diagram never flashes its source `<pre>` between ticks. Only the
 transient pane refreshes per batch; unchanged committed content
-re-runs only on cache eviction. The committed path renders unrepaired text; repair never
+re-runs only on cache eviction. The committed path renders unrepaired
+text (an unterminated fence that reaches COMMIT renders as-is: one
+engine attempt on the truncated source, `fallback` if the engine
+refuses — the streaming-skips-the-hydrator guarantee is transient-
+pane only); repair never
 round-trips anywhere (the store owns the bytes; the transient pane is
 deleted at commit like today).
 
