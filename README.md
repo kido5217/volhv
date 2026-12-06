@@ -38,7 +38,7 @@ peers — see `LORO_PAIR_VERSION`).
 
 Planning work: `openspec list` (active changes) and `openspec validate
 --specs` — the CLI is not in the dev shell; install it with
-`npm install -g @fission-ai/openspec@2.2.0`.
+`npm install -g @fission-ai/openspec@2.3.0`.
 
 > **CI note:** `.github/workflows/ci.yml` runs the full gate (cargo
 > build/clippy/test, loro lockstep guard, web tests/build, CDN scan,
