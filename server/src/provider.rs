@@ -11,7 +11,7 @@
 
 use futures_util::stream::{self, Stream, StreamExt};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A provider failure mid-stream. The distinction matters only for logs;
@@ -65,8 +65,34 @@ pub enum ProviderEvent {
 pub type ProviderStream<'a> =
     Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send + 'a>>;
 
+/// The dialect-neutral role of an assembled message (context-turns D2).
+/// The assembly layer speaks these names; each provider maps them to its
+/// own wire dialect (`user`/`assistant`/`system` is what the configured
+/// chat-completions endpoint expects; a native-Anthropic impl maps the
+/// same enum inside itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole {
+    User,
+    Assistant,
+    System,
+}
+
+/// One message of a provider request. Field order is contractual: serde
+/// serializes struct fields in declaration order, so a `Vec<ChatMessage>`
+/// renders role-first (`{"role":…,"content":…}`) — a `json!` map would
+/// alphabetize every object to content-first (the app.rs provenance note
+/// is the same hazard).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+}
+
 pub trait Provider: Send + Sync {
-    fn generate(&self, prompt: &str) -> ProviderStream<'_>;
+    /// Generate against the turn's assembled context, in request order
+    /// (root-first, ending with this turn's prompt — context-turns D1).
+    fn generate(&self, messages: &[ChatMessage]) -> ProviderStream<'_>;
 
     /// The model identity to record in provenance — what this provider was
     /// built from, not what a settings struct once said.
@@ -91,6 +117,11 @@ pub struct ScriptedProvider {
     chunk_size: usize,
     delay: Duration,
     abort_at: Option<usize>,
+    /// The last request handed to `generate` (context-turns D6): contract
+    /// tests assert the assembled context through the scripted lane while
+    /// replay stays byte-compatible. Recorded at CALL time — a turn whose
+    /// provider is never called leaves it `None`.
+    last_request: Mutex<Option<Vec<ChatMessage>>>,
 }
 
 impl ScriptedProvider {
@@ -100,6 +131,7 @@ impl ScriptedProvider {
             chunk_size: 4,
             delay: Duration::ZERO,
             abort_at: None,
+            last_request: Mutex::new(None),
         }
     }
 
@@ -117,10 +149,19 @@ impl ScriptedProvider {
         self.abort_at = Some(chunk_index);
         self
     }
+
+    /// The messages of the most recent `generate` call, if any.
+    pub fn last_messages(&self) -> Option<Vec<ChatMessage>> {
+        self.last_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 impl Provider for ScriptedProvider {
-    fn generate(&self, _prompt: &str) -> ProviderStream<'_> {
+    fn generate(&self, messages: &[ChatMessage]) -> ProviderStream<'_> {
+        *self.last_request.lock().unwrap_or_else(|e| e.into_inner()) = Some(messages.to_vec());
         // Character-safe chunking: response text may be non-ASCII.
         let chars: Vec<char> = self.text.chars().collect();
         let mut items: Vec<Result<ProviderEvent, ProviderError>> = chars
@@ -335,8 +376,26 @@ impl HttpProvider {
     }
 }
 
+/// The chat-completions request body (context-turns D2): a struct, not a
+/// json! map — serde struct order IS wire order, so the `messages` array
+/// elements come out role-first exactly as `ChatMessage` declares them
+/// (a `json!` map would alphabetize every object content-first; the
+/// app.rs provenance envelope note is the same hazard).
+#[derive(serde::Serialize)]
+struct RequestBody<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    stream: bool,
+    stream_options: StreamOptions,
+}
+
+#[derive(serde::Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
 impl Provider for HttpProvider {
-    fn generate(&self, prompt: &str) -> ProviderStream<'_> {
+    fn generate(&self, messages: &[ChatMessage]) -> ProviderStream<'_> {
         let Some(key) = &self.key else {
             // D5: a missing key is named and nothing else — no url, no
             // model, no value to leak.
@@ -347,13 +406,15 @@ impl Provider for HttpProvider {
             })
             .boxed();
         };
-        let body = serde_json::json!({
-            "model": self.model_id,
-            "messages": [{ "role": "user", "content": prompt }],
-            "stream": true,
-            "stream_options": { "include_usage": true },
+        let body = serde_json::to_string(&RequestBody {
+            model: &self.model_id,
+            messages,
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
         })
-        .to_string();
+        .expect("infallible");
         let machine = Machine {
             client: &self.client,
             url: &self.url_full,
@@ -843,6 +904,41 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_message_wire_shape_is_role_first_with_lowercase_roles() {
+        // D2's wire names, pinned — the provider_http and e2e assertions
+        // key off them. Struct order is declaration order: role first.
+        for (role, name) in [
+            (ChatRole::User, "user"),
+            (ChatRole::Assistant, "assistant"),
+            (ChatRole::System, "system"),
+        ] {
+            let message = ChatMessage {
+                role,
+                content: "x".to_string(),
+            };
+            assert_eq!(
+                serde_json::to_string(&message).unwrap(),
+                format!(r#"{{"role":"{name}","content":"x"}}"#)
+            );
+        }
+        // The array the request embeds preserves element and field order.
+        let messages = [
+            ChatMessage {
+                role: ChatRole::User,
+                content: "a".to_string(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "b".to_string(),
+            },
+        ];
+        assert_eq!(
+            serde_json::to_string(&messages).unwrap(),
+            r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]"#
+        );
+    }
 
     fn fresh_sse() -> Sse {
         let now = Instant::now();

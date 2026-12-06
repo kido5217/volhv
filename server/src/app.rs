@@ -4,6 +4,7 @@
 //! /blocks/:id`). Committed block *content* answers from SQLite here and
 //! never from the sync stream — the immutability boundary by architecture.
 
+use crate::context;
 use crate::doc::DocService;
 use crate::provider::{CompletionMeta, ProviderError, ProviderEvent, SharedProvider, Usage};
 use crate::store::{Block, BlockDraft, BlockId, BlockKind, BlockStore, StoreError};
@@ -282,7 +283,6 @@ async fn post_turn(
     // that task's first .await; the handler exists only to report back.
     let (tx, rx) = tokio::sync::oneshot::channel();
     let held = state.clone();
-    let prompt_text = req.text;
     tokio::spawn(async move {
         let _slot = SlotRelease(held.clone());
         match held
@@ -295,7 +295,7 @@ async fn post_turn(
                 // The waiting client is served here; the turn continues
                 // whether or not that wait is still alive.
                 let _ = tx.send(Ok(prompt_id.clone()));
-                run_turn(held, prompt_id, prompt_text).await;
+                run_turn(held, prompt_id).await;
             }
             Err(e) => {
                 // Release before answering: a client retrying after the
@@ -332,12 +332,30 @@ impl Drop for SlotRelease {
 /// inside `post_turn`'s driver task, which holds the busy-slot guard for the
 /// whole commit+turn lifetime — a client disconnect can reach neither this
 /// future nor the prompt commit before it.
-async fn run_turn(state: Arc<AppState>, prompt_id: String, prompt_text: String) {
+async fn run_turn(state: Arc<AppState>, prompt_id: String) {
+    // Context assembly runs BEFORE the timing clock (context-turns D5):
+    // t0 keeps measuring provider work only (the clock comment below is
+    // contractual), and a walk failure takes the pre-stream failure route
+    // — provider never called, nothing committed, ephemeral cleared,
+    // code-3 broadcast; the committed prompt rides on as an off-path
+    // orphan, exactly like a provider-side turn failure.
+    let messages = match context::assemble(&state.store, &prompt_id).await {
+        Ok(messages) => messages,
+        Err(e) => {
+            tracing::warn!(target: "volhv", prompt_id = %prompt_id, error = %e,
+                "context assembly failed");
+            // Same clear-then-fail order as every other failure route:
+            // peers must never see a failure for a key still growing.
+            state.service.end_turn(&prompt_id);
+            state.service.broadcast_turn_failure(&prompt_id);
+            return;
+        }
+    };
     // One monotonic clock (design D3): from generate to first Delta (the
     // provider's own work, pre-stream waits included) and to Done. The
     // provider contributes no timestamps.
     let t0 = tokio::time::Instant::now();
-    let mut stream = state.provider.generate(&prompt_text);
+    let mut stream = state.provider.generate(&messages);
     let mut cumulative = String::new();
     let mut tick = tokio::time::interval(BATCH_PERIOD);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

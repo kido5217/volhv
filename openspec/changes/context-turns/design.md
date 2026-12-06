@@ -88,7 +88,7 @@ settings — one knob, no config surface until there is a second user.
 ### D5 Walk failures ride the existing turn-failure route
 Assembly runs at the top of `run_turn` (the task detached from the
 connection, #344), **before the timing clock starts**: `t0` stays
-immediately before `generate` (app.rs:339-340, contractual per its
+immediately before the `generate` call in `run_turn` (contractual per its
 comment), so provenance `ttft_ms`/`total_ms` keep meaning provider work,
 not DB walks. Walk error, cycle, dangling-parent chain end, or
 payload-decode error ⇒ provider

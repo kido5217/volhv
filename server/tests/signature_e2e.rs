@@ -222,6 +222,24 @@ fn delta(text: &str) -> String {
     format!(r#"{{"choices":[{{"delta":{{"content":"{text}"}}}}]}}"#)
 }
 
+/// Poll the read surface until the history reaches `len` rows.
+async fn wait_history(addr: SocketAddr, len: usize) -> Vec<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = http(addr, "GET", "/blocks", "").await;
+        assert_eq!(status, 200);
+        let history: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        if history.len() >= len {
+            return history;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "history never reached {len}: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn signature_full_loop_two_peers_and_restart() {
     // The response text is the TEST's, scripted through the raw loopback
@@ -395,6 +413,87 @@ async fn signature_full_loop_two_peers_and_restart() {
     assert!(
         body.contains("charlie"),
         "restart serves the committed text"
+    );
+}
+
+/// context-turns task 4.1: the wire-shape witness through the REAL
+/// binary. A two-turn conversation is driven over real HTTP against the
+/// loopback fake, which now records every request body byte-for-byte.
+/// The second turn's body must carry the full conversation: a `messages`
+/// array, root-first, role-first bytes, with the committed first answer
+/// as the assistant element — assembled server-side, never client-held.
+#[tokio::test]
+async fn two_turn_conversation_rides_the_wire_root_first() {
+    let fake = common::spawn(vec![
+        Plan::Sse {
+            events: vec![delta("first answer")],
+            end: End::Done,
+            gap_ms: 0,
+        },
+        Plan::Sse {
+            events: vec![delta("second answer")],
+            end: End::Done,
+            gap_ms: 0,
+        },
+    ]);
+    let dir = TempDir::new().unwrap();
+    let (addr, _server) = spawn_server_with(&dir, &fake.url, "sk-wire").await;
+
+    let (status, body) = http(addr, "POST", "/turn", r#"{"text":"first question"}"#).await;
+    assert_eq!(status, 202, "accepted, got {status} {body}");
+    let history = wait_history(addr, 2).await;
+    assert_eq!(history[1]["payload"]["text"], "first answer");
+    let response_id = history[1]["id"].as_str().unwrap().to_string();
+
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/turn",
+        &format!(r#"{{"text":"second question","parent":"{response_id}"}}"#),
+    )
+    .await;
+    assert_eq!(status, 202, "accepted, got {status} {body}");
+    let history = wait_history(addr, 4).await;
+    assert_eq!(history[3]["payload"]["text"], "second answer");
+
+    let bodies = fake.request_bodies();
+    assert_eq!(bodies.len(), 2, "one provider request per turn");
+
+    // Turn 1 rode the single-message context; turn 2 the whole path.
+    let sent: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    assert_eq!(
+        sent["messages"],
+        serde_json::json!([{"role": "user", "content": "first question"}])
+    );
+    let sent: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(
+        sent["messages"],
+        serde_json::json!([
+            { "role": "user", "content": "first question" },
+            { "role": "assistant", "content": "first answer" },
+            { "role": "user", "content": "second question" },
+        ]),
+        "root-first chronological array — the answer rode the path, not a client"
+    );
+
+    // The BYTE-level witness (D2): struct order is wire order, so each
+    // message opens with `"role"`. A json!-built body would alphabetize
+    // to `"content"` first — this assertion is what pins the difference
+    // through the binary's only provider.
+    let wire = String::from_utf8(bodies[1].clone()).unwrap();
+    for fragment in [
+        r#"{"role":"user","content":"first question"}"#,
+        r#"{"role":"assistant","content":"first answer"}"#,
+        r#"{"role":"user","content":"second question"}"#,
+    ] {
+        assert!(
+            wire.contains(fragment),
+            "wire must carry {fragment} verbatim: {wire}"
+        );
+    }
+    assert!(
+        !wire.contains(r#""content":"first question","role""#),
+        "content-first (alphabetized) message objects must not appear: {wire}"
     );
 }
 

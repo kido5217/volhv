@@ -10,7 +10,8 @@ mod common;
 use common::{End, Plan};
 use futures_util::StreamExt;
 use server::provider::{
-    CompletionMeta, HttpProvider, Provider, ProviderError, ProviderEvent, Usage,
+    ChatMessage, ChatRole, CompletionMeta, HttpProvider, Provider, ProviderError, ProviderEvent,
+    Usage,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -19,8 +20,15 @@ fn provider_for(url: &str) -> HttpProvider {
     HttpProvider::new(url, "gpt-test", Some("sk-test".to_string()))
 }
 
+fn user(text: &str) -> ChatMessage {
+    ChatMessage {
+        role: ChatRole::User,
+        content: text.to_string(),
+    }
+}
+
 async fn collect(p: &HttpProvider, prompt: &str) -> Vec<Result<ProviderEvent, ProviderError>> {
-    p.generate(prompt).collect().await
+    p.generate(&[user(prompt)]).collect().await
 }
 
 fn delta(text: &str) -> String {

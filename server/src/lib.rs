@@ -11,6 +11,7 @@
 
 pub mod app;
 pub mod commands;
+pub mod context;
 pub mod doc;
 pub mod logging;
 pub mod provider;
