@@ -49,7 +49,10 @@ Vega View directly).
 `unified()` + `remark-parse` (gfm, math, directive) → mdast router
 plugin → `remark-rehype` bridge (`allowDangerousHtml` **off**) →
 `rehype-katex` (option `output: "html"`, see D4) → `rehype-highlight`
-on code nodes → `rehype-stringify` → `DOMPurify.sanitize` →
+on code nodes (default `common` subset — 37 grammars — with `detect:
+false`; a fence naming an unbundled language does not throw: v7 renders
+plain code keeping the language class, probed on the pinned version,
+which exposes no `ignoreMissing`-style option) → `rehype-stringify` → `DOMPurify.sanitize` →
 `innerHTML`. `rehype-raw` is **absent** and the bridge's raw-
 persistence stays off — one structural rule: probed on the installed
 pipeline, raw model HTML is flattened at the bridge, tags and
@@ -58,31 +61,43 @@ attributes dropped while inner text survives as text
 sanitizer never receives raw elements and no HTML parser can execute
 them. remark-directive is mounted so `:::name` syntax parses to nodes;
 v1 has no directive handlers — directive content renders inside the
-bridge's default wrapper with the marker syntax gone (probed; the
-exact wrapper shape is fixture-pinned in task 3.2 — the seam change 8's
-fragments will use). remark-math keeps `singleDollarTextMath` at its
+bridge's default wrapper with the marker syntax gone (probed; task 3.2's
+fixture pins today's flatten behavior; the seam change 8's fragments
+will use is remark-directive's *node parse*, not the wrapper shape —
+the v1 default handler owns that geometry). remark-math keeps `singleDollarTextMath` at its
 default `true` because the spec mandates `$…$` inline math; the
 accepted cost (probed) is currency prose — "a $5 and $10 bill"
 typesets as math — matching mainstream chat renderers, with a one-flag
 retreat if it ever misfires on users. Alternative: `marked` +
 per-token hooks (chosen by Open WebUI) — rejected: no AST to route on;
-the fence-node interception is the point.
+the fence-node interception is the point. PLAN's "remark → rehype →
+directives → … → math → DOMPurify" enumerates components, not strict
+order: gfm/math/directive extend the remark side; katex and highlight
+run on hast.
 
 ### D2 Router placeholders double as fallback
 For every top-level node the router stamps a `data-render-class`
 (registered lang / `code` for unregistered & unlabeled fences /
 `markdown` for everything else) and a `data-render-state`
-(`streaming` while text still arrives in the transient pane;
-`hydrating` for a committed placeholder awaiting its renderer;
+(`streaming` while that block's own text is still arriving — the
+repaired open fence only, finished blocks above stay rendered;
+`hydrating` for a placeholder awaiting its renderer;
 `rendered`; `fallback`). For a registered `code` node the placeholder
 carries the **source as a `<pre>`**, built as real hast nodes through a
 custom bridge handler — no raw-HTML strings in the tree, the
 serializer escapes the text. Renderers hydrate placeholders after
 insertion (find `[data-render-state="hydrating"]` → dynamic `import()`
 the module → `render(source, el)`; throw ⇒ `fallback` + one-line
-reason, source was already visible; a sanitized graphic that comes
+reason (reason line and any chrome built via `createElement` +
+`textContent` — no raw-HTML strings in this path either), source was
+already visible; a sanitized graphic that comes
 back **empty** also lands in `fallback` with a "content removed by the
-sanitizer" reason — blank silence is banned). Consequences: failed
+sanitizer" reason — blank silence is banned). A message-level guard
+wraps each block's render: a throw below block scope anywhere in the
+shared pipeline (parser, router, bridge, serializer, sanitizer) lands
+the whole message in its plain `textContent` view — a shared-pipeline
+failure degrades like a renderer failure, and the page never loses
+already-rendered blocks. Consequences: failed
 import still shows source; renderer crash cannot blank the block; the
 code view is the fallback, not a second renderer path.
 Registry: `Map<lang, () => import(...)>` — Vite splits each renderer
@@ -119,7 +134,7 @@ init guard (keeps vitest able to import modules without a page).
 |---|---|---|
 | Markdown HTML, KaTeX HTML | `htmlProfile`: `USE_PROFILES: { html: true }` | DOMPurify's raw **default allows HTML, SVG and MathML** (its own readme) — the html profile is what excludes the foreign namespaces; "defaults keep MathML off" is false and must not be relied on |
 | mermaid / vega / graphviz SVG, `svg` fences | `svgProfile`: `USE_PROFILES: { svg: true, svgFilters: true }` + `FORBID_TAGS: [script, foreignObject, animate, embed, object]` | SVG-only surface; FORBID prunes vectors the profile still admits |
-| both profiles | shared hook: strip `on*` attributes and `javascript:` URIs | one belt-and-braces code path for all classes |
+| both profiles | shared hook: strip `on*` attributes and `javascript:` URIs; `svgProfile` additionally drops absolute/protocol-relative `href`/`src` values (`data:` stays) | one belt-and-braces code path for all classes; a model-authored svg `<image href="http://…">` fetch channel is closed (markdown `<a href>` stays — link activation is a user gesture) |
 | KaTeX engine | option `output: "html"` (its default is `htmlAndMathml`) | MathML is dropped at the generator, so the html-profile gate never fights it; recorded tradeoff: the MathML branch's screen-reader semantics go away, visual HTML is unchanged — deliberate v1 posture under the single-gate model |
 
 Every class passes `htmlProfile` or `svgProfile` — no exemptions,
@@ -135,8 +150,11 @@ repair pre-pass: if the text ends inside an open fence, close it
 display-side and mark that block `data-render-state="streaming"`.
 Refresh coalescing: tokens already arrive batched (~100 ms); the pane
 additionally coalesces via `requestAnimationFrame`. Hydrated renderer
-output is cached in a module-level `Map<fence-source, output>` that
-survives element replacement: `main.ts`'s `render()` rebuilds the whole
+output is cached in a module-level `Map<lang + source, output>`
+(lang-qualified so identical text under two langs cannot collide),
+bounded at 64 entries with oldest-first eviction — rendered SVGs are
+heavy and a long session must not grow it — and it survives element
+replacement: `main.ts`'s `render()` rebuilds the whole
 block list via `replaceChildren` every tick, so an element-keyed cache
 dies each batch and a finished diagram would re-run its engine every
 ~100 ms. Committed blocks re-render only when their text changes

@@ -6,14 +6,17 @@
       via pnpm, plus devDep `jsdom`; commit the lockfile; `tsc --noEmit
       && vite build` green with renderer chunks split (verify a
       per-renderer chunk appears in dist output listing; `pnpm why
-      katex` shows a single version — the D1 constraint).
+      katex` shows a single version — the Context katex constraint).
 
 ## 2. Sanitization core
 
 - [ ] 2.1 `web/src/render/sanitize.ts`: `htmlProfile` + `svgProfile`
       per design D4 (shared hooks for `on*` attrs and `javascript:`
-      URIs); adversarial fixture suite (script tag, `img onerror`,
-      SVG script + javascript href, MathML mutation probe) — every
+      URIs; `svgProfile` also drops absolute/protocol-relative
+      `href`/`src`); adversarial fixture suite (script tag, `img
+      onerror`, SVG script + javascript href, MathML mutation probe,
+      and a wholly forbidden `<foreignObject>` svg sanitizing to empty
+      output — the trigger for D2's empty-output fallback) — every
       fixture renders with zero executable trace. Gate: vitest.
 
 ## 3. Pipeline + router
@@ -31,12 +34,20 @@
       current `<p>`). Check: vitest routing tests — registered langs
       produce placeholders (stub renderers) and prose/table blocks
       carry the `markdown` class; a `brainfuck` fence stays code and
-      triggers zero renderer import calls (registry spy); raw HTML in
+      triggers zero renderer import calls (registry spy); a
+      fence-free page fetches zero renderer chunks at paint; raw HTML
+      in
       markdown leaves no element or attribute trace in the DOM (text
       survives, tags dropped — probed); KaTeX math typesets with no
       `<math>` reaching the DOM; GFM table renders with header
       semantics + task checkboxes; a directive fixture pins the
-      content-in-wrapper shape.
+      content-in-wrapper shape; an unknown-language (`brainfuck`) and
+      an unlabeled fence render as plain code without throwing; a
+      deferred stub renderer is observed `hydrating` before `rendered`;
+      a mixed message (valid + throwing stub + prose) isolates to
+      exactly one `fallback` block; a fixture throwing below block
+      scope (spied pipeline stage) degrades that message to plain text
+      with the other blocks rendered.
 
 ## 4. Fence renderers
 
@@ -54,6 +65,12 @@
       renders; garbage falls back. Check: the lazy `dot` chunk sits
       inside scan-dist's JS-text scan set and the byte-scan still
       fails closed and passes; the engine fetches no asset at runtime.
+- [ ] 4.5 Widen `scan-dist.mjs`'s text pass from the three-host-name
+      tripwire to flag any fetchable `http(s)://` URL in JS/CSS/HTML
+      bytes, with a per-reason allowlist for inert strings (XML
+      namespace constants, engine attribution lines); keep the
+      fail-closed empty-set rule; land green against the real vendor
+      chunks.
 
 ## 5. Streaming integration
 
@@ -76,4 +93,6 @@
 - [ ] 6.2 Record the D7 coverage edge honestly: list which engine
       happy-paths run headless in vitest and which shipped as
       stub-contract + manual README check line; PR body carries the
-      list.
+      list and the manual offline-LAN verification (isolated host,
+      every fence class renders, browser Network tab shows zero
+      requests leaving the origin).

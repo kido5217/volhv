@@ -6,10 +6,10 @@
 The client SHALL parse model text as GitHub-flavored Markdown and route
 every fenced code block whose language is registered to that language's
 renderer; `mermaid`, `chart` (Vega-Lite JSON), `svg`, and `dot`
-(Graphviz) SHALL be registered. Unregistered languages and unlabeled
-fences SHALL render as code — syntax-highlighted when the fence names a
-grammar, plain otherwise. Renderer modules SHALL load only when their
-fence type first appears.
+(Graphviz) SHALL be registered. Unregistered and unlabeled fences SHALL
+render as plain code when the highlighter bundles no matching grammar,
+and an unbundled grammar SHALL NOT fail the render. Renderer modules
+SHALL load only when their fence type first appears.
 
 #### Scenario: Diagram fence renders as graphic
 - **WHEN** a response contains a `mermaid` fence with a valid diagram
@@ -17,8 +17,13 @@ fence type first appears.
 
 #### Scenario: Unknown language stays code
 - **WHEN** a response contains a fence labeled `brainfuck`
-- **THEN** the block displays the highlighted source and no renderer
-  module for any registered language is loaded by that block
+- **THEN** the block displays its source as plain code (`brainfuck`
+  names no bundled grammar) and no renderer module for any registered
+  language is loaded by that block
+
+#### Scenario: Unlabeled fence stays plain code
+- **WHEN** a response contains a fence with no language label
+- **THEN** the block renders as plain code with no language guessing
 
 ### Requirement: All rendered output passes the sanitization gate
 Every artifact the pipeline produces — Markdown-generated HTML, Mermaid
@@ -73,6 +78,18 @@ SHALL break the page or leave a blank region.
 - **THEN** the block falls back to its fence source with a sanitizer
   reason instead of an empty region
 
+### Requirement: Pipeline failure degrades the message to plain text
+If rendering a message throws below block scope — parser, router,
+bridge, serializer, or sanitizer — the whole message SHALL degrade to
+its plain text; a shared-pipeline fault SHALL NOT blank or partially
+erase the block list.
+
+#### Scenario: Pipeline failure degrades to text
+- **WHEN** rendering a message throws below block scope (a parser,
+  router, or sanitizer fault)
+- **THEN** the message shows as plain text and the remaining blocks
+  render normally
+
 ### Requirement: In-flight text renders progressively with fence repair
 Streaming text SHALL render through the same pipeline as committed text.
 While a fence is unterminated it SHALL display as streaming code; on
@@ -94,9 +111,21 @@ the DOM, and an unchanged rendered block SHALL NOT re-run its renderer.
 ### Requirement: Every render asset is self-hosted and lazy
 All engine code, workers, WASM, styles, and fonts the renderers need
 SHALL be served from the application's own origin through the build;
-the built output SHALL reference no external asset host, enforced by the
-existing fail-closed dist byte-scan. First paint SHALL NOT wait on
-chart, diagram, or graphviz engines.
+the built output SHALL reference no external asset host. First paint
+SHALL NOT wait on chart, diagram, or graphviz engines.
+
+#### Scenario: First paint skips the engines
+- **WHEN** a fresh page loads and no response contains a registered
+  fence
+- **THEN** paint completes without fetching any renderer chunk
+
+### Requirement: The self-host rule is enforced at build and release
+The fail-closed dist byte-scan SHALL flag any fetchable `http(s)://`
+URL in built JS/CSS/HTML bytes — widened by this change from its
+three-host-name tripwire — except a documented allowlist of inert
+strings (XML namespace constants, named attribution lines), and each
+release SHALL carry a manual offline-LAN verification whose browser
+Network tab shows zero requests leaving the origin.
 
 #### Scenario: Offline LAN renders everything
 - **WHEN** the server and clients run on an isolated LAN and a response
