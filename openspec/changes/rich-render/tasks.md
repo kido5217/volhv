@@ -3,9 +3,10 @@
 ## 1. Dependencies and skeleton
 
 - [ ] 1.1 Add the grounded deps (proposal list, current npm versions)
-      via pnpm; commit the lockfile; `tsc --noEmit && vite build` green
-      with renderer chunks split (verify a per-renderer chunk appears
-      in dist output listing).
+      via pnpm, plus devDep `jsdom`; commit the lockfile; `tsc --noEmit
+      && vite build` green with renderer chunks split (verify a
+      per-renderer chunk appears in dist output listing; `pnpm why
+      katex` shows a single version — the D1 constraint).
 
 ## 2. Sanitization core
 
@@ -18,41 +19,54 @@
 ## 3. Pipeline + router
 
 - [ ] 3.1 Build the unified pipeline (remark-parse + gfm + math +
-      directive → router → highlight → stringify → `htmlProfile`);
-      router emits `data-render-class`/`data-render-state`
-      placeholders embedding the escaped source (D2); registry maps
-      lang → lazy module import.
+      directive → router → `remark-rehype` bridge
+      (`allowDangerousHtml` off) → `rehype-katex` (`output: "html"`)
+      → highlight → stringify → `htmlProfile`); the router stamps
+      `data-render-class`/`data-render-state` on every top-level block
+      (D2), fence placeholders embedding the escaped source via the
+      custom bridge handler; registry maps lang → lazy module import.
 - [ ] 3.2 Wire `main.ts`: committed blocks and the transient pane call
-      `renderInto(el, text)` instead of `textContent`. Check: vitest
-      routing tests — registered langs produce placeholders (stub
-      renderers), `brainfuck` stays highlighted code, raw HTML in
-      markdown shows as text, KaTeX math typesets, GFM table renders
-      with header semantics + task checkboxes.
+      `renderInto(el, text)` instead of `textContent` (the host
+      becomes a `div` — block-level markdown is invalid inside the
+      current `<p>`). Check: vitest routing tests — registered langs
+      produce placeholders (stub renderers) and prose/table blocks
+      carry the `markdown` class; a `brainfuck` fence stays code and
+      triggers zero renderer import calls (registry spy); raw HTML in
+      markdown leaves no element or attribute trace in the DOM (text
+      survives, tags dropped — probed); KaTeX math typesets with no
+      `<math>` reaching the DOM; GFM table renders with header
+      semantics + task checkboxes; a directive fixture pins the
+      content-in-wrapper shape.
 
 ## 4. Fence renderers
 
 - [ ] 4.1 `mermaid` (strict securityLevel, render → svgProfile
       sanitize → DOM): valid diagram renders; invalid shows state
       `fallback` + reason; stub-contract test for the engine interface.
-- [ ] 4.2 `chart` (vegaLite.validate → vega-embed svg, actions/tooltip
-      off): valid spec renders; malformed JSON and invalid schema each
-      fall back naming the reason.
+- [ ] 4.2 `chart` (vegaLite.validate → `compile` → vega View, SVG
+      renderer → `View#toSVG()` → `svgProfile` sanitize): valid spec
+      renders; malformed JSON and invalid schema each fall back naming
+      the reason.
 - [ ] 4.3 `svg` fence: parse + svgProfile only; malicious-svg fixture
       renders stripped, benign renders whole.
-- [ ] 4.4 `dot` via @viz-js/viz (WASM as same-origin Vite asset):
-      valid digraph renders; garbage falls back. Check: dist byte-scan
-      still fails closed and passes (new WASM included in scan set).
+- [ ] 4.4 `dot` via @viz-js/viz (wasm embedded in the engine's own JS
+      — probed; no separate `.wasm` asset exists): valid digraph
+      renders; garbage falls back. Check: the lazy `dot` chunk sits
+      inside scan-dist's JS-text scan set and the byte-scan still
+      fails closed and passes; the engine fetches no asset at runtime.
 
 ## 5. Streaming integration
 
 - [ ] 5.1 Transient pane renders through the pipeline each batch with
       rAF coalescing; fence-repair pre-pass marks the open final fence
-      `streaming`; per-fence source cache skips renderer re-runs.
+      `streaming`; a module-level per-fence-source cache survives
+      element replacement and skips renderer re-runs across repaints.
       Check: vitest — partial `mermaid` fence shows streaming code,
-      closes into rendered; cache proves single renderer call across
-      three growth batches; commit path replaces the pane and stores
-      bytes untouched (client renders the string it was given,
-      unrepaired).
+      closes into rendered; after a fence closes, three further pane
+      repaints (sibling text growing) leave that renderer's call count
+      at 1; the committed path re-renders a block only when its text
+      changed; commit replaces the pane and stores bytes untouched
+      (client renders the string it was given, unrepaired).
 
 ## 6. Gates and disclosure
 

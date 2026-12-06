@@ -7,8 +7,9 @@ The client SHALL parse model text as GitHub-flavored Markdown and route
 every fenced code block whose language is registered to that language's
 renderer; `mermaid`, `chart` (Vega-Lite JSON), `svg`, and `dot`
 (Graphviz) SHALL be registered. Unregistered languages and unlabeled
-fences SHALL render as syntax-highlighted code. Renderer modules SHALL
-load only when their fence type first appears.
+fences SHALL render as code — syntax-highlighted when the fence names a
+grammar, plain otherwise. Renderer modules SHALL load only when their
+fence type first appears.
 
 #### Scenario: Diagram fence renders as graphic
 - **WHEN** a response contains a `mermaid` fence with a valid diagram
@@ -21,10 +22,11 @@ load only when their fence type first appears.
 
 ### Requirement: All rendered output passes the sanitization gate
 Every artifact the pipeline produces — Markdown-generated HTML, Mermaid
-SVG, user-fenced SVG, KaTeX HTML — SHALL pass DOMPurify before entering
-the DOM, with scripts, event-handler attributes, and foreign content
-removed. Raw HTML inside model Markdown SHALL NOT render as HTML. No
-model-authored code SHALL execute anywhere in the client.
+or Graphviz SVG, Vega chart SVG, user-fenced SVG, KaTeX HTML — SHALL
+pass DOMPurify before entering the DOM, with scripts, event-handler
+attributes, and foreign content removed. Raw HTML inside model Markdown
+SHALL NOT render as HTML. No model-authored code SHALL execute anywhere
+in the client.
 
 #### Scenario: Script fence in markdown is inert
 - **WHEN** model output contains raw `<script>` HTML or an
@@ -65,6 +67,12 @@ SHALL break the page or leave a blank region.
   prose
 - **THEN** exactly one block shows the fallback and the rest renders
 
+#### Scenario: Wholly stripped graphic shows its source
+- **WHEN** sanitization removes everything a rendered graphic contained
+  (e.g. an `svg` fence built entirely of forbidden elements)
+- **THEN** the block falls back to its fence source with a sanitizer
+  reason instead of an empty region
+
 ### Requirement: In-flight text renders progressively with fence repair
 Streaming text SHALL render through the same pipeline as committed text.
 While a fence is unterminated it SHALL display as streaming code; on
@@ -97,9 +105,10 @@ chart, diagram, or graphviz engines.
   references
 
 ### Requirement: Rendered classes are test-addressable
-Each rendered block SHALL expose stable test identifiers naming its
-class (`markdown`, `mermaid`, `chart`, `svg`, `dot`, `code`) and its
-state (`rendered`, `streaming`, `fallback`).
+Every top-level block of a rendered message — plain prose and code
+blocks included — SHALL expose stable test identifiers naming its class
+(`markdown`, `mermaid`, `chart`, `svg`, `dot`, `code`) and its state
+(`rendered`, `hydrating`, `streaming`, `fallback`).
 
 #### Scenario: Fallback state is machine-visible
 - **WHEN** a chart fence fails to render

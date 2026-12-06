@@ -23,10 +23,10 @@ framework exists to hide behind.
   HTML; KaTeX for `$…$`/`$$…$$`; syntax-highlighted fenced code for
   unregistered languages.
 - **Security collapses to one gate**: every rendered artifact —
-  Markdown HTML, Mermaid SVG, sanitized `svg` fences, KaTeX output —
-  passes DOMPurify before touching the DOM; raw model HTML stays off;
-  no iframe, no eval, no executable artifact surface (declarative-only
-  invariant).
+  Markdown HTML, Mermaid and Graphviz SVG, Vega chart SVG, sanitized
+  `svg` fences, KaTeX HTML — passes DOMPurify before touching the DOM;
+  raw model HTML stays off; no iframe, no eval, no executable artifact
+  surface (declarative-only invariant).
 - **Honest failure**: a renderer error (bad spec, bad SVG) swaps that
   one block to a code view of its source plus a one-line reason; the
   rest of the message renders; the page never crashes and never shows a
@@ -58,10 +58,15 @@ framework exists to hide behind.
 
 - `web/package.json` — new dependencies (versions grounded
   2026-12-06): `unified` 11, `remark-parse` 11 + `remark-gfm` 4 +
-  `remark-math` 6 + `remark-directive` 4, `rehype-stringify` 10,
-  `rehype-highlight` 7 (`highlight.js` 11), `katex` 0.19,
+  `remark-math` 6 + `remark-directive` 4 + `remark-rehype` 11,
+  `rehype-stringify` 10 + `rehype-katex` 7 + `rehype-highlight` 7
+  (`highlight.js` 11), `katex` 0.16 (pinned to the line
+  `rehype-katex`@7 hard-depends on; a 0.19.x pin forces a second
+  KaTeX copy — typeset HTML and CSS from different releases),
   `dompurify` 3.5, `mermaid` 12 (supersedes the survey-era 11),
-  `vega-lite` 6 + `vega` 6 + `vega-embed` 7, `@viz-js/viz` 3.
+  `vega-lite` 6 + `vega` 6 (compile → `View#toSVG()`; no
+  `vega-embed`), `@viz-js/viz` 3 (wasm embedded in its own JS — no
+  `.wasm` asset); dev: `jsdom` 31 for vitest.
 - `web/src/` — new `render/` module (pipeline + registry + four
   renderer modules, each a dynamic `import()`); `main.ts` routes both
   committed and ephemeral text through it.

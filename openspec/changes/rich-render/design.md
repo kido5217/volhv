@@ -13,10 +13,17 @@ registry must be DOM-agnostic where it counts: its seam is
 
 Versions grounded 2026-12-06 via npm: unified 11.0.5, remark-parse
 11.0.0, remark-gfm 4.0.1, remark-math 6.0.0, remark-directive 4.0.0,
-rehype-stringify 10.0.1, rehype-highlight 7.0.2 (highlight.js 11.12.0),
-katex 0.19.1, dompurify 3.5.1, **mermaid 12.4.1** (supersedes the
-survey-era "11" in PLAN.md's notes), vega-lite 6.5.0, vega 6.4.0,
-vega-embed 7.4.0, @viz-js/viz 3.31.0.
+remark-rehype 11.1.2, rehype-stringify 10.0.1, rehype-katex 7.0.1,
+rehype-highlight 7.0.2 (highlight.js 11.12.0), katex **0.16.47**,
+dompurify 3.5.1, **mermaid 12.4.1** (supersedes the survey-era "11";
+PLAN.md pins no version), vega-lite 6.5.0, vega 6.4.0, @viz-js/viz
+3.31.0; dev: jsdom 31.0.1. Two entries are ecosystem-forced, probed in
+a throwaway install the same day: katex rides the 0.16 line because
+`rehype-katex@7` and micromark-extension-math hard-depend on
+`katex ^0.16.0` — a top-level 0.19.x yields two KaTeX versions (one
+typesets the HTML, the other ships the CSS); 0.16.47 aligns the tree
+to a single version. `vega-embed` is not a dependency (D3 renders the
+Vega View directly).
 
 ## Goals / Non-Goals
 
@@ -38,73 +45,118 @@ vega-embed 7.4.0, @viz-js/viz 3.31.0.
 
 ## Decisions
 
-### D1 Pipeline: remark → router → rehype → stringify → DOMPurify
+### D1 Pipeline: remark → router → bridge → rehype → stringify → DOMPurify
 `unified()` + `remark-parse` (gfm, math, directive) → mdast router
-plugin → `rehype-raw` **absent** (raw HTML stays text — the off-by-
-default rule is structural: without the raw plugin, HTML nodes never
-exist) → `rehype-highlight` on code nodes → `rehype-stringify` →
-`DOMPurify.sanitize` → `innerHTML`. remark-directive is mounted so
-`:::name` syntax parses to nodes; v1 has no directive handlers —
-directives flatten to their content (the seam change 8's fragments will
-use). Alternative: `marked` + per-token hooks (chosen by Open WebUI) —
-rejected: no AST to route on; the fence-node interception is the point.
+plugin → `remark-rehype` bridge (`allowDangerousHtml` **off**) →
+`rehype-katex` (option `output: "html"`, see D4) → `rehype-highlight`
+on code nodes → `rehype-stringify` → `DOMPurify.sanitize` →
+`innerHTML`. `rehype-raw` is **absent** and the bridge's raw-
+persistence stays off — one structural rule: probed on the installed
+pipeline, raw model HTML is flattened at the bridge, tags and
+attributes dropped while inner text survives as text
+(`<script>alert(1)</script>` arrives as the string "alert(1)") — the
+sanitizer never receives raw elements and no HTML parser can execute
+them. remark-directive is mounted so `:::name` syntax parses to nodes;
+v1 has no directive handlers — directive content renders inside the
+bridge's default wrapper with the marker syntax gone (probed; the
+exact wrapper shape is fixture-pinned in task 3.2 — the seam change 8's
+fragments will use). remark-math keeps `singleDollarTextMath` at its
+default `true` because the spec mandates `$…$` inline math; the
+accepted cost (probed) is currency prose — "a $5 and $10 bill"
+typesets as math — matching mainstream chat renderers, with a one-flag
+retreat if it ever misfires on users. Alternative: `marked` +
+per-token hooks (chosen by Open WebUI) — rejected: no AST to route on;
+the fence-node interception is the point.
 
 ### D2 Router placeholders double as fallback
-For a registered `code` node the router emits
-`<div data-render-class=lang data-render-state="streaming|rendered|fallback">`
-containing the **escaped source as a `<pre>`**. Renderers hydrate
-placeholders after insertion (find `[data-render-state]` → dynamic
-`import()` the module → `render(source, el)`; throw ⇒ set state
-`fallback` + one-line reason, source was already visible). Consequences:
-no-JS/failed-import still shows source; renderer crash cannot blank the
-block; the code view is the fallback, not a second renderer path.
+For every top-level node the router stamps a `data-render-class`
+(registered lang / `code` for unregistered & unlabeled fences /
+`markdown` for everything else) and a `data-render-state`
+(`streaming` while text still arrives in the transient pane;
+`hydrating` for a committed placeholder awaiting its renderer;
+`rendered`; `fallback`). For a registered `code` node the placeholder
+carries the **source as a `<pre>`**, built as real hast nodes through a
+custom bridge handler — no raw-HTML strings in the tree, the
+serializer escapes the text. Renderers hydrate placeholders after
+insertion (find `[data-render-state="hydrating"]` → dynamic `import()`
+the module → `render(source, el)`; throw ⇒ `fallback` + one-line
+reason, source was already visible; a sanitized graphic that comes
+back **empty** also lands in `fallback` with a "content removed by the
+sanitizer" reason — blank silence is banned). Consequences: failed
+import still shows source; renderer crash cannot blank the block; the
+code view is the fallback, not a second renderer path.
 Registry: `Map<lang, () => import(...)>` — Vite splits each renderer
 into its own self-hosted chunk.
 
 ### D3 Engines per class
 - `mermaid`: `initialize({ startOnLoad: false, securityLevel: "strict" })`,
-  `render(id, src)` → SVG string → D5 sanitizer profile → DOM.
+  `render(id, src)` → SVG string → D4 sanitizer profile → DOM.
 - `chart`: `vegaLite.validate(spec)` first (errors ⇒ fallback with the
-  validation messages); then `vega-embed` with `{ actions: false,
-  renderer: "svg", tooltip: false }` (SVG renderer: no canvas
-  dependency; embed without tooltips avoids the vega-tooltip peer).
-- `dot`: `@viz-js/viz` (maintained WASM Graphviz; viz.js is abandoned)
-  → SVG → same profile. Its `.wasm` rides Vite's asset pipeline as a
-  URL import, served same-origin; scan-dist already walks `.wasm`.
-- `svg`: parse-and-sanitize only (D5), never direct `innerHTML`.
+  validation messages); then `vegaLite.compile(spec).spec` into a
+  `vega.View` (SVG renderer, no page container) → `View#toSVG()` (a
+  documented string export) → `svgProfile` → DOM. The single-gate rule
+  stays literal: chart output passes the sanitizer like every other
+  class — PLAN.md names DOMPurify the only security gate.
+  `vega-embed` is deliberately NOT used or installed: with actions and
+  tooltips off it adds only weight (it drags vega-tooltip,
+  vega-themes) plus a DOM-insertion path that bypasses the gate.
+- `dot`: `@viz-js/viz` (maintained Emscripten Graphviz; viz.js is
+  abandoned) → SVG → same profile. Packaging probed from the 3.31.0
+  npm tarball: the Graphviz wasm ships embedded as a binary string
+  literal inside the engine's own JS (the package contains no `.wasm`
+  file; the runtime fetches nothing). Vite bundles it inside the lazy
+  `dot` chunk and scan-dist's JS-text scan covers those bytes;
+  `scrubWasmSourceMaps` processes `dist/assets/*.wasm`, so it is moot
+  for this engine — by construction no `.wasm` asset exists.
+- `svg`: parse-and-sanitize only (D4), never direct `innerHTML`.
 All four lazy; none may touch `window` at import time beyond their own
 init guard (keeps vitest able to import modules without a page).
 
 ### D4 Sanitizer profiles live in one module
-`render/sanitize.ts` exports `htmlProfile` (DOMPurify defaults +
-`ADD_TAGS` none + MathML kept off via default config minus KaTeX needs)
-and `svgProfile` (SVG subset; FORBID `script, foreignObject, animate,
-embed, object`; `on*` and `javascript:` URIs stripped by hook). KaTeX
-output is sanitized with `htmlProfile` too (defense-in-depth: KaTeX
-already rejects raw HTML — the gate stays uniform, no per-renderer
-exemptions). Adversarial fixture file: `<script>`, `img onerror`,
-SVG `<script>` + `href="javascript:"`, MathML mutation-XSS probe.
+`render/sanitize.ts` exports both profiles; one table, no prose drift:
+
+| surface | setting | why |
+|---|---|---|
+| Markdown HTML, KaTeX HTML | `htmlProfile`: `USE_PROFILES: { html: true }` | DOMPurify's raw **default allows HTML, SVG and MathML** (its own readme) — the html profile is what excludes the foreign namespaces; "defaults keep MathML off" is false and must not be relied on |
+| mermaid / vega / graphviz SVG, `svg` fences | `svgProfile`: `USE_PROFILES: { svg: true, svgFilters: true }` + `FORBID_TAGS: [script, foreignObject, animate, embed, object]` | SVG-only surface; FORBID prunes vectors the profile still admits |
+| both profiles | shared hook: strip `on*` attributes and `javascript:` URIs | one belt-and-braces code path for all classes |
+| KaTeX engine | option `output: "html"` (its default is `htmlAndMathml`) | MathML is dropped at the generator, so the html-profile gate never fights it; recorded tradeoff: the MathML branch's screen-reader semantics go away, visual HTML is unchanged — deliberate v1 posture under the single-gate model |
+
+Every class passes `htmlProfile` or `svgProfile` — no exemptions,
+including `chart` (D3 renders through `svgProfile` now). Adversarial
+fixture file: `<script>`, `img onerror`, SVG `<script>` +
+`href="javascript:"`, MathML mutation-XSS probe, and a wholly
+forbidden `<foreignObject>` svg whose sanitized output is empty
+(asserts D2's empty-output fallback, not a blank block).
 
 ### D5 Streaming = same pipeline + repair pre-pass + block cache
 Ephemeral onChange calls `renderInto(pane, text)` where `text` passes a
 repair pre-pass: if the text ends inside an open fence, close it
 display-side and mark that block `data-render-state="streaming"`.
 Refresh coalescing: tokens already arrive batched (~100 ms); the pane
-additionally coalesces via `requestAnimationFrame`. A per-element cache
-keyed on fence-source string skips renderer re-runs while a diagram
-fence keeps growing (flicker-free streaming). The committed path renders
-unrepaired text; repair never round-trips anywhere (the store owns the
-bytes; the transient pane is deleted at commit like today).
+additionally coalesces via `requestAnimationFrame`. Hydrated renderer
+output is cached in a module-level `Map<fence-source, output>` that
+survives element replacement: `main.ts`'s `render()` rebuilds the whole
+block list via `replaceChildren` every tick, so an element-keyed cache
+dies each batch and a finished diagram would re-run its engine every
+~100 ms. Committed blocks re-render only when their text changes
+(block id + text identity); the transient pane is the only per-batch
+repaint. The committed path renders unrepaired text; repair never
+round-trips anywhere (the store owns the bytes; the transient pane is
+deleted at commit like today).
 
 ### D6 Test hooks are the contract, not conveniences
 `data-render-class` + `data-render-state` are the change-7 shell's and
 future e2e's stable selectors — specified in the spec delta precisely so
-renaming them is a breaking change later.
+renaming them is a breaking change later. PLAN.md's acceptance line
+calls them "data-testid hooks" — this pair IS that hook; no separate
+`data-testid` attribute is minted.
 
 ### D7 Testing strategy under jsdom limits
 Registry, router, sanitizer, fallback, repair, and cache logic are
 pure-ish and fully unit-tested with stub renderers (fake modules
-registered alongside the real four). Engine happy-paths get smoke tests
+registered alongside the real four; `jsdom` joins devDeps — vitest's
+`environment: "jsdom"` needs the package installed). Engine happy-paths get smoke tests
 where jsdom allows (KaTeX fully; vega-lite SVG renderer largely;
 mermaid/viz best-effort — if an engine needs real layout, its smoke
 test asserts fallback-free completion via the data-render-state
