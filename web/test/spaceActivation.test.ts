@@ -99,10 +99,10 @@ function setup(): {
 function repaint(host: FakeHost, focused: { el: FakeButton | null }, oldBtn: FakeButton): FakeButton {
   const fresh = new FakeButton(oldBtn.dataset.focusKey);
   host.current = fresh;
-  host.dispatch("focusout", { target: oldBtn }); // old node detached, focus on <body>
-  focused.el = null;
+  focused.el = null; // focus sits on <body> by the time focusout dispatches
+  host.dispatch("focusout", { target: oldBtn }); // arms the cancel
   focused.el = fresh; // renderTree restores focus by identity
-  host.dispatch("focusin", { target: fresh });
+  host.dispatch("focusin", { target: fresh }); // replacement must clear it
   return fresh;
 }
 
@@ -140,8 +140,8 @@ describe("wireSpaceActivation", () => {
   it("cancels a focus excursion without a pointer event: code moves focus to an input and back to the SAME node", () => {
     const { host, focused, btn } = setup();
     host.dispatch("keydown", keyEvent(" ", btn));
-    host.dispatch("focusout", { target: btn }); // inputEl.focus()
-    focused.el = null;
+    focused.el = null; // inputEl.focus() — input focused when focusout dispatches
+    host.dispatch("focusout", { target: btn }); // arms the cancel
     focused.el = btn;
     host.dispatch("focusin", { target: btn }); // SAME node back — no rebuild happened
     host.dispatch("keyup", keyEvent(" ", btn));
@@ -151,8 +151,8 @@ describe("wireSpaceActivation", () => {
   it("cancels when focus leaves the tree and never returns", () => {
     const { host, focused, btn } = setup();
     host.dispatch("keydown", keyEvent(" ", btn));
-    host.dispatch("focusout", { target: btn }); // focus moved outside
-    focused.el = null;
+    focused.el = null; // focus moved outside before focusout dispatches
+    host.dispatch("focusout", { target: btn }); // arms the cancel
     host.dispatch("keyup", keyEvent(" ", btn));
     expect(btn.clicks).toBe(0);
   });
@@ -168,8 +168,8 @@ describe("wireSpaceActivation", () => {
   it("cancels the reviewer case: leave the tree, click back onto the same button, release", () => {
     const { host, win, focused, btn } = setup();
     host.dispatch("keydown", keyEvent(" ", btn));
-    host.dispatch("focusout", { target: btn }); // a click moved focus to an input
-    focused.el = null;
+    focused.el = null; // a click moved focus to an input before focusout
+    host.dispatch("focusout", { target: btn });
     win.dispatch("pointerdown"); // the click that returns focus is a pointer event
     focused.el = btn;
     host.dispatch("focusin", { target: btn });
@@ -177,22 +177,22 @@ describe("wireSpaceActivation", () => {
     expect(btn.clicks).toBe(0); // the click already acted; release must not double-fire
   });
 
-  it("cancels when a key is pressed outside the tree while Space is held", () => {
-    const { host, win, btn } = setup();
-    host.dispatch("keydown", keyEvent(" ", btn));
-    host.dispatch("focusout", { target: btn });
-    const input = { closest: () => null }; // focus parked on an input
-    host.dispatch("focusin", { target: input }); // (also abandons on its own)
-    // Even without the focusin path, a keystroke outside the tree abandons:
-    const s2 = setup();
-    s2.host.dispatch("keydown", keyEvent(" ", s2.btn));
-    s2.host.dispatch("focusout", { target: s2.btn });
-    s2.focused.el = null;
-    s2.win.dispatch("keydown", keyEvent("x", { closest: () => null })); // typing elsewhere
-    s2.host.dispatch("focusin", { target: s2.btn }); // same node back
-    s2.host.dispatch("keyup", keyEvent(" ", s2.btn));
-    expect(s2.btn.clicks).toBe(0);
-    expect(btn.clicks).toBe(0);
+  it("the outside-tree keystroke is the cancel: identical sequences differ only by the keydown", () => {
+    const returnOnReplacement = (withOutsideKey: boolean): number => {
+      const { host, win, focused, btn } = setup();
+      host.dispatch("keydown", keyEvent(" ", btn));
+      focused.el = null; // focus parks on an input before focusout dispatches
+      host.dispatch("focusout", { target: btn });
+      if (withOutsideKey) win.dispatch("keydown", keyEvent("x", { closest: () => null }));
+      const fresh = new FakeButton(btn.dataset.focusKey); // focus returns to a REPLACEMENT node
+      host.current = fresh;
+      focused.el = fresh;
+      host.dispatch("focusin", { target: fresh }); // replacement identity alone keeps the press
+      host.dispatch("keyup", keyEvent(" ", fresh));
+      return fresh.clicks;
+    };
+    expect(returnOnReplacement(false)).toBe(1); // rebuild-return keeps it…
+    expect(returnOnReplacement(true)).toBe(0); // …the outside keypress kills it
   });
 
   it("does not abandon on window keydowns from INSIDE the tree (containment)", () => {
@@ -207,8 +207,8 @@ describe("wireSpaceActivation", () => {
     const { host, focused, btn } = setup();
     host.dispatch("keydown", keyEvent(" ", btn));
     const other = new FakeButton("sessions:02 title");
-    host.dispatch("focusout", { target: btn });
     focused.el = null;
+    host.dispatch("focusout", { target: btn });
     focused.el = other;
     host.dispatch("focusin", { target: other });
     host.dispatch("keyup", keyEvent(" ", other));

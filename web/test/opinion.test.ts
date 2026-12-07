@@ -62,12 +62,17 @@ interface Harness {
   updateFrames(): Uint8Array[];
   pending(): { key: string; state: string }[];
   rejected: string[];
+  /** onChange notification count — tests assert the UI wake-up fires. */
+  changes: { n: number };
 }
 
 function harness(blocks: Record<string, Block> = {}): Harness {
   const socket = fakeSocket();
   const server = new LoroDoc();
   const rejected: string[] = [];
+  // Counts repaint notifications so tests can require the UI wake-up,
+  // not just the state transition (Retry/Discard buttons render from it).
+  const changes = { n: 0 };
   const deps: Deps = {
     fetch: async (input) => {
       const url = String(input);
@@ -85,7 +90,9 @@ function harness(blocks: Record<string, Block> = {}): Harness {
   const client = new SyncClient(
     deps,
     {
-      onChange: () => {},
+      onChange: () => {
+        changes.n += 1;
+      },
       onStaleClient: () => {},
       onTurnFailure: () => {},
       onOpinionRejected: (r) => rejected.push(r),
@@ -102,6 +109,7 @@ function harness(blocks: Record<string, Block> = {}): Harness {
     client,
     socket,
     server,
+    changes,
     updateFrames,
     echo() {
       const frames = updateFrames();
@@ -335,8 +343,12 @@ describe("pending timeout → unsynced → retry / discard", () => {
     h.socket.openSocket();
     h.client.stageOpinion("sessions", "ST", SESSION_TEXT, { create: true });
     const framesBefore = h.updateFrames().length;
+    const changesBefore = h.changes.n;
     await vi.advanceTimersByTimeAsync(OPINION_PENDING_TIMEOUT_MS + 1_100);
     expect(h.pending()).toEqual([{ key: "sessions:ST", state: "unsynced" }]);
+    // The sweep must NOTIFY the inspector — without it, Retry and
+    // Discard do not appear until some unrelated render.
+    expect(h.changes.n).toBeGreaterThan(changesBefore);
     h.client.retryOpinions();
     expect(h.pending()).toEqual([{ key: "sessions:ST", state: "pending" }]);
     expect(h.updateFrames().length).toBe(framesBefore + 1);
