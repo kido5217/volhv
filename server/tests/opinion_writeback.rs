@@ -946,6 +946,25 @@ mod ws {
         // the rate-limit path ever severed every peer, this ordering is
         // what catches it.
         let (mut b, b_doc) = join(addr).await;
+        // B's join catch-up frame arrives before the flood: the server
+        // sends it after registering B's live subscription, so importing
+        // it guarantees that registration completed — B's socket is
+        // provably a live-subscriber during A's breach, not a joiner
+        // that could still be mid-handshake when the flood severs A.
+        let mut synced = false;
+        for _ in 0..32 {
+            let Ok(Some(Ok(Message::Binary(f)))) =
+                tokio::time::timeout(Duration::from_secs(5), b.next()).await
+            else {
+                break;
+            };
+            if f.first() == Some(&TAG_UPDATE) {
+                b_doc.import(&f[1..]).unwrap();
+                synced = true;
+                break;
+            }
+        }
+        assert!(synced, "B never received its join catch-up frame");
 
         let rep = Rep { doc: a_doc };
         for i in 0..120u32 {

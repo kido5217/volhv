@@ -273,6 +273,13 @@ function renderTree(): void {
     }
     if (gone) selection.projectId = null;
   }
+  // A full rebuild replaces every node, so keyboard focus on a row
+  // button would land on <body> after any streaming repaint — Tab/Enter/
+  // Space navigation would die mid-stream. Record the focused row's
+  // identity (kind + entity id + control part) BEFORE the swap and
+  // restore the same control after it; a row that genuinely disappeared
+  // (tombstone, orphan) legitimately drops focus.
+  const focusKey = focusKeyOf(document.activeElement);
   const { root, rows } = renderInspector(ui, {
     doc: view,
     pending,
@@ -281,6 +288,18 @@ function renderTree(): void {
   });
   for (const row of rows) wireRow(row);
   treeEl.replaceChildren(root as unknown as Node);
+  if (focusKey !== null) {
+    const next = treeEl.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`);
+    next?.focus();
+  }
+}
+
+/** The `data-focus-key` of the focused tree control (the tree lives in
+ * the light DOM, so `activeElement` is the control itself). */
+function focusKeyOf(el: Element | null): string | null {
+  if (!(el instanceof Element)) return null;
+  const control = el.closest<HTMLElement>("[data-focus-key]");
+  return control?.dataset.focusKey ?? null;
 }
 
 // The row builders speak the minimal Ui facade (fake-renderable); event
@@ -292,6 +311,15 @@ function asElement(el: TreeRow["el"]): HTMLElement {
 function wireRow(row: TreeRow): void {
   const kind: "projects" | "sessions" = row.kind === "project" ? "projects" : "sessions";
   const key = `${kind}:${row.id}`;
+  // Focus-restoration identities (renderTree): each focusable control of
+  // the row carries kind + id + part so a rebuild can re-find the very
+  // control the user had focused.
+  asElement(row.el).dataset.focusKey = `${key} row`;
+  if (row.titleBtn) asElement(row.titleBtn).dataset.focusKey = `${key} title`;
+  if (row.retryBtn) asElement(row.retryBtn).dataset.focusKey = `${key} retry`;
+  if (row.discardBtn) asElement(row.discardBtn).dataset.focusKey = `${key} discard`;
+  if (row.newSessionBtn) asElement(row.newSessionBtn).dataset.focusKey = `${key} new-session`;
+  if (row.tombstoneBtn) asElement(row.tombstoneBtn).dataset.focusKey = `${key} tombstone`;
   // Tombstone/retry/discard work on any LIVE row; tombstoned rows have
   // no buttons at all, and stay inert: render-struck, never selectable,
   // never offered for new turns.
@@ -318,6 +346,9 @@ function wireRow(row: TreeRow): void {
     } else {
       selection.sessionId = selection.sessionId === row.id ? null : row.id;
     }
+    // renderTree's focus preservation covers keyboard activation too:
+    // at render() entry the old button is still active, so its identity
+    // is captured before the swap and restored on the fresh one.
     render();
   };
   asElement(row.el).addEventListener("click", select);
