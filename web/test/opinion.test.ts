@@ -69,6 +69,8 @@ interface Harness {
   rejected: string[];
   /** onChange notification count — tests assert the UI wake-up fires. */
   changes: { n: number };
+  /** Factory-call count: proof `start()` was never reached again. */
+  factories: { n: number };
 }
 
 function harness(blocks: Record<string, Block> = {}): Harness {
@@ -78,6 +80,10 @@ function harness(blocks: Record<string, Block> = {}): Harness {
   // Counts repaint notifications so tests can require the UI wake-up,
   // not just the state transition (Retry/Discard buttons render from it).
   const changes = { n: 0 };
+  // A `closed` flag or an unset handler cannot distinguish "reconnect
+  // never started" from "a new connection was already attempted": only
+  // the factory call count proves the socket-construction boundary.
+  const factories = { n: 0 };
   const deps: Deps = {
     fetch: async (input) => {
       const url = String(input);
@@ -90,7 +96,10 @@ function harness(blocks: Record<string, Block> = {}): Harness {
       }
       throw new Error(`unexpected fetch: ${url}`);
     },
-    WebSocket: () => socket as unknown as WebSocket,
+    WebSocket: () => {
+      factories.n += 1;
+      return socket as unknown as WebSocket;
+    },
   };
   const client = new SyncClient(
     deps,
@@ -115,6 +124,7 @@ function harness(blocks: Record<string, Block> = {}): Harness {
     socket,
     server,
     changes,
+    factories,
     updateFrames,
     echo() {
       const frames = updateFrames();
@@ -500,12 +510,12 @@ describe("review round-5 witnesses", () => {
     `{"project":"","title":"s","tip":${tip === null ? "null" : JSON.stringify(tip)}}`;
   const RESPONSE_EARLY = "01RESPONSEEARLYAAAAAAAAAAA"; // 26 chars, E < L
   const RESPONSE_LATE = "01RESPONSELATEAAAAAAAAAAAA";
-  const responseBlock = (id: string, parent: string): Block => ({
+  const responseBlock = (id: string, parent: string, created = 0): Block => ({
     id,
     parent,
     kind: "response",
     payload: { text: "x" },
-    created: 0,
+    created,
   });
 
   test("A→B→A restage stays pending while B is un-acked (supersession ghost)", async () => {
@@ -560,17 +570,86 @@ describe("review round-5 witnesses", () => {
     h.client.stageOpinion("sessions", "S0", sessionText(null), { create: true });
     h.echo();
     // The LATER turn is authored and lands first: tip -> RESPONSE_LATE.
-    h.client.blocks.set(RESPONSE_LATE, responseBlock(RESPONSE_LATE, "P2"));
+    h.client.blocks.set(RESPONSE_LATE, responseBlock(RESPONSE_LATE, "P2", 200));
     h.client.trackTipMove("P2", "S0");
     expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(RESPONSE_LATE));
     h.echo();
-    // A slow read delivers the EARLIER turn's response: it must not
-    // rewind the tip (ULID ids are chronological; the turn slot
-    // serializes commits, so a smaller id is never newer).
-    h.client.blocks.set(RESPONSE_EARLY, responseBlock(RESPONSE_EARLY, "P1"));
+    // A slow read delivers the EARLIER turn's response (smaller id AND
+    // an older `created` — both caches populated, so the comparison
+    // runs on stamps, not on the conservative skip of an unknown tip).
+    h.client.blocks.set(RESPONSE_EARLY, responseBlock(RESPONSE_EARLY, "P1", 100));
     h.client.trackTipMove("P1", "S0");
     expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(RESPONSE_LATE));
     expect(h.pending()).toEqual([]);
+  });
+
+  test("a post-restart clock rewind moves the tip by created, not id order", () => {
+    // The store mints a fresh ULID generator per open: after a restart
+    // with a backward clock the NEWER commit can carry the SMALLER id.
+    const SMALL_NEWER = "01AAAAAAAAAAAAAAAAAAAAAAAA"; // < RESPONSE_LATE
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S0", sessionText(null), { create: true });
+    h.echo();
+    h.client.blocks.set(RESPONSE_LATE, responseBlock(RESPONSE_LATE, "P2", 100));
+    h.client.trackTipMove("P2", "S0"); // tip -> RESPONSE_LATE (created 100)
+    h.client.blocks.set(SMALL_NEWER, responseBlock(SMALL_NEWER, "P1", 200));
+    h.client.trackTipMove("P1", "S0"); // id smaller, created NEWER -> moves
+    expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(SMALL_NEWER));
+  });
+
+  test("a re-read old response with a larger id cannot rewind the tip", () => {
+    // Mirror case: the restart minted larger ids; an OLD block re-read
+    // after it carries a LARGER id than the current tip. The created
+    // stamp — checked in both directions — is what refuses it.
+    const BIG_OLDER = "01ZZZZZZZZZZZZZZZZZZZZZZZZ"; // > RESPONSE_EARLY
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S0", sessionText(null), { create: true });
+    h.echo();
+    h.client.blocks.set(RESPONSE_EARLY, responseBlock(RESPONSE_EARLY, "P1", 200));
+    h.client.trackTipMove("P1", "S0"); // tip -> RESPONSE_EARLY (created 200)
+    h.echo(); // the VALID move commits
+    h.client.blocks.set(BIG_OLDER, responseBlock(BIG_OLDER, "P2", 100));
+    h.client.trackTipMove("P2", "S0"); // id larger, created OLDER -> refused
+    expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(RESPONSE_EARLY));
+    expect(h.pending()).toEqual([]);
+  });
+
+  test("retryOpinions on an empty restage cannot ack with a zero watermark", () => {
+    // Review round: A synced; B leaves un-acked; the value is rewritten
+    // to A; an unrelated update re-forks staging, where restaging A is
+    // a NO-OP — the fork carries zero ops. retryOpinions must NOT send
+    // a frame or record a trivially-covered {newPeer, 0} watermark that
+    // settlePending would read as an ack, clearing the row AND B's
+    // supersession ghost while B's bytes are still in flight.
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo();
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B, un-acked
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // A rewrite, sent
+    const framesBefore = h.updateFrames().length;
+    const peer = new LoroDoc();
+    peer.import(h.server.export({ mode: "snapshot" }));
+    peer.getMovableList("sessions_order").push("S9");
+    h.deliverPeer(peer.export({ mode: "update" })); // re-forks staging
+    h.client.retryOpinions(); // zero-op restage: must be silent
+    expect(h.updateFrames().length).toBe(framesBefore); // no empty frame out
+    // A second unrelated settle must still hold the row: the ghost of
+    // the un-acked B send (and the rewrite watermark) keep it pending.
+    const peer2 = new LoroDoc();
+    peer2.import(h.server.export({ mode: "snapshot" }));
+    peer2.getMovableList("sessions_order").push("S8");
+    h.deliverPeer(peer2.export({ mode: "update" }));
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // The real watermark's frame echoes: everything settles on coverage.
+    h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
   });
 
   test("version-mismatch close is final: no reconnect follows the close", () => {
@@ -584,6 +663,9 @@ describe("review round-5 witnesses", () => {
       data: Uint8Array.from([TAG_ERR, 1, ...t.encode("stale client")]).buffer,
     });
     expect(h.socket.closed).toBe(true);
+    // The factory counter is the only unfakeable proof: a closed flag or
+    // an unset handler cannot rule out a silently re-armed connection.
+    expect(h.factories.n).toBe(1);
     const hellos = () =>
       h.socket.sent.filter(
         (f) => decodeFrame(f.slice().buffer as ArrayBuffer).tag === TAG_HELLO,
@@ -591,5 +673,6 @@ describe("review round-5 witnesses", () => {
     const before = hellos();
     vi.advanceTimersByTime(60_000);
     expect(hellos()).toBe(before);
+    expect(h.factories.n).toBe(1); // no new socket was ever constructed
   });
 });

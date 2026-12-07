@@ -195,6 +195,18 @@ describe("wireSpaceActivation", () => {
     expect(returnOnReplacement(true)).toBe(0); // …the outside keypress kills it
   });
 
+  it("auto-repeat of a CANCELED press cannot silently re-arm it", () => {
+    const { host, win, btn } = setup();
+    host.dispatch("keydown", keyEvent(" ", btn)); // takes ownership
+    win.dispatch("pointerdown"); // mouse round-trip cancels
+    const rep = keyEvent(" ", btn);
+    (rep as { repeat?: boolean }).repeat = true; // browser auto-repeat while held
+    host.dispatch("keydown", rep);
+    expect(rep.prevented).toBe(true); // repeat stays suppressed…
+    host.dispatch("keyup", keyEvent(" ", btn));
+    expect(btn.clicks).toBe(0); // …and must never re-own the press
+  });
+
   it("does not abandon on window keydowns from INSIDE the tree (containment)", () => {
     const { host, win, btn } = setup();
     host.dispatch("keydown", keyEvent(" ", btn));

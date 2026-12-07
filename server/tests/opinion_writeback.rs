@@ -282,6 +282,57 @@ async fn same_name_wrong_kind_twin_severs() {
     assert!(deep_entry(&svc.doc(), "projects", "01PROJECTTWINAAAAAAAAAAAAA").is_none());
 }
 
+/// Round-2 attack on the container gate: a peer op targets an off-lane
+/// root whose change the container-DIFF channel may suppress — Loro's
+/// diff is delta-composed, and a set+delete of the same key inside one
+/// imported batch can fold to nothing. If the gate listened to the diff
+/// channel alone, the frame would sail through: no diff, no touch
+/// recorded, the off-lane op persisting into the append-only log (and
+/// the lane half relaying as if the frame were pure). The gate instead
+/// diffs the ROOT DEEP VALUE before/after the speculative import — the
+/// net-zero pair still materializes the `viewport` root, and a root
+/// outside the four lane names is a container violation: SEVER.
+#[tokio::test]
+async fn net_zero_off_lane_ops_still_sever() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    let rep = Rep::new();
+    let frame = rep.stage(|doc| {
+        doc.get_map("sessions")
+            .insert(
+                "01SESSIONSMUGGLEAAAAAAAAA",
+                session_body("Smuggle").as_str(),
+            )
+            .unwrap();
+        // Delta-suppressible off-lane change: set then delete the same
+        // key, so the root's VALUE ends unchanged while its ops are real
+        // and imported — the composed diff for the value is empty. The
+        // root materialization is what the deep-value inventory sees.
+        let vp = doc.get_map("viewport");
+        vp.insert("cursor", 1).unwrap();
+        vp.delete("cursor").unwrap();
+        // Proof the off-lane ops are IN this exported frame: the root
+        // stays materialized in the source replica after the net-zero
+        // pair, so its creation op is among the exported changes — and
+        // the gate's reason naming `viewport` is the mirror witness that
+        // the speculative fork IMPORTED it (an unimported root cannot
+        // materialize there).
+        assert!(
+            doc.try_get_map("viewport").is_some(),
+            "net-zero pair must leave the viewport root materialized"
+        );
+    });
+    let v = svc.apply_opinion_frame(&frame).await;
+    assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
+    assert!(reason(&v).contains("viewport"), "{}", reason(&v));
+    // Whole-frame sever: nothing persisted, nothing relayed, the
+    // smuggled opinion half absent exactly like the visible twin case.
+    assert_eq!(update_rows(&store).await, 0);
+    assert!(drain_updates(&mut rx).is_empty());
+    assert!(deep_entry(&svc.doc(), "sessions", "01SESSIONSMUGGLEAAAAAAAAA").is_none());
+}
+
 /// Entries die only by tombstone (D5): a frame that REMOVES a live map
 /// key is invisible to every surviving-entry check — it must be refused
 /// with code 4, or the removal would persist, free the project path
@@ -1021,11 +1072,17 @@ mod ws {
         (ws, doc)
     }
 
-    /// Per-connection token bucket (burst 20, +10/s): a 120-frame flood
-    /// must breach — surviving 120 would take TEN seconds of refill, so
-    /// even a pathologically loaded CI (frames processed slower than the
-    /// socket delivers them) cannot drain the bucket faster than it is
-    /// emptied. The loop exits early once the server severs.
+    /// Per-connection token bucket: breach SEVERS the abuser with a
+    /// code-2 rate err and leaves other live connections untouched.
+    /// The burst-capacity boundary (all 20 pass, frame 21 severs with
+    /// no refill) is pinned deterministically by `OpinionRate`'s unit
+    /// tests on a synthetic clock. An echo-count assertion here would
+    /// race the writer's biased sever arm: with the gate tail detached,
+    /// the err branch can close the socket before queued gate echoes
+    /// flush, so the echo total is not a load-stable witness. What only
+    /// the wire proves lives here: enough back-to-back frames that no
+    /// plausible refill accrual pays for them, an eventual code-2
+    /// rate-sever with close, and B unaffected.
     #[tokio::test(flavor = "multi_thread")]
     async fn opinion_rate_breach_severs_and_spares_other_peers() {
         let dir = TempDir::new().unwrap();
@@ -1057,13 +1114,17 @@ mod ws {
         assert!(synced, "B never received its join catch-up frame");
 
         let rep = Rep { doc: a_doc };
-        // Burst capacity is asserted, not assumed: the first 20 frames —
-        // the whole bucket — must be ACCEPTED, each proven by its relay
-        // echo landing in A's replica. Without this, an early sever (a
-        // gate regression on the first valid frame) hides inside a flood
-        // that breaches "eventually" anyway, and the test cannot tell a
-        // 20-frame burst budget from a 1-frame one.
-        for i in 0..20u32 {
+        // Author and SHOOT frames back-to-back, echoes unread — no
+        // round-trip pacing. 80 total: enough that no plausible CI
+        // refill accrual (≤ a few seconds of drain ⇒ a few dozen
+        // bonus tokens) can pay for all of them, so the breach is
+        // guaranteed; and the first 20 land with no round-trip gap for
+        // the refill to widen. Echo POSITION relative to the err is NOT
+        // asserted: the writer's sever arm is biased above queued live
+        // frames and the gate's commit tail is a detached owner, so
+        // wire order is not a contract — only the by-close totals are.
+        let mut ids: Vec<String> = Vec::new();
+        for i in 0..80u32 {
             let id = format!("01SESSIONRATE{i:013}");
             let frame = rep.stage({
                 let id = id.clone();
@@ -1075,51 +1136,16 @@ mod ws {
             });
             let mut f = vec![TAG_UPDATE];
             f.extend_from_slice(&frame);
-            a.send(Message::Binary(f.into())).await.expect("burst send");
-            let mut landed = false;
-            for _ in 0..64 {
-                match tokio::time::timeout(Duration::from_secs(5), a.next()).await {
-                    Ok(Some(Ok(Message::Binary(g)))) => match g.first() {
-                        Some(&TAG_ERR) => {
-                            let code = g.get(1).copied().unwrap_or(0);
-                            let reason = String::from_utf8_lossy(&g[2..]).to_string();
-                            panic!("burst frame {i} rejected with code {code}: {reason}");
-                        }
-                        Some(&TAG_UPDATE) => {
-                            rep.doc.import(&g[1..]).unwrap();
-                            if rep.doc.get_map("sessions").get(id.as_str()).is_some() {
-                                landed = true;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    },
-                    other => panic!("burst frame {i}: connection died: {other:?}"),
-                }
-            }
-            assert!(landed, "burst frame {i} never echoed into A's replica");
-        }
-        // The bucket is empty at frame 20; the immediate continuation
-        // breaches before any 10/s refill can pay for a frame.
-        for i in 20..120u32 {
-            let id = format!("01SESSIONRATE{i:013}");
-            let frame = rep.stage(move |doc| {
-                doc.get_map("sessions")
-                    .insert(id.as_str(), session_body("Rate").as_str())
-                    .unwrap();
-            });
-            let mut f = vec![TAG_UPDATE];
-            f.extend_from_slice(&frame);
-            // Post-sever sends fail — the flood outlives the connection.
+            // Post-sever writes may already fail at send time; the
+            // proof lives in what was read back, not how many sent.
             if a.send(Message::Binary(f.into())).await.is_err() {
                 break;
             }
+            ids.push(id);
         }
-        // A must see the RATE-LIMIT err frame (code 2, rate reason)
-        // before the close: any close would pass a weaker witness, but
-        // a protocol regression that severs on the FIRST valid opinion
-        // carries a different reason — the name of the cause is the
-        // contract.
+        // Drain A until the stream ends: the rate err (code 2, rate
+        // reason) must land before the close, and the close must land.
+        // Echo accounting is deliberately absent — see the doc comment.
         let mut saw_err = false;
         let mut saw_close = false;
         for _ in 0..256 {
@@ -1141,7 +1167,11 @@ mod ws {
                 Err(_) => break,
             }
         }
-        assert!(saw_err, "A was closed with no rate-limit err frame");
+        assert!(
+            saw_err,
+            "A was closed with no rate-limit err frame ({} frames sent) — a bucket bigger than 80 accepted the whole burst",
+            ids.len(),
+        );
         assert!(saw_close, "the abuser's connection was never severed");
 
         // B's ORIGINAL socket — open across the whole flood — still

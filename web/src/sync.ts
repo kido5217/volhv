@@ -310,6 +310,14 @@ export class SyncClient {
     const vv = this.staging.frontiersToVV(this.staging.frontiers());
     const peer = this.staging.peerIdStr;
     const through = vv.get(peer) ?? 0;
+    // A VV value of 0 means the fork's peer carries NO op: the export is
+    // empty (every restaged write was an equal-value no-op on this fork),
+    // nothing leaves the client, and recording the watermark would record
+    // a trivially-covered {peer, 0} — settlePending would clear the row
+    // and its supersession ghosts as "acked" while genuinely un-acked
+    // bytes of an earlier send are still in flight. Skip: the row keeps
+    // its real watermark (or none) and settles on true coverage.
+    if (through === 0) return;
     for (const write of this.pending.values()) write.sent.push({ peer, through });
     const frame = new Uint8Array(1 + update.length);
     frame[0] = TAG_UPDATE;
@@ -457,20 +465,39 @@ export class SyncClient {
       return;
     }
     if (entry.tip === responseId) return;
-    // Never move a tip BACKWARD. Block ids are ULIDs minted at commit
-    // time and the turn slot serializes commits, so a later commit's id
-    // is lexicographically greater: a response that lands late (an old
-    // block read finishing after a newer turn's tip-move already applied)
-    // would otherwise rewind the session to its older response. The
-    // owed move counts as satisfied either way — the registration is
-    // consumed by the caller before this call. A tip outside ULID shape
-    // (a split onto an external/legacy id) accepts any real response.
-    if (
-      typeof entry.tip === "string" &&
-      /^[0-9A-Za-z]{26}$/.test(entry.tip) &&
-      responseId <= entry.tip
-    ) {
-      return;
+    // Never move a tip BACKWARD. Within one server process, ids are
+    // ULIDs and the turn slot serializes commits, so a later commit's id
+    // is lexicographically greater. That assumption dies across a
+    // restart with a backward clock: the store mints a fresh generator
+    // per open, so a NEWER response can carry a SMALLER id — and the
+    // mirror case, an OLD response re-read after the restart, carries a
+    // LARGER id. Neither id order is safe alone; the arbiter is commit
+    // time, the block's server-assigned `created` stamp, compared in
+    // BOTH directions (the id only breaks same-stamp ties). A tip
+    // outside ULID shape (a split onto an external/legacy id) accepts
+    // any real response.
+    if (typeof entry.tip === "string" && /^[0-9A-Za-z]{26}$/.test(entry.tip)) {
+      const tipBlock = this.blocks.get(entry.tip);
+      if (tipBlock === undefined) {
+        // No stamp to compare against yet: read the tip block, then
+        // re-run this authoring. The registration is already consumed,
+        // and the retry is self-limiting — the fetch either populates
+        // the cache (comparison runs) or fails (conservative skip: an
+        // unknown tip is never rewound on assumption).
+        void this.fetchBlock(entry.tip).then((b) => {
+          if (b !== null) this.authorTipMove(sessionId, responseId);
+        });
+        return;
+      }
+      const response = this.blocks.get(responseId);
+      if (response === undefined || tipBlock.created > response.created) return;
+      if (tipBlock.created === response.created && responseId <= entry.tip) {
+        // Same-millisecond commits: the id is the only tie-breaker left,
+        // and the id order says older.
+        return;
+      }
+      // created proves the response is the NEWER commit despite the
+      // smaller id (clock moved backward across a restart): allow.
     }
     // Rewrite from the rendered (staged) text: unknown extra fields ride
     // along verbatim and a concurrent local rename is preserved.

@@ -1372,60 +1372,7 @@ async fn schema_pass(
     // full tip sweep of the entire map under the commits guard. The read
     // itself is ids-only (no payload decode): the guard must not queue
     // conversation bytes behind a metadata edit.
-    let mut tip_ids: Vec<String> = Vec::new();
-    for id in proj_sessions.keys() {
-        let Some(loro::ValueOrContainer::Value(LoroValue::String(text))) =
-            proj_sessions.get(id.as_ref())
-        else {
-            continue; // shape errors raised by validate_entry_json above
-        };
-        let Ok(body) = serde_json::from_str::<serde_json::Value>(text.as_str()) else {
-            continue; // ditto
-        };
-        let Some(serde_json::Value::String(new_tip)) = body.get("tip") else {
-            continue; // null/absent tip: nothing to check
-        };
-        let prev_tip: Option<String> = match live
-            .get_map("sessions")
-            .get(id.as_ref())
-            .and_then(|v| match v {
-                loro::ValueOrContainer::Value(LoroValue::String(t)) => {
-                    serde_json::from_str::<serde_json::Value>(t.as_str()).ok()
-                }
-                _ => None,
-            })
-            .and_then(|p| p.get("tip").cloned())
-        {
-            Some(serde_json::Value::String(s)) => Some(s),
-            _ => None,
-        };
-        if prev_tip.as_deref() == Some(new_tip.as_str()) {
-            continue; // unchanged: verified at its own write, immortal row
-        }
-        if !tip_ids.iter().any(|b| b == new_tip) {
-            tip_ids.push(new_tip.clone());
-        }
-    }
-    let mut tip_ids: Vec<String> = Vec::new();
-    for id in proj_sessions.keys() {
-        let Some(loro::ValueOrContainer::Value(LoroValue::String(text))) =
-            proj_sessions.get(id.as_ref())
-        else {
-            continue; // shape errors raised by validate_entry_json above
-        };
-        let Ok(body) = serde_json::from_str::<serde_json::Value>(text.as_str()) else {
-            continue; // ditto
-        };
-        match body.get("tip") {
-            Some(serde_json::Value::String(block_id)) => {
-                if !tip_ids.iter().any(|b| b == block_id) {
-                    tip_ids.push(block_id.clone());
-                }
-            }
-            Some(serde_json::Value::Null) | None => {}
-            Some(_) => {}
-        }
-    }
+    let tip_ids = collect_changed_tips(&proj_sessions, &live.get_map("sessions"));
     // A store READ failure is the server's fault, never the frame's: the
     // write may have been perfectly valid. Route it as a server fault
     // (code 2 sever — the client keeps its staged ops and retries on
@@ -1448,6 +1395,51 @@ async fn schema_pass(
         }
     }
     Ok(())
+}
+
+/// The non-null tips a frame NEWLY claims: every projected session entry
+/// whose tip is a string the live entry does not already carry — a changed
+/// tip, or a create with no live row to compare. Unchanged tips are
+/// excluded: verified at their own write over immortal rows, so a title
+/// rename reaches the store with nothing to look up.
+fn collect_changed_tips(
+    proj_sessions: &loro::LoroMap,
+    live_sessions: &loro::LoroMap,
+) -> Vec<String> {
+    let mut tip_ids: Vec<String> = Vec::new();
+    for id in proj_sessions.keys() {
+        let Some(loro::ValueOrContainer::Value(LoroValue::String(text))) =
+            proj_sessions.get(id.as_ref())
+        else {
+            continue; // shape errors raised by validate_entry_json above
+        };
+        let Ok(body) = serde_json::from_str::<serde_json::Value>(text.as_str()) else {
+            continue; // ditto
+        };
+        let Some(serde_json::Value::String(new_tip)) = body.get("tip") else {
+            continue; // null/absent tip: nothing to check
+        };
+        let prev_tip: Option<String> = match live_sessions
+            .get(id.as_ref())
+            .and_then(|v| match v {
+                loro::ValueOrContainer::Value(LoroValue::String(t)) => {
+                    serde_json::from_str::<serde_json::Value>(t.as_str()).ok()
+                }
+                _ => None,
+            })
+            .and_then(|p| p.get("tip").cloned())
+        {
+            Some(serde_json::Value::String(s)) => Some(s),
+            _ => None,
+        };
+        if prev_tip.as_deref() == Some(new_tip.as_str()) {
+            continue; // unchanged: verified at its own write, immortal row
+        }
+        if !tip_ids.iter().any(|b| b == new_tip) {
+            tip_ids.push(new_tip.clone());
+        }
+    }
+    tip_ids
 }
 
 /// The per-entry JSON requirements (D3: required fields and types only).
@@ -1763,4 +1755,56 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or_default()
+}
+
+/// Unit witnesses for the changed-tip rule (CodeRabbit #4822679372):
+/// which ids reach the store lookup is the fix's whole content — a
+/// shadowed second collection silently re-checked every immortal tip.
+#[cfg(test)]
+mod tip_tests {
+    use super::collect_changed_tips;
+    use loro::LoroDoc;
+
+    fn entry(doc: &LoroDoc, id: &str, json: &str) {
+        doc.get_map("sessions")
+            .insert(id, json.to_string())
+            .unwrap();
+    }
+
+    #[test]
+    fn only_new_or_changed_tips_reach_the_store_lookup() {
+        let live = LoroDoc::new();
+        entry(&live, "s1", r#"{"project":"p","title":"t","tip":"B1"}"#);
+        entry(&live, "s2", r#"{"project":"p","title":"t","tip":"B2"}"#);
+
+        // The projection needs no history: the schema pass reads exactly
+        // these two entry maps, so the projected doc is built directly.
+        let proj = LoroDoc::new();
+        // s1: title-only rename, tip UNCHANGED — must not be looked up.
+        entry(
+            &proj,
+            "s1",
+            r#"{"project":"p","title":"renamed","tip":"B1"}"#,
+        );
+        // s2: tip CHANGED — must be looked up.
+        entry(&proj, "s2", r#"{"project":"p","title":"t","tip":"B9"}"#);
+        // s3: CREATE with a tip — must be looked up.
+        entry(&proj, "s3", r#"{"project":"p","title":"new","tip":"B3"}"#);
+        // s4: CREATE with a null tip — never looked up.
+        entry(&proj, "s4", r#"{"project":"p","title":"root","tip":null}"#);
+
+        let mut got = collect_changed_tips(&proj.get_map("sessions"), &live.get_map("sessions"));
+        got.sort();
+        assert_eq!(got, vec!["B3".to_string(), "B9".to_string()]);
+    }
+
+    #[test]
+    fn a_pure_rename_frame_checks_no_tips_at_all() {
+        let live = LoroDoc::new();
+        entry(&live, "s1", r#"{"project":"p","title":"t","tip":"B1"}"#);
+        let proj = LoroDoc::new();
+        assert!(
+            collect_changed_tips(&proj.get_map("sessions"), &live.get_map("sessions")).is_empty()
+        );
+    }
 }

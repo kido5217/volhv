@@ -452,46 +452,17 @@ async fn run_peer(
         // under review holds the reader — later frames queue behind it in
         // the socket — serializing one connection's own writes, the shape
         // the staging client sends (one write, await the ack).
-        //
-        // Per-connection token bucket (task 2.1 lane bound): every accepted
-        // 0x02 buys a fork (O(doc)) plus a guard-held validation — cheap to
-        // ask, costly to answer. Burst 20, +10/s refill: a human-driven
-        // client writes tens per minute; the breach path exists for flood
-        // abusers, not for typing. Breach severs as a protocol violation
-        // (the frame is abuse, not a schema slip).
-        const OPINION_BURST: u32 = 20;
-        const OPINION_REFILL_PER_SEC: u64 = 10;
-        let mut tokens = OPINION_BURST;
-        let mut last_refill = std::time::Instant::now();
+        let mut rate = OpinionRate::new(std::time::Instant::now());
         while let Some(msg) = stream.next().await {
             let action: OpinionAction = match msg {
                 Ok(WsMessage::Binary(bytes)) => match bytes.split_first() {
                     Some((tag, payload)) if *tag == TAG_UPDATE => {
-                        let now = std::time::Instant::now();
-                        let elapsed = now.duration_since(last_refill);
-                        let secs = elapsed.as_secs();
-                        if secs > 0 {
-                            tokens = tokens
-                                .saturating_add(
-                                    (secs * OPINION_REFILL_PER_SEC).min(u32::MAX as u64) as u32,
-                                )
-                                .min(OPINION_BURST);
-                            // Advance by the WHOLE seconds credited, not to
-                            // `now`: the sub-second remainder still owes its
-                            // refill. Resetting to `now` silently burns it —
-                            // a frame at t=1.09s credits 1s and discards
-                            // 90ms; by t=2.01s only 0.92s has counted and a
-                            // steady 10/s client could be severed inside
-                            // its own budget.
-                            last_refill += std::time::Duration::from_secs(secs);
-                        }
-                        if tokens == 0 {
+                        if !rate.admit(std::time::Instant::now()) {
                             OpinionAction::Sever {
                                 code: ERR_PROTOCOL,
                                 reason: "opinion frame rate exceeded".into(),
                             }
                         } else {
-                            tokens -= 1;
                             // Detached commit owner. The gate's tail —
                             // live import, persist, rewind-on-failure,
                             // relay — must NOT live or die with this
@@ -590,4 +561,129 @@ enum PeerControl {
     Notice { code: u8, reason: String },
     /// Peer-initiated end: close quietly.
     Bye,
+}
+
+/// Per-connection opinion-frame token bucket (task 2.1 lane bound): every
+/// accepted 0x02 buys a fork (O(doc)) plus a guard-held validation — cheap
+/// to ask, costly to answer. Burst 20, +10/s refill: a human-driven client
+/// writes tens per minute; the breach path exists for flood abusers, not
+/// for typing. Breach severs as a protocol violation (the frame is abuse,
+/// not a schema slip).
+///
+/// Fractional credit: the bucket accumulates in real time, not in
+/// whole-second batches. The unspent fraction lives in `tokens` (an f64),
+/// never in a truncated clock delta: truncating elapsed time to whole
+/// seconds burns the sub-second remainder, and a steady 10/s client would
+/// be severed inside its own budget — a burst spent at t=1.01s must not
+/// make t=1.20s look empty. The clock advances to `now` every admit: time
+/// beyond what the cap could pay is worthless to bank (banking it, as an
+/// advance-by-`credit / rate` clock does, smuggles an ancient idle pool
+/// into a post-drain burst — 100s idle would fund ~1000 frames against a
+/// 20-token cap, witnessed by `cap_saturated_idle_banks_nothing_extra`).
+struct OpinionRate {
+    tokens: f64,
+    last_refill: std::time::Instant,
+}
+
+impl OpinionRate {
+    const BURST: f64 = 20.0;
+    const REFILL_PER_SEC: f64 = 10.0;
+
+    fn new(start: std::time::Instant) -> OpinionRate {
+        OpinionRate {
+            tokens: Self::BURST,
+            last_refill: start,
+        }
+    }
+
+    /// Consume one token if the bucket can pay at `now`; false = breach.
+    fn admit(&mut self, now: std::time::Instant) -> bool {
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        let credit = (Self::BURST - self.tokens).min(elapsed * Self::REFILL_PER_SEC);
+        if credit > 0.0 {
+            self.tokens += credit;
+        }
+        self.last_refill = now;
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::OpinionRate;
+    use std::time::{Duration, Instant};
+
+    fn at(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn burst_accepts_exactly_20_then_severs_without_refill() {
+        let base = Instant::now();
+        let mut r = OpinionRate::new(base);
+        for i in 0..20 {
+            assert!(r.admit(at(base, i)), "burst frame {i} must be accepted");
+        }
+        // The immediate continuation: a millisecond of refill (0.01 tokens)
+        // cannot pay a frame. This is the no-refill boundary, driven on a
+        // synthetic clock — no round-trip timing involved.
+        assert!(!r.admit(at(base, 1)), "frame 21 must sever with no refill");
+    }
+
+    #[test]
+    fn sub_second_refill_is_credited_not_truncated() {
+        // Reviewer case: one frame at t=0, a 20-frame burst at t=1.01s
+        // (the burst spends the cap plus the 1.0s refill, ending at zero
+        // tokens with 0.1s of paid refill already banked into the clock),
+        // then a frame at t=1.20s. Whole-second crediting severs it; the
+        // fractional bucket owes it 0.2s x 10/s = 2.0 tokens.
+        let base = Instant::now();
+        let mut r = OpinionRate::new(base);
+        assert!(r.admit(base));
+        for i in 0..20 {
+            assert!(r.admit(at(base, 1010 + i / 10)), "burst frame {i}");
+        }
+        assert!(r.admit(at(base, 1200)), "t=1.20s frame is refill-earned");
+    }
+
+    #[test]
+    fn whole_second_carry_over_is_exact_at_1_09_and_2_01() {
+        // The original burn case: burst spent at t=0; frames at 1.09s and
+        // 2.01s both land inside two refill seconds and must be accepted.
+        let base = Instant::now();
+        let mut r = OpinionRate::new(base);
+        for i in 0..20 {
+            assert!(r.admit(at(base, i)));
+        }
+        assert!(r.admit(at(base, 1090)));
+        assert!(r.admit(at(base, 2010)));
+    }
+
+    #[test]
+    fn steady_10_per_second_is_never_severed() {
+        // Drift guard for the float clock: a client pinned exactly at the
+        // refill rate survives 200 frames — every credit must pay its own
+        // clock advance with no leakage below one token.
+        let base = Instant::now();
+        let mut r = OpinionRate::new(base);
+        for i in 0..200u64 {
+            assert!(r.admit(at(base, i * 100)), "steady frame {i}");
+        }
+    }
+
+    #[test]
+    fn cap_saturated_idle_banks_nothing_extra() {
+        // Long idle refills to the cap, not past it: after 100s idle the
+        // next 20 frames pass and the 21st at the same instant severs.
+        let base = Instant::now();
+        let mut r = OpinionRate::new(base);
+        for i in 0..20 {
+            assert!(r.admit(at(base, 100_000 + i)), "post-idle frame {i}");
+        }
+        assert!(!r.admit(at(base, 100_020)));
+    }
 }
