@@ -962,11 +962,17 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
       .sent.length;
     h.socket.close(); // ...died mid-echo
     vi.advanceTimersByTime(500); // gen 2
+    const framesPreOpen = h.updateFrames().length;
     h.socket.openSocket();
-    // The natural reconnect with a pending write: open either re-sends
-    // the owed bytes (eager) or stays silent while the restage cannot
-    // yet prove new ops — either way the row stays PENDING, and any
-    // pre-close evidence survives (a silent open must not clear it).
+    // The natural reconnect with a pending write MUST resend at open:
+    // the reforked staging doc mints a fresh peer id, so the re-staged
+    // row is provably-new bytes against the sync doc (re-fork re-issues
+    // ops as fresh — Loro 1.19.1), and the open path exports them.
+    // Silence at open exists only with nothing pending, and that leg
+    // is pinned definite in the acked-write witness below (frames
+    // unchanged across close→open). The row stays PENDING either way,
+    // and pre-close evidence survives the reopen.
+    expect(h.updateFrames().length).toBeGreaterThan(framesPreOpen);
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     expect(
       h.client.pendingOpinions().find((o) => o.key === "sessions:S1")!.sent.length,
