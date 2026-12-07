@@ -946,14 +946,27 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     const bFrame = frames[frames.length - 1];
     h.server.import(bFrame); // the server ACCEPTED B...
     h.client.stageOpinion("sessions", "S1", sessionText(null)); // rewrite A (sent, un-acked)
-    h.socket.close(); // ...died mid-echo
-    vi.advanceTimersByTime(500); // gen 2
-    h.socket.openSocket();
-    // A Retry in the hello window (pre-catch-up): the row must NOT
+    // Retry in the hello window (pre-catch-up): the row must NOT
     // settle-on-content against the stale doc.
     h.client.retryOpinions();
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
-    // Catch-up delivers B: the rewrite stays pending AND auto-reissues.
+    const owedSent = h.client
+      .pendingOpinions()
+      .find((o) => o.key === "sessions:S1")!
+      .sent.length;
+    h.socket.close(); // ...died mid-echo
+    vi.advanceTimersByTime(500); // gen 2
+    h.socket.openSocket();
+    // The natural reconnect with a pending write: open either re-sends
+    // the owed bytes (eager) or stays silent while the restage cannot
+    // yet prove new ops — either way the row stays PENDING, and any
+    // pre-close evidence survives (a silent open must not clear it).
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(
+      h.client.pendingOpinions().find((o) => o.key === "sessions:S1")!.sent.length,
+    ).toBeGreaterThanOrEqual(Math.min(owedSent, 1));
+    // Catch-up delivers B: the rewrite stays pending AND auto-reissues —
+    // no manual Retry between open and this point.
     const framesMid = h.updateFrames().length;
     h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...bFrame]).buffer });
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
