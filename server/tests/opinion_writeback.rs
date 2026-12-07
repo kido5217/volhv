@@ -159,6 +159,17 @@ fn deep_root(doc: &LoroDoc, name: &str) -> Option<LoroValue> {
     roots.get(name).cloned()
 }
 
+/// A key's text inside a root container's deep value, without
+/// materializing anything (`get_map` would CREATE an absent container).
+fn root_text(doc: &LoroDoc, root: &str, key: &str) -> Option<String> {
+    deep_root(doc, root).and_then(|v| match v {
+        LoroValue::Map(m) => m
+            .get(key)
+            .and_then(|x| x.as_string().map(|s| s.to_string())),
+        _ => None,
+    })
+}
+
 fn deep_entry(doc: &LoroDoc, map: &str, id: &str) -> Option<serde_json::Value> {
     let LoroValue::Map(entries) = deep_root(doc, map)? else {
         return None;
@@ -354,28 +365,34 @@ async fn net_zero_off_lane_ops_still_sever() {
 /// claim fails measurement: Loro 1.19.1's diff channel reports every
 /// recorded insert/update op — including merge losers whose value the
 /// fold erases in the same import — and the gate needs the root
-/// IDENTITY, not a value change. The smuggle is seen: whole-frame
-/// sever, zero side effects (witnesses below). If a future Loro ever
-/// silences losing-op diffs, this assertion fails first and
-/// `concurrent_rename_loser...` marks the new observation ceiling
-/// (that shape — a pure-LANE merge loser — genuinely has no off-lane
-/// identity to report and must stay tolerated per #581).
+/// IDENTITY, not a value change. The smuggle is seen whichever way
+/// the concurrent fold resolves (the probe below pins the exact
+/// measured outcome with both peer ids fixed): whole-frame sever,
+/// zero side effects. If a future Loro ever silences erased-op
+/// diffs, this assertion fails first and `concurrent_rename_loser...`
+/// marks the new observation ceiling (a pure-LANE merge loser — no
+/// off-lane identity to report — genuinely has nothing to see and
+/// must stay tolerated per #581).
 #[tokio::test]
-async fn merge_losing_offlane_smuggle_severs_whole_frame() {
+async fn race_folded_offlane_smuggle_severs_whole_frame() {
     let dir = TempDir::new().unwrap();
     let (svc, store) = service(&dir).await;
     let mut rx = svc.subscribe_frames();
+    // Deterministic fold: both peer ids are pinned (server here, the
+    // client's staging fork inside the stage closure — `fork` mints a
+    // fresh peer), so the LWW fold on `parents` resolves identically on
+    // every run. Measured outcome in the probe below: the CLIENT's
+    // concurrent write wins the tiebreak here; the gate is
+    // fold-direction-independent either way.
+    svc.doc().set_peer_id(u64::MAX - 1).unwrap();
     let seed = "block-seed-000000000000aa";
-    // Server side: the winner op, then the holder — both under the
-    // server's peer id. The fold winner among concurrent writes is the
-    // HIGHER peer id (measured on 1.19.1), so any client peer below the
-    // server's loses a concurrent write to the holder unconditionally.
-    svc.doc().get_map("parents").insert(seed, "winner").unwrap();
-    // Winner op first; committed explicitly (the facade auto-commits
-    // on export/import but NOT on a bare local insert) so the client's
-    // fork inherits a counter watermark and its smuggled op cannot
-    // fold-coin against the holder on doc state. The server then
-    // advances the key with the holder op the smuggle will race.
+    // Server side: an initial value, then the holder op — both under
+    // the server's peer id. The initial insert is committed explicitly
+    // (the facade auto-commits on export/import but NOT on a bare
+    // local insert) so the client's fork inherits a counter watermark;
+    // the server then advances the key with the holder op the smuggle
+    // will race concurrently.
+    svc.doc().get_map("parents").insert(seed, "base").unwrap();
     svc.doc().get_map("parents").insert(seed, "winner").unwrap();
     svc.doc().commit();
     let client = Rep::new();
@@ -389,27 +406,67 @@ async fn merge_losing_offlane_smuggle_severs_whole_frame() {
         .unwrap();
     svc.doc()
         .get_map("parents")
-        .insert(seed, "holder-wins-tiebreak")
+        .insert(seed, "holder-value")
         .unwrap();
     let frame = client.stage(|doc| {
+        doc.set_peer_id(1).unwrap();
         doc.get_map("sessions")
             .insert("01SESSIONLOSERAAAAAAAAAAAA", session_body("Loser").as_str())
             .unwrap();
         doc.get_map("parents")
-            .insert(seed, "smuggled-loses-fold")
+            .insert(seed, "smuggled-value")
             .unwrap();
     });
-    // Measured 8/8 (and the shape the net-zero test's note records):
-    // the diff channel reports EVERY recorded insert/update op —
-    // including one that loses the map merge and has its value erased
-    // in the same import. Root IDENTITY is what the gate needs, not a
-    // value change, so the lone merge-losing smuggle is SEEN: the
-    // reviewer's invisibility premise does not hold for the gate's
-    // observation, and the frame severs whole with zero side effects.
-    // (The genuinely invisible lane-only merge loser — no off-lane
-    // identity to report — is `concurrent_rename_loser...`; if Loro
-    // ever stops emitting losing-op diffs, this assertion fails first
-    // and points at that test as the new ceiling.)
+    // Measured 8/8: the diff channel reports EVERY recorded
+    // insert/update op — including one whose value the fold erases.
+    // Root IDENTITY is what the gate needs, not a value change, so the
+    // smuggle is SEEN whichever way the merge folds: the reviewer's
+    // invisibility premise does not hold for the gate's observation,
+    // and the frame severs whole with zero side effects. (A pure-LANE
+    // merge loser with no off-lane identity to report is genuinely
+    // invisible and must stay tolerated — `concurrent_rename_loser...`;
+    // if Loro ever stops emitting erased-op diffs, this assertion
+    // fails first and points at that test as the new ceiling.)
+    // Disposable-fork probe (review round 9): the frame's bytes on a
+    // replica of the holder state IMPORT COMPLETELY — no pending — the
+    // lane half changes, and the off-lane write is present in the
+    // merged value. This pins that the severed frame is a fully-applied
+    // frame with the off-lane op really there and really folded into
+    // the state, so the reason naming `parents` below cannot be a
+    // mis-attribution.
+    //
+    // Measured fold with both peer ids pinned (server u64::MAX-1 with
+    // the holder op, client staging fork peer 1): the CLIENT's write
+    // wins — parents ends at the smuggled value. The tiebreak is not
+    // higher-peer-wins as an earlier comment here guessed; what the
+    // gate needs is not a particular fold winner but that the off-lane
+    // op is applied and observable, which this probe pins exactly.
+    let probe = LoroDoc::new();
+    probe
+        .import(
+            &svc.doc()
+                .export(loro::ExportMode::updates(&Default::default()))
+                .unwrap(),
+        )
+        .unwrap();
+    let status = probe.import(&frame).unwrap();
+    assert!(
+        status.pending.is_none(),
+        "both staged ops must import fully: {status:?}"
+    );
+    assert_eq!(
+        root_text(&probe, "parents", seed).as_deref(),
+        Some("smuggled-value"),
+        "measured fold (pinned peer ids): the concurrent client write \
+         wins; a flip here changes the smuggle's observability on this \
+         fixture, not the gate — the diff channel reports the recorded \
+         insert either way",
+    );
+    assert_eq!(
+        root_text(&probe, "sessions", "01SESSIONLOSERAAAAAAAAAAAA").as_deref(),
+        Some(session_body("Loser").as_str()),
+        "the lane half must change on the probe",
+    );
     let parents_before = deep_root(&svc.doc(), "parents");
     let frontiers_before = svc.doc().state_frontiers();
     let v = svc.apply_opinion_frame(&frame).await;
@@ -446,7 +503,7 @@ async fn merge_losing_offlane_smuggle_severs_whole_frame() {
 /// * insert or update op on a root → the root diff event reports the
 ///   identity — observed for EVERY recorded insert/update, including
 ///   one that LOSES the map merge and folds the value back (see
-///   `merge_losing_offlane_smuggle_severs_whole_frame`) → off-lane
+///   `race_folded_offlane_smuggle_severs_whole_frame`) → off-lane
 ///   sever, whole frame;
 /// * deletion-only batch → the value provably moves → the deep-value
 ///   delta reports the name (see `removing_a_live_entry...` and the
@@ -490,11 +547,34 @@ async fn net_zero_on_existing_offlane_root_severs() {
         pa.insert("smuggled", "value").unwrap();
         pa.delete("smuggled").unwrap();
     });
-    // Byte proof the pair really rides the frame (same import-only
-    // witness as the new-root case; the seed rows are absent here, so
-    // the pristine import shows the net-zero effect on the map value).
+    // Byte proof the pair really rides the frame, applied to a replica
+    // of the SERVER state (review round 9): both staged ops import with
+    // nothing pending, the lane half changes, and the pre-existing
+    // placement edge stays at the holder value while the smuggled key
+    // folds to nothing — the net-zero effect pinned where it matters.
     let probe = LoroDoc::new();
-    probe.import(&frame).unwrap();
+    probe
+        .import(
+            &svc.doc()
+                .export(loro::ExportMode::updates(&Default::default()))
+                .unwrap(),
+        )
+        .unwrap();
+    let status = probe.import(&frame).unwrap();
+    assert!(
+        status.pending.is_none(),
+        "both staged ops must import fully: {status:?}"
+    );
+    assert_eq!(
+        root_text(&probe, "parents", "block-seed-000000000000aa").as_deref(),
+        Some("root-seed-000000000000a"),
+        "the net-zero pair must leave the holder edge exactly as placed",
+    );
+    assert_eq!(
+        root_text(&probe, "sessions", "01SESSIONEXISTINGAAAAAAAA").as_deref(),
+        Some(session_body("Exists").as_str()),
+        "the lane half must change on the probe",
+    );
     let parents_val = match probe.get_deep_value() {
         LoroValue::Map(m) => m
             .unwrap()

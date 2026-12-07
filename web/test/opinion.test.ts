@@ -986,29 +986,101 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
         -1,
       ),
     ).toEqual(s1Rec);
-    // Echoing ONLY the restage frame cannot settle the create rows:
-    // their placements are still owed on the original frames, and
-    // placement-gated rows wait — an earlier batch stamp would have
-    // "acked" them vacuously against the frame watermark.
+    // Echoing ONLY the restage frame settles nothing: the create rows
+    // still owe their placements on the original frames, and the S1
+    // restage is an equal-value no-op — the frame carries no bytes of
+    // its own (round-9: advancing its attempt onto this span was the
+    // fake-ack; S1 must stay pending until its OWN earlier frames are
+    // covered by the echo loop below).
     f.socket.onmessage!({
       data: Uint8Array.from([TAG_UPDATE, ...flipFrame]).buffer,
     });
     expect(f.pending()).toEqual([
       { key: "sessions:S2", state: "pending" },
+      { key: "sessions:S1", state: "pending" },
       { key: "sessions:S3", state: "pending" },
     ]);
     // Echo every frame the lane actually sent (the server acks each
     // accepted frame): the original placements land, coverage closes
     // every row, and the final fold holds the corrections' content.
-    for (const fr of f.updateFrames().slice(1)) {
+    // Draining is ITERATIVE: each echo can re-fork staging and send
+    // restage frames (a live socket always carries those), so the
+    // drain follows the queue until both sides are quiet.
+    let drained = 0;
+    for (;;) {
+      const rest = f.updateFrames().slice(1);
+      if (rest.length <= drained) break;
+      const fr = rest[drained]!;
+      drained += 1;
       f.socket.onmessage!({
         data: Uint8Array.from([TAG_UPDATE, ...fr]).buffer,
       });
+      if (drained > 64) throw new Error("echo drain did not converge");
     }
     expect(f.pending()).toEqual([]);
     expect(f.client.renderView().getMap("sessions").get("S1")).toBe(
       sessionText(null),
     );
+  });
+
+  test("an inherited fork counter on a no-op restage acks nothing (Q-before-S1)", () => {
+    // Round-9 escalation on the flip-order finding: Q must be PENDING
+    // and restage BEFORE the ghost-gated S1 on the same fresh fork, so
+    // S1's staged counters are Q's advanced counter — `stagedFrom ==
+    // stagedThrough`, nonzero, inherited not contributed. Echoing Q's
+    // frame settles Q and must leave S1 pending with NO new
+    // acknowledgement evidence.
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // create acked: the doc and the fake server hold A (= null)
+    // Q is a PLACED row whose rewrite goes out un-acked: its settle
+    // then depends only on its entry op, not on an owed placement
+    // (a create would stay pending for its push, per the flip witness
+    // above). Its ops sit on the shared staging fork first.
+    h.client.stageOpinion("sessions", "S2", sessionText(null), { create: true });
+    h.echo(); // S2 placed
+    h.client.stageOpinion("sessions", "S2", sessionText("q-late")); // Q: pending
+    // S1 rewrites to B (a real op on the fork), then corrects back to
+    // A — the doc's value — so the next restage CONTRIBUTES nothing.
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE));
+    h.client.stageOpinion("sessions", "S1", sessionText(null));
+    // A peer update re-forks staging; the pending map order [S2, S1]
+    // restages Q first, then S1 as an equal-value no-op sitting on Q's
+    // advanced fork counter.
+    const peer = new LoroDoc();
+    peer.import(h.server.export({ mode: "snapshot" }));
+    peer.getMovableList("sessions_order").push("S9");
+    h.deliverPeer(peer.export({ mode: "update" }));
+    const s1 = h.client
+      .pendingOpinions()
+      .find((o) => o.key === "sessions:S1")!;
+    // Inheritance pinned: nonzero yet EQUAL counters — the row carried
+    // nothing; any ack keyed on a nonzero counter here is another row's
+    // ack wearing this row's badge.
+    expect(s1.stagedFrom).toBeDefined();
+    expect(s1.stagedThrough).toBeDefined();
+    expect(s1.stagedThrough).toBe(s1.stagedFrom);
+    expect(s1.stagedThrough!).toBeGreaterThan(0);
+    // Echo Q's restage frame (the newest send: Q's entry op plus S1's
+    // zero-op inheritance sits nowhere in it).
+    const frames = h.updateFrames();
+    const joint = frames[frames.length - 1]!;
+    const evidenceBefore = s1.sent.length;
+    h.server.import(joint);
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_UPDATE, ...joint]).buffer,
+    });
+    // Q settled by its own contribution; S1 stays pending (its ghost
+    // can still land) and carries no new ack evidence.
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(
+      h.client
+        .pendingOpinions()
+        .find((o) => o.key === "sessions:S1")!
+        .sent.length,
+    ).toBe(evidenceBefore);
   });
 
   test("a create's order id is not re-pushed while its first send is in flight", () => {

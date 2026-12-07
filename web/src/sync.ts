@@ -466,9 +466,6 @@ export class SyncClient {
       // them by this frame is honest delivery, not inheritance.)
       if (write.stagedPeer !== peer || t <= docPeerFloor || t > through) continue;
       // Same-fork test is BY FORK IDENTITY: re-forks assign fresh
-      // random peers, so peer equality alone cannot prove the row's
-      // staged counters refer to THIS frame's fork.
-      // Same-fork test is BY FORK IDENTITY: re-forks assign fresh
       // random peers, so counters only mean anything within their own
       // fork. On the SAME fork a row's contribution is stamped once (a
       // later superset frame must not re-stamp it — `t >
@@ -480,13 +477,21 @@ export class SyncClient {
       // never ack by coverage and the row sat pending until the next
       // generation aged the dead mark out (round-8).
       const sameFork = write.stagedFork === this.staging;
-      if (
-        t > (write.stagedFrom ?? 0) &&
-        (write.attemptFork !== this.staging || t > (write.attemptCounter ?? 0))
-      ) {
+      // After a re-fork, migration re-stamping is sound only while the
+      // row's content is still MISSING from the doc: the restaged ops
+      // ARE the owed bytes again. If a concurrent update already moved
+      // the doc to this row's content, the equal-value re-write is NOT
+      // the owed bytes — echoing it would fake-ack the row off the
+      // concurrent author's fold (and overwrite the real send's
+      // evidence with a span that never carried it). The old send stays
+      // in flight on the dead fork until generation/catch-up decides it
+      // (strand posture: bytes decide, never intent).
+      const migrates =
+        write.attemptFork !== this.staging && !this.syncedInDoc(write);
+      if (t > (write.stagedFrom ?? 0) && (migrates || t > (write.attemptCounter ?? 0))) {
         // The row contributed an op to this frame: stamp its own
-        // evidence. After a re-fork, an uncovered attempt MIGRATES with
-        // the restaged ops — the fresh ops ARE the owed bytes again.
+        // evidence. On a foreign fork with content still owed, an
+        // uncovered attempt MIGRATES with the restaged ops.
         write.sent = [{ peer, through: t, gen: this.connGen }];
         write.attemptCounter =
           write.attemptFork === this.staging
@@ -496,6 +501,7 @@ export class SyncClient {
         write.activeAttempt = { peer, through: t, gen: this.connGen };
       } else if (
         sameFork &&
+        write.attemptFork === this.staging &&
         write.attemptCounter !== undefined &&
         write.activeAttempt !== undefined &&
         write.activeAttempt.gen === this.connGen &&
@@ -504,7 +510,12 @@ export class SyncClient {
         // Attempt-span bookkeeping (same fork only): a later export
         // from THIS fork is a strict superset — it carries the owed
         // bytes again — so while uncovered, the attempt advances with
-        // the frame.
+        // the frame. The attempt must sit ON THIS FORK: a no-op
+        // restage inherits the fork's counter but authors NO op here,
+        // so this frame physically carries none of its bytes —
+        // advancing that attempt onto this span would let an unrelated
+        // row's echo fake-ack it and delete its ghosts (round-9,
+        // Q-before-S1 witness).
         write.attemptCounter = through;
         write.attemptFork = this.staging;
         write.activeAttempt = { peer, through, gen: this.connGen };
