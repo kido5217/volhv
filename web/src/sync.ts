@@ -44,7 +44,15 @@ export interface PendingOpinion {
   /** Date.now of the first send — the timeout anchor. */
   firstSent: number;
   state: "pending" | "unsynced";
-  sent: { peer: PeerID; through: number }[];
+  /**
+   * Send watermarks: which staging-peer counter each send attempt
+   * carried, and the connection GENERATION that carried it — a mark
+   * from a dead generation can never echo (the server either accepted
+   * those bytes — then the next join's catch-up covers the mark — or
+   * it never received them), which is what makes supersession ghosts
+   * decidable after a reconnect.
+   */
+  sent: { peer: PeerID; through: number; gen: number }[];
 }
 
 /** Shape of GET /debug/context?parent=<id> (design D6). */
@@ -163,7 +171,14 @@ export class SyncClient {
    * was carried from (A synced → B sent, socket dies → rewrite back to
    * A: A equals the doc, but the server may hold B).
    */
-  private ghosts = new Map<string, Array<{ peer: PeerID; through: number }>>();
+  private ghosts = new Map<string, Array<{ peer: PeerID; through: number; gen: number }>>();
+  /**
+   * Connection generation, bumped on every `start()`. Send marks stamp
+   * it; ghosts older than the live generation are decided (see
+   * `ghostsSettled`). Marks still at the live generation are in flight
+   * and stay gated.
+   */
+  private connGen = 0;
 
   constructor(
     private deps: Deps,
@@ -318,7 +333,7 @@ export class SyncClient {
     // bytes of an earlier send are still in flight. Skip: the row keeps
     // its real watermark (or none) and settles on true coverage.
     if (through === 0) return;
-    for (const write of this.pending.values()) write.sent.push({ peer, through });
+    for (const write of this.pending.values()) write.sent.push({ peer, through, gen: this.connGen });
     const frame = new Uint8Array(1 + update.length);
     frame[0] = TAG_UPDATE;
     frame.set(update, 1);
@@ -346,10 +361,10 @@ export class SyncClient {
       // otherwise fire on content that is fully synced. The comparison
       // is against the DOC, so a genuine offline change (doc lacks it)
       // correctly stays pending until the reconnect resend — UNLESS
-      // superseded bytes of this key are still un-acknowledged (:319 in
-      // the review): those may echo back later and overwrite, so the
-      // write waits until coverage proves them inert or the reconnect
-      // resend carries the current content under its own watermark.
+      // superseded bytes of this key are still undecided: their echo
+      // may land and overwrite, so the write waits until
+      // `ghostsSettled` proves the ghosts inert (coverage, or a dead
+      // generation that can never echo).
       else if (
         this.ghostsSettled(key, (s) => (vv.get(s.peer) ?? 0) >= s.through) &&
         this.syncedInDoc(write)
@@ -359,6 +374,15 @@ export class SyncClient {
     if (refork) {
       this.staging = this.doc.fork();
       this.restageAll();
+      // A restaged row whose content the doc LACKS (e.g. catch-up left
+      // the key at a superseded state that beat this client's rewrite)
+      // now carries a real op on the fresh fork — push it immediately
+      // instead of waiting for the next manual write or Retry: the
+      // server otherwise sits on the losing content until then.
+      // Terminates: a send records a watermark, so the next restage of
+      // unchanged content re-exports from the doc's VV floor and carries
+      // no op for that row (`through === 0` skip on an empty export).
+      this.sendStaged();
     }
     if (this.pending.size === 0) this.stopPendingSweep();
   }
@@ -369,10 +393,28 @@ export class SyncClient {
    * current content already absorbed them (or the reconnect resend made
    * them moot under a fresh watermark, proven by their absence).
    */
-  private ghostsSettled(key: string, covered: (s: { peer: PeerID; through: number }) => boolean): boolean {
+  /**
+   * Are this key's supersession ghosts proven inert? Two proofs:
+   *
+   * * COVERED — the doc's version vector includes the watermark: the
+   *   echoed bytes landed and their content is absorbed.
+   * * STALE GENERATION — the bytes rode a dead connection. A join's
+   *   catch-up delivers EVERYTHING the server ever accepted (its whole
+   *   log against the client's VV), so once a new generation is live,
+   *   an uncovered old mark means the server never received those
+   *   bytes: they died with the socket and can never echo. An old mark
+   *   that WAS accepted is covered by that catch-up — the first proof.
+   *   After a reconnect, every old ghost is therefore decided; ghosts
+   *   at the live generation are in flight (their echo can still land
+   *   and overwrite) and stay gated.
+   */
+  private ghostsSettled(
+    key: string,
+    covered: (s: { peer: PeerID; through: number; gen: number }) => boolean,
+  ): boolean {
     const g = this.ghosts.get(key);
     if (g === undefined || g.length === 0) return true;
-    if (g.every(covered)) {
+    if (g.every((s) => covered(s) || s.gen < this.connGen)) {
       this.ghosts.delete(key);
       return true;
     }
@@ -532,6 +574,7 @@ export class SyncClient {
 
   /** Connect, version-gated handshake, then keep the state converged. */
   start(): void {
+    this.connGen += 1; // every connection attempt is a new generation
     const ws = this.deps.WebSocket(this.url);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {

@@ -628,10 +628,12 @@ mod rate_tests {
         for i in 0..20 {
             assert!(r.admit(at(base, i)), "burst frame {i} must be accepted");
         }
-        // The immediate continuation: a millisecond of refill (0.01 tokens)
-        // cannot pay a frame. This is the no-refill boundary, driven on a
-        // synthetic clock — no round-trip timing involved.
-        assert!(!r.admit(at(base, 1)), "frame 21 must sever with no refill");
+        // The immediate continuation, one millisecond FORWARD of frame 20
+        // (base+19): the whole burst so far banked 0.019 ms-refills, the
+        // step adds 0.01 — total accumulated credit 0.029 tokens, nowhere
+        // near the 1.0 a frame costs. No-refill boundary on a synthetic,
+        // strictly increasing clock — no round-trip timing involved.
+        assert!(!r.admit(at(base, 20)), "frame 21 must sever with no refill");
     }
 
     #[test]

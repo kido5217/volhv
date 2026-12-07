@@ -1800,9 +1800,17 @@ mod tip_tests {
 
     #[test]
     fn a_pure_rename_frame_checks_no_tips_at_all() {
+        // A RENAME, not an empty projection: the frame's entry carries a
+        // new title and the SAME tip, and the changed set must still be
+        // empty — the immortal tip rides along unchecked.
         let live = LoroDoc::new();
         entry(&live, "s1", r#"{"project":"p","title":"t","tip":"B1"}"#);
         let proj = LoroDoc::new();
+        entry(
+            &proj,
+            "s1",
+            r#"{"project":"p","title":"renamed","tip":"B1"}"#,
+        );
         assert!(
             collect_changed_tips(&proj.get_map("sessions"), &live.get_map("sessions")).is_empty()
         );

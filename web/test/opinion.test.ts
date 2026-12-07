@@ -726,6 +726,73 @@ describe("review round-5 witnesses", () => {
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
   });
 
+  test("a ghost whose bytes died with a dead socket cannot strand the row", () => {
+    // Review round: send B over gen 1; rewrite to A (B becomes a
+    // supersession ghost, A sent, un-acked); the server dies WITHOUT
+    // having accepted either — those bytes can never echo, yet the old
+    // gate demanded coverage the dead server can never deliver, so the
+    // row stranded forever (Retry restages A as a no-op against the
+    // converged doc: `through === 0`, silent). Peer C carries A through
+    // the restarted server: the doc converges to exactly the staged
+    // text. A mark from a DEAD generation is decided once the new join
+    // is live: the join's catch-up delivers everything the server ever
+    // accepted, so an uncovered old mark means the bytes died.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // the session exists, acked — not part of the loss
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B, lost
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // A rewrite, lost
+    h.socket.close(); // server dies holding NOTHING of either send
+    vi.advanceTimersByTime(500); // reconnect fires: gen 2
+    expect(h.factories.n).toBe(2);
+    h.socket.openSocket();
+    // onopen's resend went out over gen 2 un-acked (server died again);
+    // the stale ghost from gen 1 rides on regardless.
+    const c = new LoroDoc();
+    c.getMap("sessions").set("S1", sessionText(null)); // C's identical A
+    c.getMovableList("sessions_order").push("S1");
+    c.commit();
+    h.deliverPeer(c.export({ mode: "update" })); // catch-up: doc := A
+    // Ghost gen1 < gen2: decided; doc text == staged text: settled.
+    expect(h.pending()).toEqual([]);
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
+  test("a correction auto-re-sends when catch-up leaves the doc behind it", () => {
+    // Review round: B is committed and acked; the client's rewrite A
+    // never reaches the (dead) server. After reconnect the doc still
+    // holds B — restaging A on the fresh fork produces a REAL op, and
+    // settlePending(refork) must push it immediately: the server sits
+    // on the losing content until then otherwise (manual Retry only).
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_EARLY), { create: true });
+    h.echo(); // B committed server-side
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // A: never acked
+    const framesBefore = h.updateFrames().length;
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2
+    h.socket.openSocket();
+    const framesOpen = h.updateFrames().length;
+    expect(framesOpen).toBeGreaterThan(framesBefore); // onopen resend (un-acked)
+    // The join delivers the server's state — still B (it never saw A).
+    const server = new LoroDoc();
+    server.getMap("sessions").set("S1", sessionText(RESPONSE_EARLY));
+    server.getMovableList("sessions_order").push("S1");
+    server.commit();
+    h.deliverPeer(server.export({ mode: "update" }));
+    // The row stays pending (doc lacks A) and the fresh fork carries a
+    // real A op — pushed now, not waiting for Retry.
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.updateFrames().length).toBeGreaterThan(framesOpen);
+    h.echo(); // the server accepts the correction
+    expect(h.pending()).toEqual([]);
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+  });
+
   test("version-mismatch close is final: no reconnect follows the close", () => {
     const h = harness();
     h.client.start();
