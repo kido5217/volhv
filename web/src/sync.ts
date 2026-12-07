@@ -155,6 +155,15 @@ export class SyncClient {
   private pendingSweepTimer: ReturnType<typeof setInterval> | null = null;
   /** prompt id → session id for turns whose tip-move is owed (D5). */
   private tipMoves = new Map<string, string>();
+  /**
+   * Per-key supersession ghosts: send watermarks of content a rewrite
+   * replaced before its echo landed. A no-op settle (syncedInDoc) must
+   * not fire while ghosts stay uncovered — those bytes may still reach
+   * the server and echo back LATER, overwriting the rewrite the ghost
+   * was carried from (A synced → B sent, socket dies → rewrite back to
+   * A: A equals the doc, but the server may hold B).
+   */
+  private ghosts = new Map<string, Array<{ peer: PeerID; through: number }>>();
 
   constructor(
     private deps: Deps,
@@ -199,6 +208,14 @@ export class SyncClient {
     // earns its own send watermark now.
     const sameObligation =
       prev !== undefined && prev.text === text && prev.orderInsert === orderInsert;
+    if (!sameObligation && prev !== undefined && prev.sent.length > 0) {
+      // A rewrite drops prev's records (an old echo must not clear it),
+      // but un-acked ones still owe: their bytes can land and echo after
+      // this rewrite settles against the doc. Carry them as a ghost until
+      // the doc proves coverage.
+      const g = this.ghosts.get(key) ?? [];
+      this.ghosts.set(key, g.concat(prev.sent));
+    }
     const write: PendingOpinion = {
       key,
       kind,
@@ -247,6 +264,7 @@ export class SyncClient {
    * un-send bytes and needs no un-stage beyond the re-fork.
    */
   discardOpinion(key: string): void {
+    this.ghosts.delete(key);
     if (!this.pending.delete(key)) return;
     this.staging = this.doc.fork();
     this.restageAll();
@@ -309,21 +327,48 @@ export class SyncClient {
   private settlePending(refork: boolean): void {
     const vv = this.doc.frontiersToVV(this.doc.frontiers());
     for (const [key, write] of this.pending) {
-      if (write.sent.some((s) => (vv.get(s.peer) ?? 0) >= s.through)) this.pending.delete(key);
+      if (write.sent.some((s) => (vv.get(s.peer) ?? 0) >= s.through)) {
+        this.pending.delete(key);
+        this.ghosts.delete(key);
+      }
       // Already-synced no-ops settle without an ack or a socket: a
       // re-staged write whose text AND order obligation the syncing doc
       // already holds produces no exportable op — if its send happened
       // while offline (no watermark recorded), the unsynced sweep would
       // otherwise fire on content that is fully synced. The comparison
       // is against the DOC, so a genuine offline change (doc lacks it)
-      // correctly stays pending until the reconnect resend.
-      else if (this.syncedInDoc(write)) this.pending.delete(key);
+      // correctly stays pending until the reconnect resend — UNLESS
+      // superseded bytes of this key are still un-acknowledged (:319 in
+      // the review): those may echo back later and overwrite, so the
+      // write waits until coverage proves them inert or the reconnect
+      // resend carries the current content under its own watermark.
+      else if (
+        this.ghostsSettled(key, (s) => (vv.get(s.peer) ?? 0) >= s.through) &&
+        this.syncedInDoc(write)
+      )
+        this.pending.delete(key);
     }
     if (refork) {
       this.staging = this.doc.fork();
       this.restageAll();
     }
     if (this.pending.size === 0) this.stopPendingSweep();
+  }
+
+  /**
+   * Are this key's supersession ghosts proven inert? Coverage by the
+   * doc's version vector means the echoed bytes landed — the doc's
+   * current content already absorbed them (or the reconnect resend made
+   * them moot under a fresh watermark, proven by their absence).
+   */
+  private ghostsSettled(key: string, covered: (s: { peer: PeerID; through: number }) => boolean): boolean {
+    const g = this.ghosts.get(key);
+    if (g === undefined || g.length === 0) return true;
+    if (g.every(covered)) {
+      this.ghosts.delete(key);
+      return true;
+    }
+    return false;
   }
 
   /** Does the SYNCING DOC already hold this write's full intent? */
@@ -412,6 +457,21 @@ export class SyncClient {
       return;
     }
     if (entry.tip === responseId) return;
+    // Never move a tip BACKWARD. Block ids are ULIDs minted at commit
+    // time and the turn slot serializes commits, so a later commit's id
+    // is lexicographically greater: a response that lands late (an old
+    // block read finishing after a newer turn's tip-move already applied)
+    // would otherwise rewind the session to its older response. The
+    // owed move counts as satisfied either way — the registration is
+    // consumed by the caller before this call. A tip outside ULID shape
+    // (a split onto an external/legacy id) accepts any real response.
+    if (
+      typeof entry.tip === "string" &&
+      /^[0-9A-Za-z]{26}$/.test(entry.tip) &&
+      responseId <= entry.tip
+    ) {
+      return;
+    }
     // Rewrite from the rendered (staged) text: unknown extra fields ride
     // along verbatim and a concurrent local rename is preserved.
     entry.tip = responseId;
@@ -523,6 +583,7 @@ export class SyncClient {
           // fork — discarding them is a plain re-fork, nothing in the
           // syncing doc needs compensating away.
           this.pending.clear();
+          this.ghosts.clear();
           this.staging = this.doc.fork();
           this.stopPendingSweep();
           this.handlers.onOpinionRejected(err.reason);

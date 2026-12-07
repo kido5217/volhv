@@ -50,6 +50,7 @@ type AbortSource = {
 type KeyEventLike = {
   key: string;
   target: unknown;
+  repeat?: boolean;
   preventDefault(): void;
 };
 
@@ -111,6 +112,16 @@ export function wireSpaceActivation(
     // Stop the browser's own keyup activation on the (possibly stale)
     // keydown node; we deliver the click ourselves on keyup.
     ev.preventDefault();
+    if (ev.repeat) {
+      // Auto-repeat re-issues keydown while Space is held. Suppression is
+      // above, but STATE IS NOT: a press already decided (owned, or
+      // canceled and cleared) must survive every repeat untouched.
+      // Re-recording here would re-take ownership of a press that a
+      // pointer round-trip just canceled, and re-clearing `cancelArmed`
+      // would un-arm a live cancellation — releasing Space would then
+      // click a control whose press the user aborted.
+      return;
+    }
     pressedKey = control.key;
     pressedNode = control.el;
     cancelArmed = false;

@@ -468,13 +468,22 @@ async fn run_peer(
                 Ok(WsMessage::Binary(bytes)) => match bytes.split_first() {
                     Some((tag, payload)) if *tag == TAG_UPDATE => {
                         let now = std::time::Instant::now();
-                        let refill =
-                            now.duration_since(last_refill).as_secs() * OPINION_REFILL_PER_SEC;
-                        if refill > 0 {
+                        let elapsed = now.duration_since(last_refill);
+                        let secs = elapsed.as_secs();
+                        if secs > 0 {
                             tokens = tokens
-                                .saturating_add(refill.min(u32::MAX as u64) as u32)
+                                .saturating_add(
+                                    (secs * OPINION_REFILL_PER_SEC).min(u32::MAX as u64) as u32,
+                                )
                                 .min(OPINION_BURST);
-                            last_refill = now;
+                            // Advance by the WHOLE seconds credited, not to
+                            // `now`: the sub-second remainder still owes its
+                            // refill. Resetting to `now` silently burns it —
+                            // a frame at t=1.09s credits 1s and discards
+                            // 90ms; by t=2.01s only 0.92s has counted and a
+                            // steady 10/s client could be severed inside
+                            // its own budget.
+                            last_refill += std::time::Duration::from_secs(secs);
                         }
                         if tokens == 0 {
                             OpinionAction::Sever {

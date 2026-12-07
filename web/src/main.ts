@@ -151,6 +151,8 @@ function blockCard(
   const split = document.createElement("button");
   split.type = "button";
   split.className = "split-btn";
+  // Identity across rebuilds for render()'s focus restore (see cardFocus).
+  split.dataset.focusKey = `split ${block.id}`;
   split.textContent = "Split here";
   split.addEventListener("click", () => {
     // D5: a split is an ordinary create — mint an id, author the entry
@@ -210,6 +212,11 @@ function failedCard(promptId: string): HTMLElement {
 function render(): void {
   const view = client.renderView();
   const badges = sessionBadges(view);
+  // Same identity discipline as renderTree: the card list is rebuilt in
+  // full on every stream tick, so a focused card control (Split-here)
+  // would drop to <body> mid-stream. Record before the swap, restore the
+  // same-identity control after it.
+  const cardFocus = focusKeyOf(document.activeElement);
   blocksEl.replaceChildren();
   // A failed card describes that prompt's dead turn: once the branch
   // continues below the prompt — any committed child, the retry's prompt
@@ -232,6 +239,10 @@ function render(): void {
     // hides, so a duplicate never renders regardless of the tie.
     const partial = client.turnText(id);
     if (partial !== undefined && !continued.has(id)) blocksEl.append(liveCard(partial));
+  }
+  if (cardFocus !== null) {
+    const next = blocksEl.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(cardFocus)}"]`);
+    next?.focus();
   }
   renderTree();
   renderTargetLabel();

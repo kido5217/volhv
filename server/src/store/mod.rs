@@ -273,6 +273,40 @@ impl BlockStore {
         Ok(out)
     }
 
+    /// The subset of `ids` that have rows — IDS ONLY, no payload, no
+    /// provenance decode. Existence checks (the opinion lane's tip rule)
+    /// must not load conversation bytes: this runs under the commits
+    /// guard, where every decoded payload row delays block commits and
+    /// WS joins behind a metadata-only edit.
+    pub async fn existing_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let mut out = std::collections::HashSet::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        const CHUNK: usize = 500;
+        for chunk in ids.chunks(CHUNK) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("SELECT id FROM block WHERE id IN (");
+            qb.push_values(chunk, |mut b, id| {
+                b.push_bind(id);
+            });
+            qb.push(")");
+            for id in qb
+                .build()
+                .fetch_all(&self.pool)
+                .await?
+                .iter()
+                .map(|r| r.try_get::<String, _>("id"))
+            {
+                out.insert(id?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Retrieve one block; an unknown id is `Ok(None)`, a store failure is
     /// `Err` — never a silent empty for the wrong reason.
     pub async fn get(&self, id: &str) -> Result<Option<Block>, StoreError> {

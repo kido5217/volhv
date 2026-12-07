@@ -45,6 +45,11 @@ function fakeSocket() {
     close() {
       this.closed = true;
       this.readyState = 3;
+      // Natives fire onclose after close() (unless the handler was
+      // nulled first — the stale-client path leans on exactly that).
+      // Without this, the client's close→null→re-arm sequence is
+      // unobservable here and reconnect behavior goes untested.
+      this.onclose?.();
     },
   };
   return ws;
@@ -487,5 +492,104 @@ describe("tip-move authored on response commit (D5)", () => {
     h.client.trackTipMove("P1", "GONE");
     await h.client.fetchBlock("R1");
     expect(h.client.pendingOpinions()).toEqual([]);
+  });
+});
+
+describe("review round-5 witnesses", () => {
+  const sessionText = (tip: string | null) =>
+    `{"project":"","title":"s","tip":${tip === null ? "null" : JSON.stringify(tip)}}`;
+  const RESPONSE_EARLY = "01RESPONSEEARLYAAAAAAAAAAA"; // 26 chars, E < L
+  const RESPONSE_LATE = "01RESPONSELATEAAAAAAAAAAAA";
+  const responseBlock = (id: string, parent: string): Block => ({
+    id,
+    parent,
+    kind: "response",
+    payload: { text: "x" },
+    created: 0,
+  });
+
+  test("A→B→A restage stays pending while B is un-acked (supersession ghost)", async () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    // A goes synced.
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo();
+    expect(h.pending()).toEqual([]);
+    // B leaves the client but is never acked…
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE));
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // …then the value is written back to A. The doc already holds A, so
+    // the syncedInDoc no-op settle WOULD drop the row — the ghost of the
+    // un-acked B send must keep it pending until B's ack lands.
+    h.client.stageOpinion("sessions", "S1", sessionText(null));
+    // An unrelated inbound frame fires the settle pass; the ghost holds.
+    const peer = new LoroDoc();
+    peer.import(h.server.export({ mode: "snapshot" }));
+    peer.getMovableList("sessions_order").push("S9");
+    h.deliverPeer(peer.export({ mode: "update" }));
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // The echo of the latest send carries B and A: it covers the ghost
+    // and the write's own watermark; the final content survives.
+    h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
+    h.server.import(h.updateFrames().at(-1)!);
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
+  test("A→B→A with B never sent settles immediately (nothing server-side)", () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo();
+    // Socket dies: B stages but never leaves the client (no watermark).
+    h.socket.readyState = 3;
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE));
+    h.client.stageOpinion("sessions", "S1", sessionText(null));
+    // doc holds A, server never saw B — the no-op settle is sound here.
+    expect(h.pending()).toEqual([]);
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
+  test("a late response block cannot move a session tip backward", () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S0", sessionText(null), { create: true });
+    h.echo();
+    // The LATER turn is authored and lands first: tip -> RESPONSE_LATE.
+    h.client.blocks.set(RESPONSE_LATE, responseBlock(RESPONSE_LATE, "P2"));
+    h.client.trackTipMove("P2", "S0");
+    expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(RESPONSE_LATE));
+    h.echo();
+    // A slow read delivers the EARLIER turn's response: it must not
+    // rewind the tip (ULID ids are chronological; the turn slot
+    // serializes commits, so a smaller id is never newer).
+    h.client.blocks.set(RESPONSE_EARLY, responseBlock(RESPONSE_EARLY, "P1"));
+    h.client.trackTipMove("P1", "S0");
+    expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(RESPONSE_LATE));
+    expect(h.pending()).toEqual([]);
+  });
+
+  test("version-mismatch close is final: no reconnect follows the close", () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    // The fake socket now fires onclose on close() (the native contract);
+    // the stale path nulls its handler before closing — the close must
+    // therefore schedule NO reconnect: no new hello ever goes out.
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_ERR, 1, ...t.encode("stale client")]).buffer,
+    });
+    expect(h.socket.closed).toBe(true);
+    const hellos = () =>
+      h.socket.sent.filter(
+        (f) => decodeFrame(f.slice().buffer as ArrayBuffer).tag === TAG_HELLO,
+      ).length;
+    const before = hellos();
+    vi.advanceTimersByTime(60_000);
+    expect(hellos()).toBe(before);
   });
 });

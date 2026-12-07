@@ -247,6 +247,96 @@ async fn mixed_frame_severs_whole() {
     assert!(drain_updates(&mut rx).is_empty());
 }
 
+/// A frame may not smuggle a wrong-KIND twin of a lane name past the
+/// observer: Loro roots are keyed by (name, ContainerType), so `projects`
+/// can hold a Map and a List at once. The observer records identities and
+/// checks every one — deduping by name alone would let the allowed kind
+/// mask the twin when its diff is processed first, persisting an off-kind
+/// root into the append-only log. Contract: ALWAYS a sever, either order.
+#[tokio::test]
+async fn same_name_wrong_kind_twin_severs() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    let rep = Rep::new();
+    let frame = rep.stage(|doc| {
+        doc.get_map("projects")
+            .insert(
+                "01PROJECTTWINAAAAAAAAAAAAA",
+                project_json("Twin", "/srv/work/p").as_str(),
+            )
+            .unwrap();
+        // Same root NAME, wrong container kind (Text is not Map).
+        doc.get_text("projects").insert(0, "x").unwrap();
+    });
+    let v = svc.apply_opinion_frame(&frame).await;
+    assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
+    assert!(
+        reason(&v).contains("wrong type") && reason(&v).contains("projects"),
+        "{}",
+        reason(&v)
+    );
+    // Whole-frame sever: neither half persists, nothing relays.
+    assert_eq!(update_rows(&store).await, 0);
+    assert!(drain_updates(&mut rx).is_empty());
+    assert!(deep_entry(&svc.doc(), "projects", "01PROJECTTWINAAAAAAAAAAAAA").is_none());
+}
+
+/// Entries die only by tombstone (D5): a frame that REMOVES a live map
+/// key is invisible to every surviving-entry check — it must be refused
+/// with code 4, or the removal would persist, free the project path
+/// claim with no way to restore it, and leave dangling order ids.
+#[tokio::test]
+async fn removing_a_live_entry_is_rejected_not_applied() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    let rep = Rep::new();
+    // A first frame creates the entry and lands (Applied).
+    let create = rep.stage(|doc| {
+        doc.get_map("sessions")
+            .insert("01SESSIONDELETEDAAAAAAA", session_body("Doomed").as_str())
+            .unwrap();
+    });
+    assert!(
+        matches!(
+            svc.apply_opinion_frame(&create).await,
+            OpinionVerdict::Applied
+        ),
+        "the create itself must land"
+    );
+    // Drain the create's own relay so the removal assertion below sees
+    // only frames from THIS frame onward.
+    drain_updates(&mut rx);
+    // The relay echo is in hand: fold it into the replica so the next
+    // frame forks from the acked state (the client's apply-on-ack shape).
+    let mut rep2 = Rep {
+        doc: LoroDoc::new(),
+    };
+    rep2.ack(&create);
+    let del = rep2.stage(|doc| {
+        doc.get_map("sessions")
+            .delete("01SESSIONDELETEDAAAAAAA")
+            .unwrap();
+    });
+    let v = svc.apply_opinion_frame(&del).await;
+    assert!(matches!(v, OpinionVerdict::Rejected(_)), "got {v:?}");
+    assert!(
+        reason(&v).contains("removed") && reason(&v).contains("deleted:true"),
+        "{}",
+        reason(&v)
+    );
+    // Rejected, not applied: the entry survives, only the create's row
+    // exists, nothing relayed the removal.
+    assert_eq!(
+        deep_entry(&svc.doc(), "sessions", "01SESSIONDELETEDAAAAAAA")
+            .map(|e| e["title"] == serde_json::json!("Doomed")),
+        Some(true)
+    );
+    assert_eq!(update_rows(&store).await, 1);
+    assert!(drain_updates(&mut rx).is_empty());
+}
+
 #[tokio::test]
 async fn garbage_frames_sever_and_their_bytes_never_persist() {
     let dir = TempDir::new().unwrap();
@@ -967,7 +1057,51 @@ mod ws {
         assert!(synced, "B never received its join catch-up frame");
 
         let rep = Rep { doc: a_doc };
-        for i in 0..120u32 {
+        // Burst capacity is asserted, not assumed: the first 20 frames —
+        // the whole bucket — must be ACCEPTED, each proven by its relay
+        // echo landing in A's replica. Without this, an early sever (a
+        // gate regression on the first valid frame) hides inside a flood
+        // that breaches "eventually" anyway, and the test cannot tell a
+        // 20-frame burst budget from a 1-frame one.
+        for i in 0..20u32 {
+            let id = format!("01SESSIONRATE{i:013}");
+            let frame = rep.stage({
+                let id = id.clone();
+                move |doc| {
+                    doc.get_map("sessions")
+                        .insert(id.as_str(), session_body("Rate").as_str())
+                        .unwrap();
+                }
+            });
+            let mut f = vec![TAG_UPDATE];
+            f.extend_from_slice(&frame);
+            a.send(Message::Binary(f.into())).await.expect("burst send");
+            let mut landed = false;
+            for _ in 0..64 {
+                match tokio::time::timeout(Duration::from_secs(5), a.next()).await {
+                    Ok(Some(Ok(Message::Binary(g)))) => match g.first() {
+                        Some(&TAG_ERR) => {
+                            let code = g.get(1).copied().unwrap_or(0);
+                            let reason = String::from_utf8_lossy(&g[2..]).to_string();
+                            panic!("burst frame {i} rejected with code {code}: {reason}");
+                        }
+                        Some(&TAG_UPDATE) => {
+                            rep.doc.import(&g[1..]).unwrap();
+                            if rep.doc.get_map("sessions").get(id.as_str()).is_some() {
+                                landed = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    },
+                    other => panic!("burst frame {i}: connection died: {other:?}"),
+                }
+            }
+            assert!(landed, "burst frame {i} never echoed into A's replica");
+        }
+        // The bucket is empty at frame 20; the immediate continuation
+        // breaches before any 10/s refill can pay for a frame.
+        for i in 20..120u32 {
             let id = format!("01SESSIONRATE{i:013}");
             let frame = rep.stage(move |doc| {
                 doc.get_map("sessions")

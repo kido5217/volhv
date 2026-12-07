@@ -509,6 +509,18 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
                         ));
                         continue;
                     }
+                    // Bytes the project-path grammar forbids can never
+                    // match: `split_path` rejects any project path
+                    // containing `\` (Windows separator ambiguity) or NUL,
+                    // so a root holding either is inert — startup succeeds
+                    // yet no project can ever claim it. Fail at startup,
+                    // naming the index (never echoing the value).
+                    if s.contains('\\') || s.contains('\0') {
+                        violations.push(format!(
+                            "{display}: projects.roots[{i}]: must not contain `\\` or NUL bytes"
+                        ));
+                        continue;
+                    }
                     let norm: PathBuf = p.components().collect();
                     if let Some(j) = claimed.get(&norm) {
                         violations.push(format!(

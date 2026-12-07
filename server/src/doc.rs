@@ -383,6 +383,38 @@ impl DocService {
                     .into(),
             );
         }
+        // Zero diffs with applied ops is off-lane by construction (D2: the
+        // lane's ONLY traffic is visible writes to the four containers).
+        // A benign resend applies NOTHING (zero applied ops, handled in the
+        // guard), an equal-value write records NOTHING (client-side true
+        // no-op — probed on the pinned binding), so ops that record without
+        // a visible diff are crafted: deletes of nonexistent keys, ops
+        // materializing a root while changing no value. The event channel
+        // cannot see their targets (no root diffs ⇒ no identities; op-level
+        // targets are `pub(crate)` inside loro-internal), so nothing such
+        // frame could persist is worth admitting: sever.
+        if observed.touched.is_empty()
+            && observed.changed.is_empty()
+            && !detail.status.success.is_empty()
+        {
+            return OpinionVerdict::Sever(
+                "update records operations with no visible container change".into(),
+            );
+        }
+        // Deep-value-changed roots must carry lane names — this is the
+        // channel that sees what the diff channel cannot: deletions emit
+        // no diff at all, and a materialized empty root changes the root
+        // inventory without touching a value.
+        for name in &observed.changed {
+            if !matches!(
+                name.as_str(),
+                "projects" | "sessions" | "projects_order" | "sessions_order"
+            ) {
+                return OpinionVerdict::Sever(format!(
+                    "update changes non-opinion container `{name}`"
+                ));
+            }
+        }
         for (name, kind) in &observed.touched {
             // Names AND kinds re-checked from the import's own container
             // identities (D3): unmapped names are protocol violations
@@ -491,6 +523,24 @@ impl DocService {
                 "update touches a nested container; the opinion lane addresses root containers only"
                     .into(),
             ));
+        }
+        // Same zero-diff rule as the prefilter, re-observed under the
+        // guard against current live state (a frame stale against live
+        // here fails exactly as it would outside).
+        if observed.touched.is_empty() && observed.changed.is_empty() && !zero_apply {
+            return Err(DocOpinionError::Sever(
+                "update records operations with no visible container change".into(),
+            ));
+        }
+        for name in &observed.changed {
+            if !matches!(
+                name.as_str(),
+                "projects" | "sessions" | "projects_order" | "sessions_order"
+            ) {
+                return Err(DocOpinionError::Sever(format!(
+                    "update changes non-opinion container `{name}`"
+                )));
+            }
         }
         for (name, kind) in &observed.touched {
             let want = match name.as_str() {
@@ -1006,6 +1056,14 @@ pub(crate) struct ForkObservation {
     pub detail: loro::ImportBatchDetail,
     pub touched: Vec<(String, loro::ContainerType)>,
     pub nested: bool,
+    /// Root NAMES whose deep value the import changed — including roots a
+    /// DIFF never reported: deletions emit no diff, and a materialized
+    /// empty root changes the root inventory without changing any value.
+    /// The diff channel cannot report either (no diff ⇒ no identity), and
+    /// op-level targets are pub(crate) inside loro-internal — the deep
+    /// value is the facade's only complete change channel. A name outside
+    /// the four lane names here is off-lane regardless of kind.
+    pub changed: Vec<String>,
 }
 
 /// Import `bytes` into `fork` while observing root-container touches on the
@@ -1042,8 +1100,20 @@ pub(crate) fn import_observing_roots(
                     name,
                     container_type,
                 } => {
+                    // Dedup on the FULL identity (name, kind): Loro keys
+                    // roots by (name, ContainerType), so one frame can
+                    // legitimately touch `x` as a Map and `x` as a List.
+                    // Name-only dedup would drop the second identity when
+                    // the allowed kind arrives first — and the gate's
+                    // checks iterate the list, so the dropped wrong-kind
+                    // identity would never be seen. The typed accessor
+                    // cannot backstop this: it resolves the REQUESTED kind
+                    // even when a different kind shares the name.
                     let name = name.to_string();
-                    if !names.iter().any(|(n, _)| *n == name) {
+                    if !names
+                        .iter()
+                        .any(|(n, k)| *n == name && *k == *container_type)
+                    {
                         names.push((name, *container_type));
                     }
                 }
@@ -1057,13 +1127,47 @@ pub(crate) fn import_observing_roots(
             }
         }
     }));
+    // Root inventory before and after: `get_deep_value` enumerates the
+    // doc's registered root containers (state.rs: keys are root NAMES,
+    // empty roots included — the config that hides them is off). Cheap
+    // here because the lane doc holds only the opinion roots plus the
+    // server's own placement roots; the delta (not the full set) is what
+    // the gate judges, so pre-existing roots of any name pass untouched.
+    let before = root_values(fork);
     let detail = fork.import_batch_detailed(&[bytes.to_vec()]);
     sub.unsubscribe();
+    let after = root_values(fork);
+    let mut changed: Vec<String> = before
+        .iter()
+        .filter(|(n, v)| after.iter().find(|(m, _)| m == n).map(|(_, w)| w) != Some(v))
+        .map(|(n, _)| n.clone())
+        .collect();
+    for (n, _) in &after {
+        if !before.iter().any(|(m, _)| m == n) {
+            changed.push(n.clone());
+        }
+    }
+    changed.sort();
     Ok(ForkObservation {
         detail: detail?,
         touched: std::mem::take(&mut *touched.lock().unwrap()),
         nested: std::mem::take(&mut *nested.lock().unwrap()),
+        changed,
     })
+}
+
+/// Every materialized root as (name, deep value), sorted by name. Empty
+/// roots count (the config that hides them is off), so materialization
+/// without any value op still shows as an inventory change.
+fn root_values(doc: &LoroDoc) -> Vec<(String, loro::LoroValue)> {
+    match doc.get_deep_value() {
+        loro::LoroValue::Map(m) => {
+            let mut roots: Vec<(String, loro::LoroValue)> = m.unwrap().into_iter().collect();
+            roots.sort_by(|a, b| a.0.cmp(&b.0));
+            roots
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The state-dependent schema pass (D3): runs inside the commits guard,
@@ -1107,6 +1211,28 @@ async fn schema_pass(
     let proj_sessions = projected.get_map("sessions");
     let proj_projects_order = projected.get_movable_list("projects_order");
     let proj_sessions_order = projected.get_movable_list("sessions_order");
+    // NO HARD DELETIONS (D5): the only legal deletion is the `deleted:true`
+    // tombstone, which KEEPS the key live. A frame that removes a live key
+    // from a map is invisible to every remaining-entry check below (it
+    // inspects what survived, never the gap), yet the removal would persist
+    // and relay: every replica loses the entry, the freed path claim cannot
+    // be restored by a later tombstone rewrite, and the order lists keep a
+    // dangling id. Dangling ids are tolerated for RACES — that tolerance
+    // must not become a hole through which a frame deletes. A key that was
+    // never live (the frame creates nothing and removes nothing, or the
+    // tombstone churn left a hole) is untouched by this check.
+    for (map_name, live_map, proj_map) in [
+        ("projects", &live.get_map("projects"), &proj_projects),
+        ("sessions", &live.get_map("sessions"), &proj_sessions),
+    ] {
+        for id in live_map.keys() {
+            if proj_map.get(id.as_ref()).is_none() {
+                return Err(SchemaFault::Reject(format!(
+                    "{map_name} entry `{id}` was removed; entries are deleted only by setting `deleted:true`"
+                )));
+            }
+        }
+    }
     // Bounds first (D3): every container under the lane is bounded before
     // anything parses it — entry counts, order lengths, entry VALUES
     // (D2: map values are plain values; a container-valued entry is
@@ -1238,11 +1364,48 @@ async fn schema_pass(
     }
 
     // Session tips: null-or-existing-block (D3), the lane's one
-    // content-touching check. Entry JSON shape ran above; here only the
-    // tip ids are gathered for a batched store read. Pre-existing tips
-    // were verified at their own write time and block rows are immortal,
-    // but rechecking every tip in projection is cheap (entry-count
-    // bounded, one round-trip) and keeps the check pure.
+    // content-touching check. Only NEW or CHANGED non-null tips are
+    // gathered: a tip that already stood on the live entry for the same
+    // session was verified at its own write time, and block rows are
+    // immortal (#300: no DELETE path exists), so it cannot have gone
+    // missing — while the rename of ANY session would otherwise pay a
+    // full tip sweep of the entire map under the commits guard. The read
+    // itself is ids-only (no payload decode): the guard must not queue
+    // conversation bytes behind a metadata edit.
+    let mut tip_ids: Vec<String> = Vec::new();
+    for id in proj_sessions.keys() {
+        let Some(loro::ValueOrContainer::Value(LoroValue::String(text))) =
+            proj_sessions.get(id.as_ref())
+        else {
+            continue; // shape errors raised by validate_entry_json above
+        };
+        let Ok(body) = serde_json::from_str::<serde_json::Value>(text.as_str()) else {
+            continue; // ditto
+        };
+        let Some(serde_json::Value::String(new_tip)) = body.get("tip") else {
+            continue; // null/absent tip: nothing to check
+        };
+        let prev_tip: Option<String> = match live
+            .get_map("sessions")
+            .get(id.as_ref())
+            .and_then(|v| match v {
+                loro::ValueOrContainer::Value(LoroValue::String(t)) => {
+                    serde_json::from_str::<serde_json::Value>(t.as_str()).ok()
+                }
+                _ => None,
+            })
+            .and_then(|p| p.get("tip").cloned())
+        {
+            Some(serde_json::Value::String(s)) => Some(s),
+            _ => None,
+        };
+        if prev_tip.as_deref() == Some(new_tip.as_str()) {
+            continue; // unchanged: verified at its own write, immortal row
+        }
+        if !tip_ids.iter().any(|b| b == new_tip) {
+            tip_ids.push(new_tip.clone());
+        }
+    }
     let mut tip_ids: Vec<String> = Vec::new();
     for id in proj_sessions.keys() {
         let Some(loro::ValueOrContainer::Value(LoroValue::String(text))) =
@@ -1269,25 +1432,18 @@ async fn schema_pass(
     // reconnect), not a code-4 that would DISCARD valid work over a
     // transient error. Code 4 stays reserved for verdicts the pass
     // REACHED with a successful read (the missing tip below).
-    let live_tips = store.get_many(&tip_ids).await.map_err(|e| {
+    // `tip_ids` holds EXACTLY the new-or-changed tips (deduplicated), so
+    // the verdict iterates the set it fetched — unchanged tips were
+    // verified at their own write and never enter either collection.
+    let existing_tips = store.existing_ids(&tip_ids).await.map_err(|e| {
         SchemaFault::StoreFault(format!(
             "could not check session tips against the block store: {e}"
         ))
     })?;
-    for id in proj_sessions.keys() {
-        let Some(loro::ValueOrContainer::Value(LoroValue::String(text))) =
-            proj_sessions.get(id.as_ref())
-        else {
-            continue;
-        };
-        let Ok(body) = serde_json::from_str::<serde_json::Value>(text.as_str()) else {
-            continue;
-        };
-        if let Some(serde_json::Value::String(block_id)) = body.get("tip")
-            && !live_tips.contains_key(block_id.as_str())
-        {
+    for tip in &tip_ids {
+        if !existing_tips.contains(tip.as_str()) {
             return Err(SchemaFault::Reject(format!(
-                "session entry `{id}`: tip `{block_id}` is not a committed block"
+                "session tip `{tip}` is not a committed block"
             )));
         }
     }
