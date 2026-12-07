@@ -329,11 +329,20 @@ async fn net_zero_off_lane_ops_still_sever() {
         probe_roots.iter().any(|r| r == "viewport"),
         "the frame bytes must carry the viewport ops: {probe_roots:?}"
     );
+    let frontiers_before = svc.doc().state_frontiers();
     let v = svc.apply_opinion_frame(&frame).await;
     assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
     assert!(reason(&v).contains("viewport"), "{}", reason(&v));
     // Whole-frame sever: nothing persisted, nothing relayed, the
     // smuggled opinion half absent exactly like the visible twin case.
+    // Atomicity under a partial-apply regression: applying only the
+    // viewport pair would move the doc's frontiers even though the map
+    // VALUE nets back to its start — frontiers see ops the value folds.
+    assert_eq!(
+        svc.doc().state_frontiers(),
+        frontiers_before,
+        "a severed frame advanced the live doc"
+    );
     assert_eq!(update_rows(&store).await, 0);
     assert!(drain_updates(&mut rx).is_empty());
     assert!(deep_entry(&svc.doc(), "sessions", "01SESSIONSMUGGLEAAAAAAAAA").is_none());
@@ -414,17 +423,116 @@ async fn net_zero_on_existing_offlane_root_severs() {
         folded,
         "frame must carry both net-zero ops on parents (root present, key folded): {parents_val:?}",
     );
+    let frontiers_before = svc.doc().state_frontiers();
     let v = svc.apply_opinion_frame(&frame).await;
     assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
     assert!(reason(&v).contains("parents"), "{}", reason(&v));
     // Whole-frame sever (D2): nothing persisted, nothing relayed, and
     // the placement roots stay byte-equal to the seed — the smuggled
-    // key exists nowhere, the lane half landed nowhere.
+    // key exists nowhere, the lane half landed nowhere. The frontiers
+    // assertion catches a partial-apply regression that leaves the map
+    // value restored but advanced the doc with extra live ops.
     assert_eq!(deep_root(&svc.doc(), "parents"), parents_before);
     assert_eq!(deep_root(&svc.doc(), "order"), order_before);
+    assert_eq!(
+        svc.doc().state_frontiers(),
+        frontiers_before,
+        "a severed frame advanced the live doc"
+    );
     assert_eq!(update_rows(&store).await, 0);
     assert!(drain_updates(&mut rx).is_empty(), "nothing relayed");
     assert!(deep_entry(&svc.doc(), "sessions", "01SESSIONEXISTINGAAAAAAAA").is_none());
+}
+
+/// Spec: "a fully-applied update confined to the opinion containers shall
+/// proceed to schema validation". A concurrent rename that LOSES the map
+/// merge is fully applied — its op records, emits no diff, and changes no
+/// value, because both clients renamed the same session to the same title
+/// from the same base and the winner landed first. The retired zero-diff
+/// sever closed the author's connection for ordinary collaboration — and
+/// dropping the frame would have pended the author's NEXT frame on ops
+/// the server never stored. The loser must land: Applied, persisted,
+/// relayed, connection open.
+#[tokio::test]
+async fn concurrent_rename_loser_applies_persists_and_relays() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    // Seed the entry on the server, then hand both clients the acked base.
+    let seed_rep = Rep::new();
+    let seed = seed_rep.stage(insert_session(
+        "01SESSIONRACEAAAAAAAAAAAA",
+        &session_body("start"),
+    ));
+    assert!(matches!(
+        svc.apply_opinion_frame(&seed).await,
+        OpinionVerdict::Applied
+    ));
+    let mut winner = Rep::new();
+    winner.ack(&seed);
+    let mut loser = Rep::new();
+    loser.ack(&seed);
+    // The winner's rename reaches the server first.
+    let wframe = winner.stage(|doc| {
+        doc.get_map("sessions")
+            .insert(
+                "01SESSIONRACEAAAAAAAAAAAA",
+                session_body("renamed").as_str(),
+            )
+            .unwrap();
+    });
+    assert!(matches!(
+        svc.apply_opinion_frame(&wframe).await,
+        OpinionVerdict::Applied
+    ));
+    // The loser stages from its PRE-winner base and sends the SAME new
+    // title: after merge its op is applied yet visibly inert — the value
+    // the doc holds already equals what it wrote. The loser's replica
+    // has NOT folded the winner's echo: the real race shape.
+    let lframe = loser.stage(|doc| {
+        doc.get_map("sessions")
+            .insert(
+                "01SESSIONRACEAAAAAAAAAAAA",
+                session_body("renamed").as_str(),
+            )
+            .unwrap();
+    });
+    drain_updates(&mut rx);
+    let frontiers_before = svc.doc().state_frontiers();
+    let v = svc.apply_opinion_frame(&lframe).await;
+    assert!(matches!(v, OpinionVerdict::Applied), "got {v:?}");
+    // The loser's ops really moved the doc (not inertly dropped — its
+    // peer counters are new), the visible title is the merged value,
+    // all three frames are in the append-only log, and the loser's bytes
+    // relayed to peers.
+    assert_ne!(svc.doc().state_frontiers(), frontiers_before);
+    assert_eq!(
+        deep_entry(&svc.doc(), "sessions", "01SESSIONRACEAAAAAAAAAAAA")
+            .and_then(|e| e["title"].as_str().map(str::to_string)),
+        Some("renamed".into())
+    );
+    assert_eq!(update_rows(&store).await, 3);
+    assert!(
+        !drain_updates(&mut rx).is_empty(),
+        "the loser's frame must relay"
+    );
+    // Causal health: the loser's NEXT frame imports without pending —
+    // proof its absorbed ops were stored, not dropped.
+    let next = loser.stage(|doc| {
+        doc.get_map("sessions")
+            .insert(
+                "01SESSIONRACEAAAAAAAAAAAA",
+                session_body("renamed-again").as_str(),
+            )
+            .unwrap();
+    });
+    assert!(
+        matches!(
+            svc.apply_opinion_frame(&next).await,
+            OpinionVerdict::Applied
+        ),
+        "a frame depending on the absorbed ops must not pend"
+    );
 }
 
 /// Entries die only by tombstone (D5): a frame that REMOVES a live map
@@ -1221,6 +1329,12 @@ mod ws {
         let mut err_code: i32 = -1;
         let mut err_reason = String::new();
         let mut saw_close = false;
+        // Self-starvation detector: if OUR send stalls, this process is
+        // the stalled peer the server's jam arm legally treats as dead
+        // (close may precede the queued err). Only a never-stalled run
+        // may demand err-before-close; under starvation that demand is
+        // unsatisfiable by the test's own behavior, not by a regression.
+        let mut self_stalled = false;
         // Consume frames until a single-poll read finds the queue empty
         // (keeps A's receive buffer draining so the server's writer never jams
         // — its jam arm could otherwise close before the err frame
@@ -1279,8 +1393,18 @@ mod ws {
             f.extend_from_slice(&frame);
             // Post-sever writes may already fail at send time; the
             // proof lives in what was read back, not how many sent.
-            if a.send(Message::Binary(f.into())).await.is_err() {
-                break;
+            // A SEND TIMEOUT means WE stalled — the process itself is
+            // the peer the jam arm may close without err (see final
+            // asserts); a send-time FAIL is a normal post-sever race.
+            match tokio::time::timeout(Duration::from_secs(10), a.send(Message::Binary(f.into())))
+                .await
+            {
+                Err(_elapsed) => {
+                    self_stalled = true;
+                    break;
+                }
+                Ok(Err(_)) => break,
+                Ok(Ok(())) => {}
             }
             ids.push(id);
         }
@@ -1319,7 +1443,18 @@ mod ws {
         //   contract is proven without a scheduler in sync.rs's rate
         //   unit tests.
         assert!(saw_close, "the abuser's connection was never severed");
-        if err_code != -1 {
+        // Controlled-case demand (round-8): a run whose own writes never
+        // stalled keeps A writable end to end, so the jam arm never
+        // fires and err-before-close IS guaranteed by the server's
+        // single-writer ordering — require it. Only the self-stalled
+        // (starvation) regime may land close-without-err.
+        if self_stalled {
+            eprintln!("rate socket test: our own send stalled; err delivery not demanded");
+        } else {
+            assert_ne!(
+                err_code, -1,
+                "a writable-peer run must receive the code-2 rate err before close"
+            );
             assert_eq!(err_code, 2, "rate sever carried code {err_code}");
             assert!(
                 err_reason.contains("rate"),
@@ -1341,20 +1476,30 @@ mod ws {
         b.send(Message::Binary(f.into())).await.unwrap();
         // The ack is frontier coverage (B's join catch-up carries the
         // 20 accepted flood entries — presence of the key proves nothing).
+        // Deadline, not a frame count: A's accepted flood echoes can
+        // queue ahead of B's own echo, and a fixed 32-read budget would
+        // quit on a legitimately BACKLOGED-but-healthy socket (the
+        // import on the 33rd read then goes unjudged). Coverage is
+        // re-checked after every import; the wait is bounded by the
+        // deadline, not by an allowed backlog.
         let mut acked = false;
-        for _ in 0..32 {
+        let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
             let have = rep.doc.state_frontiers();
             if want.iter().all(|w| have.iter().any(|h| &h == w)) {
                 acked = true;
                 break;
             }
-            let Ok(Some(Ok(Message::Binary(b)))) =
-                tokio::time::timeout(Duration::from_secs(10), b.next()).await
+            let budget = ack_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if budget.is_zero() {
+                break;
+            }
+            let Ok(Some(Ok(Message::Binary(bb)))) = tokio::time::timeout(budget, b.next()).await
             else {
                 break;
             };
-            if b.first() == Some(&TAG_UPDATE) {
-                rep.doc.import(&b[1..]).unwrap();
+            if bb.first() == Some(&TAG_UPDATE) {
+                rep.doc.import(&bb[1..]).unwrap();
             }
         }
         assert!(acked, "the clean peer's write never acked");

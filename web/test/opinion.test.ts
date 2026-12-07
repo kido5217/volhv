@@ -164,6 +164,10 @@ function placeBlocks(h: Harness, ...ids: string[]): void {
 }
 
 const SESSION_TEXT = '{"project":"P1","title":"chat","tip":null}';
+const sessionText = (tip: string | null) =>
+  `{"project":"","title":"s","tip":${tip === null ? "null" : JSON.stringify(tip)}}`;
+const RESPONSE_EARLY = "01RESPONSEEARLYAAAAAAAAAAA"; // 26 chars, E < L
+const RESPONSE_LATE = "01RESPONSELATEAAAAAAAAAAAA";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -320,10 +324,22 @@ describe("the relay echo is the commit ack", () => {
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(SESSION_TEXT);
     expect(h.client.renderView().getMap("projects").get("PP")).toBeDefined();
     // Our echo still lands fine afterwards: the re-export starts from the
-    // doc's newer state, so the frame carries only our ops.
+    // doc's newer state, so the frame carries only our ops. The re-fork
+    // above re-staged with the push gated (the first send is still
+    // in flight), so the auto-resend frame carries the ENTRY only — its
+    // coverage settles the text but cannot ack the placement obligation.
+    // The doc-held text plus a still-pending row is the honest state
+    // until a frame carrying the order position is covered.
+    h.echo();
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(SESSION_TEXT);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Settle re-staged the now-legal push as a correction; its ack, plus
+    // position in the doc, clears the row with exactly one placement.
     h.echo();
     expect(h.pending()).toEqual([]);
-    expect(h.client.doc.getMap("sessions").get("S1")).toBe(SESSION_TEXT);
+    expect(
+      h.client.doc.getMovableList<string>("sessions_order").toArray().map(String),
+    ).toEqual(["S1"]);
   });
 });
 
@@ -493,6 +509,9 @@ describe("tip-move authored on response commit (D5)", () => {
     h.socket.onmessage!({
       data: Uint8Array.from([TAG_ERR, ERR_TURN_FAILURE, ...t.encode("P1")]).buffer,
     });
+    // R1 is PLACED and readable: only the failure handling — never a
+    // missing placement — can be what keeps the tip from moving.
+    placeBlocks(h, "R1");
     await h.client.fetchBlock("R1"); // response-shaped block under P1
     expect(h.client.pendingOpinions()).toEqual([]);
     expect(JSON.parse(String(h.client.doc.getMap("sessions").get("S9"))).tip).toBeNull();
@@ -507,6 +526,7 @@ describe("tip-move authored on response commit (D5)", () => {
       data: Uint8Array.from([TAG_ERR, ERR_TURN_FAILURE, ...t.encode("P1")]).buffer,
     });
     h.client.trackTipMove("P1", "S9");
+    placeBlocks(h, "R1"); // move-capable: the dead-turn guards are the only blocker
     await h.client.fetchBlock("R1");
     expect(h.client.pendingOpinions()).toEqual([]);
     expect(JSON.parse(String(h.client.doc.getMap("sessions").get("S9"))).tip).toBeNull();
@@ -530,10 +550,6 @@ describe("tip-move authored on response commit (D5)", () => {
 });
 
 describe("review round-5 witnesses", () => {
-  const sessionText = (tip: string | null) =>
-    `{"project":"","title":"s","tip":${tip === null ? "null" : JSON.stringify(tip)}}`;
-  const RESPONSE_EARLY = "01RESPONSEEARLYAAAAAAAAAAA"; // 26 chars, E < L
-  const RESPONSE_LATE = "01RESPONSELATEAAAAAAAAAAAA";
   const responseBlock = (id: string, parent: string, created = 0): Block => ({
     id,
     parent,
@@ -815,5 +831,218 @@ describe("review round-5 witnesses", () => {
     vi.advanceTimersByTime(60_000);
     expect(hellos()).toBe(before);
     expect(h.factories.n).toBe(1); // no new socket was ever constructed
+  });
+});
+
+describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, tip-move rebase", () => {
+  test("an unrelated frame's watermark cannot ack a row it did not carry", () => {
+    // C6 (per-row stamping): a send stamps ONLY rows whose own ops sit
+    // above the export floor. S1's rewrite is ghost-gated while its
+    // content already sits in the doc (restage = no-op); the later Q
+    // frame carries only Q, and Q's echo must not clear S1's row or
+    // touch its send evidence.
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // create acked
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B sent, un-acked
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // rewrite A: B becomes a ghost
+    // A peer delivers the same final text through the doc plane: the
+    // doc now MATCHES the staged content, but the in-flight ghost of B
+    // keeps the row undecided (a B echo landing could still overwrite).
+    const peer = new LoroDoc();
+    peer.import(h.server.export({ mode: "snapshot" }));
+    peer.getMap("sessions").set("S1", sessionText(null));
+    peer.commit();
+    h.deliverPeer(peer.export({ mode: "update" })); // reforks staging
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    const evidenceBefore = h.client.pendingOpinions()[0].sent.length;
+    // An unrelated create Q goes out over the SAME staging fork.
+    h.client.stageOpinion("sessions", "S2", sessionText(null), { create: true });
+    const frames = h.updateFrames();
+    const qFrame = frames[frames.length - 1];
+    h.server.import(qFrame);
+    h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...qFrame]).buffer });
+    // Q settled; S1 keeps BOTH its pending marker and its exact evidence
+    // — batch-stamping would have appended Q's watermark here.
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.client.pendingOpinions()[0].sent.length).toBe(evidenceBefore);
+  });
+
+  test("a create's order id is not re-pushed while its first send is in flight", () => {
+    // C7: the re-fork replay must not re-issue an un-acked create's
+    // order push — the server counts every position against the 10k
+    // length cap even though the inspector hides duplicates. The push
+    // returns once the send is proven dead.
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo();
+    h.client.stageOpinion("sessions", "S2", sessionText(null), { create: true }); // un-acked
+    const orderS2 = () =>
+      h.client
+        .renderView()
+        .getMovableList<string>("sessions_order")
+        .toArray()
+        .map(String)
+        .filter((x) => x === "S2").length;
+    expect(orderS2()).toBe(1);
+    const peer = new LoroDoc();
+    peer.import(h.server.export({ mode: "snapshot" }));
+    peer.getMap("sessions").set("S9", sessionText(null));
+    peer.commit();
+    h.deliverPeer(peer.export({ mode: "update" })); // unrelated ack -> refork + replay
+    // NO duplicate position: the gated replay holds the push until the
+    // send's fate is known (the optimistic ENTRY stays visible; its row
+    // carries a pending marker in the meantime).
+    expect(orderS2()).toBe(0);
+    expect(h.client.renderView().getMap("sessions").get("S2")).toBe(sessionText(null));
+    // Send DIES: reconnect, catch-up without S2 — the push is re-issued
+    // and the correction auto-sends (content-correct self-heal).
+    const framesBefore = h.updateFrames().length;
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2
+    h.socket.openSocket();
+    const server = new LoroDoc();
+    server.getMap("sessions").set("S1", sessionText(null));
+    server.getMovableList("sessions_order").push("S1");
+    server.commit();
+    h.deliverPeer(server.export({ mode: "update" }));
+    // The gen-2 resend (full pair from the pre-refork fork) is in
+    // flight again: the restage holds the push, so only the ENTRY half
+    // auto-resends. Coverage of an entry-only frame must NOT ack the
+    // row while the order obligation is unfilled.
+    expect(orderS2()).toBe(0);
+    expect(h.pending()).toEqual([{ key: "sessions:S2", state: "pending" }]);
+    expect(h.updateFrames().length).toBeGreaterThan(framesBefore);
+    h.echo(); // the entry-only frame is covered: row STILL owed (no position yet)
+    expect(h.pending()).toEqual([{ key: "sessions:S2", state: "pending" }]);
+    h.echo(); // the push correction (auto-restaged, now legal) lands
+    expect(h.pending()).toEqual([]);
+    expect(
+      h.client
+        .renderView()
+        .getMovableList<string>("sessions_order")
+        .toArray()
+        .map(String)
+        .filter((x) => x === "S2").length,
+    ).toBe(1);
+  });
+
+  test("an old-generation ghost is undecided until this generation's catch-up lands", () => {
+    // C8: the server ACCEPTED B and died before the echo. After the
+    // rewrite + reconnect, "stale generation" proves nothing until the
+    // new join's catch-up has imported — B is still on its way, and a
+    // pre-catch-up settle against the old doc would drop the correction.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // base acked
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B
+    const frames = h.updateFrames();
+    const bFrame = frames[frames.length - 1];
+    h.server.import(bFrame); // the server ACCEPTED B...
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // rewrite A (sent, un-acked)
+    h.socket.close(); // ...died mid-echo
+    vi.advanceTimersByTime(500); // gen 2
+    h.socket.openSocket();
+    // A Retry in the hello window (pre-catch-up): the row must NOT
+    // settle-on-content against the stale doc.
+    h.client.retryOpinions();
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Catch-up delivers B: the rewrite stays pending AND auto-reissues.
+    const framesMid = h.updateFrames().length;
+    h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...bFrame]).buffer });
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.updateFrames().length).toBeGreaterThan(framesMid);
+    // The correction's ack lands: the doc ends at the user's A.
+    const after = h.updateFrames();
+    const correction = after[after.length - 1];
+    h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...correction]).buffer });
+    expect(h.pending()).toEqual([]);
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
+  test("a deferred tip-move cannot overwrite a newer tip arriving in the same catch-up", async () => {
+    // C10: one frame places the tracked response R1, places a LATER
+    // response N1, and sets the session tip to N1. Deciding the deferred
+    // move BEFORE rebasing staging reads the PRE-import entry (tip null)
+    // — the "unplaced tip" rule would then stage R1 over N1. Rebase
+    // first: the current entry's tip N1 (position 2) succeeds R1
+    // (position 1): the move is refused, nothing stages.
+    const h = harness({
+      P1: { id: "P1", parent: null, kind: "prompt", payload: { text: "q" }, created: 1 },
+      R1: { id: "R1", parent: "P1", kind: "response", payload: { text: "a" }, created: 2 },
+    });
+    h.client.start();
+    h.socket.openSocket();
+    const seeded = new LoroDoc();
+    seeded.getMap("sessions").set("S9", '{"project":"","title":"chat","tip":null}');
+    seeded.getMovableList("sessions_order").push("S9");
+    seeded.commit();
+    h.deliverPeer(seeded.export({ mode: "update" }));
+    placeBlocks(h, "P1"); // only the prompt on the trunk: R1 stays unplaced
+    h.client.trackTipMove("P1", "S9"); // R1 unplaced: deferred
+    h.client.blocks.set("R1", {
+      id: "R1",
+      parent: "P1",
+      kind: "response",
+      payload: { text: "a" },
+      created: 2,
+    });
+    const peer = new LoroDoc();
+    peer.import(h.server.export({ mode: "snapshot" }));
+    const ml = peer.getMovableList<string>("order");
+    ml.push("R1");
+    ml.push("N1"); // later commit than R1
+    peer.getMap("sessions").set("S9", '{"project":"","title":"chat","tip":"N1"}');
+    peer.commit();
+    h.deliverPeer(peer.export({ mode: "update" }));
+    expect(h.pending()).toEqual([]);
+    expect(JSON.parse(String(h.client.doc.getMap("sessions").get("S9"))).tip).toBe("N1");
+  });
+
+  test("a newer server-side write legitimately outranks the client's older acked edit", () => {
+    // C11 posture witness: once A is ACKED the client holds no claim to
+    // re-assert it — a B committed after that ack is the later word, and
+    // no correction resurrects A on catch-up. (A B accepted BEFORE its
+    // echo is indistinguishable and is handled by the pending-row path;
+    // the lane cannot read server commit-vs-echo ordering and does not
+    // pretend to.)
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // A acked, row settled
+    const framesBefore = h.updateFrames().length;
+    const peer = new LoroDoc();
+    peer.import(h.server.export({ mode: "snapshot" }));
+    peer.getMap("sessions").set("S1", sessionText(RESPONSE_LATE));
+    peer.commit();
+    h.deliverPeer(peer.export({ mode: "update" }));
+    expect(h.pending()).toEqual([]); // nothing owed
+    expect(h.updateFrames().length).toBe(framesBefore); // and nothing sent
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+    // The reconnect legs stay silent too — before catch-up nothing is
+    // pending to resend, and the settled row is not resurrected. (An
+    // acked write's obligation is PAID: re-asserting A against a newer
+    // remote write would be resurrection, not correction. A B accepted
+    // BEFORE its echo is the pending-row path — see the catch-up-gated
+    // ghost witness — where the row genuinely stays owed.)
+    h.socket.close();
+    vi.advanceTimersByTime(500);
+    h.socket.openSocket();
+    expect(h.updateFrames().length).toBe(framesBefore);
+    const late = new LoroDoc();
+    late.import(h.server.export({ mode: "snapshot" }));
+    late.getMap("sessions").set("S1", sessionText(RESPONSE_EARLY));
+    late.commit();
+    h.deliverPeer(late.export({ mode: "update" }));
+    expect(h.updateFrames().length).toBe(framesBefore);
+    expect(h.pending()).toEqual([]);
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_EARLY));
   });
 });

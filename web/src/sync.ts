@@ -53,6 +53,14 @@ export interface PendingOpinion {
    * decidable after a reconnect.
    */
   sent: { peer: PeerID; through: number; gen: number }[];
+  /**
+   * The staging peer and its fork-local counter right after THIS row's
+   * own ops were applied last (applyStaged). sendStaged stamps a send
+   * record only when this position sits above the export floor — i.e.
+   * the frame really carries an op for this row.
+   */
+  stagedPeer?: PeerID;
+  stagedThrough?: number;
 }
 
 /** Shape of GET /debug/context?parent=<id> (design D6). */
@@ -179,6 +187,13 @@ export class SyncClient {
    * and stay gated.
    */
   private connGen = 0;
+  /**
+   * True from `start()` until the first inbound frame of this
+   * generation lands. While set, a previous generation's watermarks are
+   * NOT yet decided: only the join's catch-up import proves those bytes
+   * were never accepted (coverage decides the ones that were).
+   */
+  private catchupPending = true;
 
   constructor(
     private deps: Deps,
@@ -260,10 +275,13 @@ export class SyncClient {
       if (keys !== undefined && !keys.includes(write.key)) continue;
       write.state = "pending";
       write.firstSent = Date.now();
-      // Each retry is a FRESH send attempt with its own watermark: stale
-      // records from earlier attempts would let an old echo cover what
-      // this attempt re-issued (the re-fork's re-push in particular).
-      write.sent = [];
+      // Send evidence is NOT cleared here. When the socket is down a
+      // retry sends NOTHING, and dropping the watermark then would strand
+      // an accepted-never-echoed write: a later rewrite would settle
+      // against the doc with no correction pending, and a reconnect's
+      // catch-up would leave the server's newer content in place silently
+      // (round-8). Records are retired exactly when the stamp replacement
+      // in sendStaged attaches NEW bytes for THAT row.
     }
     this.sendStaged();
     // A retry while the socket is down settles nothing but repaints the
@@ -296,12 +314,38 @@ export class SyncClient {
     // no-ops equal sets), so re-staging after a re-fork stays byte-cheap
     // for entries whose text did not change.
     this.staging.getMap(write.kind).set(write.id, write.text);
-    if (write.orderInsert) {
+    if (write.orderInsert && !this.sendInFlight(write)) {
+      // A create's order push is SKIPPED while its first send is still
+      // decidable-incoming: a re-fork replay (triggered by an unrelated
+      // ack) would otherwise re-push the same id under the fresh fork's
+      // peer, and the server counts every position against the
+      // order-length cap even though the inspector hides duplicates.
+      // Once the send is proven dead (generation aged out, catch-up
+      // imported, id still absent) the next restage re-pushes.
       const list = this.staging.getMovableList<string>(
         write.kind === "projects" ? "projects_order" : "sessions_order",
       );
       if (!list.toArray().map(String).includes(write.id)) list.push(write.id);
     }
+    // Remember WHERE this row sits on the current fork: the counter
+    // right after its own ops. sendStaged uses it to stamp ONLY rows the
+    // exported frame actually carries.
+    const peer = this.staging.peerIdStr;
+    write.stagedPeer = peer;
+    write.stagedThrough =
+      this.staging.frontiersToVV(this.staging.frontiers()).get(peer) ?? 0;
+  }
+
+  /** Could one of this row's sends still echo? Current generation, or a
+   * previous one whose catch-up has not imported yet. */
+  private sendInFlight(write: PendingOpinion): boolean {
+    if (write.sent.length === 0) return false;
+    const vv = this.doc.frontiersToVV(this.doc.frontiers());
+    return write.sent.some(
+      (s) =>
+        (vv.get(s.peer) ?? 0) < s.through &&
+        (s.gen === this.connGen || this.catchupPending),
+    );
   }
 
   private restageAll(): void {
@@ -333,7 +377,19 @@ export class SyncClient {
     // bytes of an earlier send are still in flight. Skip: the row keeps
     // its real watermark (or none) and settles on true coverage.
     if (through === 0) return;
-    for (const write of this.pending.values()) write.sent.push({ peer, through, gen: this.connGen });
+    // Stamp ONLY rows whose own ops ride THIS frame: the row's staged
+    // counter must sit above the export floor (the doc's VV) — ops
+    // between floor and frame are exactly what the server will see.
+    // An unrelated row keeps its earlier evidence: another write's echo
+    // must never ack it (an ack is a claim about the bytes that left,
+    // per row, not per socket).
+    const docPeerFloor = from.get(peer) ?? 0;
+    for (const write of this.pending.values()) {
+      const t = write.stagedThrough ?? 0;
+      if (write.stagedPeer === peer && t > docPeerFloor && t <= through) {
+        write.sent = [{ peer, through: t, gen: this.connGen }];
+      }
+    }
     const frame = new Uint8Array(1 + update.length);
     frame[0] = TAG_UPDATE;
     frame.set(update, 1);
@@ -350,7 +406,16 @@ export class SyncClient {
   private settlePending(refork: boolean): void {
     const vv = this.doc.frontiersToVV(this.doc.frontiers());
     for (const [key, write] of this.pending) {
-      if (write.sent.some((s) => (vv.get(s.peer) ?? 0) >= s.through)) {
+      // Coverage acks — UNLESS the row still owes its order-insert and
+      // the doc has no position for it: the push-gate can make a sent
+      // frame carry the entry without the order op, and acking that
+      // frame would silently drop the placement obligation. The row
+      // stays pending; the next restage (no send in flight) re-issues
+      // the push as a real op and the correction acks normally.
+      if (
+        write.sent.some((s) => (vv.get(s.peer) ?? 0) >= s.through) &&
+        this.orderPlacedInDoc(write)
+      ) {
         this.pending.delete(key);
         this.ghosts.delete(key);
       }
@@ -404,6 +469,9 @@ export class SyncClient {
    *   an uncovered old mark means the server never received those
    *   bytes: they died with the socket and can never echo. An old mark
    *   that WAS accepted is covered by that catch-up — the first proof.
+   *   The proof holds only once THIS generation's catch-up has actually
+   *   imported (`catchupPending`): before it, an accepted B may still be
+   *   on its way and must keep a rewrite-A pending (round-8).
    *   After a reconnect, every old ghost is therefore decided; ghosts
    *   at the live generation are in flight (their echo can still land
    *   and overwrite) and stay gated.
@@ -414,11 +482,23 @@ export class SyncClient {
   ): boolean {
     const g = this.ghosts.get(key);
     if (g === undefined || g.length === 0) return true;
-    if (g.every((s) => covered(s) || s.gen < this.connGen)) {
+    if (g.every((s) => covered(s) || (s.gen < this.connGen && !this.catchupPending))) {
       this.ghosts.delete(key);
       return true;
     }
     return false;
+  }
+
+  /** For a create row: does the SYNCING DOC's order list place the id? */
+  private orderPlacedInDoc(write: PendingOpinion): boolean {
+    if (!write.orderInsert) return true;
+    const list = this.doc.getMovableList<string>(
+      write.kind === "projects" ? "projects_order" : "sessions_order",
+    );
+    return list
+      .toArray()
+      .map(String)
+      .includes(write.id);
   }
 
   /** Does the SYNCING DOC already hold this write's full intent? */
@@ -575,6 +655,7 @@ export class SyncClient {
   /** Connect, version-gated handshake, then keep the state converged. */
   start(): void {
     this.connGen += 1; // every connection attempt is a new generation
+    this.catchupPending = true; // old generations are undecided until catch-up
     const ws = this.deps.WebSocket(this.url);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
@@ -605,18 +686,26 @@ export class SyncClient {
 
   private onFrame(data: ArrayBuffer): void {
     const { tag, body } = decodeFrame(data);
+    // The first frame of this generation means the server's join
+    // response has begun: everything it ever accepted is now arriving
+    // (or arrived) — previous generations' watermarks become decided.
+    this.catchupPending = false;
     switch (tag) {
       case TAG_UPDATE:
         this.doc.import(body.slice());
         this.refreshOrder();
+        // Rebase BEFORE deciding tip moves: a catch-up frame can place
+        // the response AND carry a newer session tip in one import, and
+        // checkTipMoves compares the session entry on the staging fork —
+        // against the pre-import fork its newer tip is invisible and the
+        // deferred move would stage the older block over it (round-8).
+        // Settle first: clear covered writes, re-fork, replay un-acked
+        // (D4) — then the comparison sees the current entry and order.
+        this.settlePending(true);
         // Placement arrival is a tip-move trigger: a move deferred
         // because its response had no committed-order position yet is
         // re-evaluated here the moment the placement push lands.
         this.checkTipMoves();
-        // The relay echo lands through this same path: settle clears the
-        // writes the doc now covers, re-forks staging from the doc, and
-        // replays un-acked writes onto the fresh fork (D4).
-        this.settlePending(true);
         this.handlers.onChange();
         break;
       case TAG_EPHEMERAL:

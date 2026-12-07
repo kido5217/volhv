@@ -383,24 +383,19 @@ impl DocService {
                     .into(),
             );
         }
-        // Zero diffs with applied ops is off-lane by construction (D2: the
-        // lane's ONLY traffic is visible writes to the four containers).
-        // A benign resend applies NOTHING (zero applied ops, handled in the
-        // guard), an equal-value write records NOTHING (client-side true
-        // no-op — probed on the pinned binding), so ops that record without
-        // a visible diff are crafted: deletes of nonexistent keys, ops
-        // materializing a root while changing no value. The event channel
-        // cannot see their targets (no root diffs ⇒ no identities; op-level
-        // targets are `pub(crate)` inside loro-internal), so nothing such
-        // frame could persist is worth admitting: sever.
-        if observed.touched.is_empty()
-            && observed.changed.is_empty()
-            && !detail.status.success.is_empty()
-        {
-            return OpinionVerdict::Sever(
-                "update records operations with no visible container change".into(),
-            );
-        }
+        // Applied ops with NO visible change are legitimate lane traffic:
+        // a concurrent rename that loses the map merge records its op,
+        // emits no diff, and changes no value (spec: a fully-applied,
+        // container-clean update proceeds to schema validation — and it
+        // MUST persist, or the author's later frames pend on the dropped
+        // ops). The crafted zero-effect shapes this admits — deletes of
+        // nonexistent keys, equal-value sets — are no-effect BY
+        // CONSTRUCTION: their BLOBs replay to nothing everywhere, forever.
+        // Crafted frames with real bite still sever on the visible
+        // channels: every set+delete net-zero pair contains a visible
+        // insertion (deletes emit no diff), root materialization changes
+        // the inventory below, and wrong-kind twins surface as touched
+        // identities.
         // Deep-value-changed roots must carry lane names — this is the
         // channel that sees what the diff channel cannot: deletions emit
         // no diff at all, and a materialized empty root changes the root
@@ -524,14 +519,15 @@ impl DocService {
                     .into(),
             ));
         }
-        // Same zero-diff rule as the prefilter, re-observed under the
-        // guard against current live state (a frame stale against live
-        // here fails exactly as it would outside).
-        if observed.touched.is_empty() && observed.changed.is_empty() && !zero_apply {
-            return Err(DocOpinionError::Sever(
-                "update records operations with no visible container change".into(),
-            ));
-        }
+        // Zero-visible-change frames proceed like any applied frame (the
+        // merge-loser witness: a rename absorbed by the winner's value is
+        // valid traffic). The name/kind re-checks below judge the frame
+        // against CURRENT live state — everything state-dependent runs in
+        // the guard, and the schema pass accepts the absorbed write whose
+        // final value the live doc already carries (unchanged, valid). If
+        // this frame's ops turn out fully known, `zero_apply` returns it
+        // inert as before; new-but-absorbed ops persist and relay, so the
+        // author's causal chain never pends on a dropped frame.
         for name in &observed.changed {
             if !matches!(
                 name.as_str(),
