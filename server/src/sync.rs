@@ -629,10 +629,11 @@ mod rate_tests {
             assert!(r.admit(at(base, i)), "burst frame {i} must be accepted");
         }
         // The immediate continuation, one millisecond FORWARD of frame 20
-        // (base+19): the whole burst so far banked 0.019 ms-refills, the
-        // step adds 0.01 — total accumulated credit 0.029 tokens, nowhere
-        // near the 1.0 a frame costs. No-refill boundary on a synthetic,
-        // strictly increasing clock — no round-trip timing involved.
+        // (base+19): the 1 ms gaps between the 20 burst frames banked
+        // 19 × 0.01 = 0.19 tokens at 10/s, the step adds 0.01 — total
+        // accumulated credit ~0.2 tokens, nowhere near the 1.0 a frame
+        // costs. No-refill boundary on a synthetic, strictly increasing
+        // clock — no round-trip timing involved.
         assert!(!r.admit(at(base, 20)), "frame 21 must sever with no refill");
     }
 

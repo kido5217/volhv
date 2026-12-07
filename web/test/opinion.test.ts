@@ -852,7 +852,6 @@ describe("review round-5 witnesses", () => {
     const framesOpen = h.updateFrames().length;
     expect(framesOpen).toBe(framesBeforeReconnect);
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
-    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     // Catch-up delivers the server's accepted B. The row must NOT close
     // on its dead-generation watermark while the doc moved off A.
     h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...bFrame]).buffer });
@@ -860,6 +859,16 @@ describe("review round-5 witnesses", () => {
     // The fresh fork now restages A against B — a REAL op, pushed
     // automatically (no retryOpinions anywhere between open and here).
     expect(h.updateFrames().length).toBeGreaterThan(framesOpen);
+    // The correction carries its OWN watermark on the NEW fork (the
+    // migration stamp): its send record names the CURRENT staging fork's
+    // peer. Without it an accepted correction never acks by coverage —
+    // the old fork's attemptCounter vetoed the stamp (foreign counter
+    // space) and the row sat pending until the next generation aged the
+    // dead mark out (round-8 escalation).
+    const recs = h.client
+      .pendingOpinions()
+      .find((o) => o.key === "sessions:S1")!.sent;
+    expect(recs[recs.length - 1].peer).toBe(h.client.renderView().peerIdStr);
     const after = h.updateFrames();
     const correction = after[after.length - 1];
     h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...correction]).buffer });
@@ -926,19 +935,80 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     // — batch-stamping would have appended Q's watermark here.
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     expect(h.client.pendingOpinions()[0].sent.length).toBe(evidenceBefore);
-    // Flip-order leg (round-8): a later settle re-forks and re-stages the
-    // ghost-gated row as a no-op on a fork that has ALREADY carried Q's
-    // ops. The contribution proof is row-local (stagedFrom→stagedThrough),
-    // not frame-level, so an inherited counter cannot ack it in either
-    // restage order: no frame, no stamp, evidence untouched.
-    const framesFlip = h.updateFrames().length;
+    // Flip-order leg (round-8 escalation): Q must advance the fork's
+    // counter while STILL PENDING — a settled Q restages as a no-op and
+    // proves nothing. Fresh harness, Q entering the pending map FIRST:
+    const f = harness();
+    f.client.start();
+    f.socket.openSocket();
+    f.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    f.echo(); // S1's row settles and LEAVES the pending map
+    f.client.stageOpinion("sessions", "S2", sessionText(null), { create: true }); // Q: sent, un-acked
+    // S1 re-enters the map SECOND (map order [Q, S1]): rewrite B, then
+    // correction A — the ghost-B-gated row rides Q's fork AFTER Q's ops.
+    f.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B
+    f.client.stageOpinion("sessions", "S1", sessionText(null)); // correction A
+    const s1Rec = f
+      .client.pendingOpinions()
+      .find((o) => o.key === "sessions:S1")!.sent
+      .at(-1)!;
+    // A third row R rides the SAME fork AFTER S1's correction, so the
+    // joint frame's `through` sits strictly above S1's own span: a
+    // batch stamp would overwrite S1's evidence with R's watermark.
+    f.client.stageOpinion("sessions", "S3", sessionText(null), { create: true });
+    expect(
+      f.client.pendingOpinions().find((o) => o.key === "sessions:S1")!.sent.at(
+        -1,
+      )!.through,
+    ).toBe(s1Rec.through);
+    const framesFlip = f.updateFrames().length;
+    // A peer update arrives. Every catch-up frame re-forks staging
+    // (settlePending(true), sync.ts): the un-acked rows restage onto a
+    // NEW fork peer, while their original order pushes stay IN FLIGHT
+    // (pushThrough evidence uncovered), so the push-gate holds them —
+    // the restage frame carries text only. On the OLD fork, Q's ops
+    // sit below S1's and R's, so the joint frame watermark sat above
+    // S1's own span: the batch-stamp hazard pinned below.
     const peer2 = new LoroDoc();
-    peer2.import(h.client.doc.export({ mode: "snapshot" }));
+    peer2.import(f.client.doc.export({ mode: "snapshot" }));
     peer2.getMovableList("sessions_order").push("S8");
-    h.deliverPeer(peer2.export({ mode: "update" }));
-    expect(h.updateFrames().length).toBe(framesFlip);
-    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
-    expect(h.client.pendingOpinions()[0].sent.length).toBe(evidenceBefore);
+    f.deliverPeer(peer2.export({ mode: "update" }));
+    const flipFrame = f.updateFrames().at(-1)!;
+    expect(f.updateFrames().length).toBe(framesFlip + 1);
+    // The restage send must NOT re-stamp S1 beyond its own span: the
+    // frame-level batch stamp (pre-fix) would overwrite S1's evidence
+    // with the frame's higher `through` — an ack claim about bytes the
+    // row never authored, which becomes the fake ack on the advanced
+    // counter. The row-local contribution proof keeps S1's evidence
+    // exactly its own last stamp (same peer, same through).
+    expect(
+      f.client.pendingOpinions().find((o) => o.key === "sessions:S1")!.sent.at(
+        -1,
+      ),
+    ).toEqual(s1Rec);
+    // Echoing ONLY the restage frame cannot settle the create rows:
+    // their placements are still owed on the original frames, and
+    // placement-gated rows wait — an earlier batch stamp would have
+    // "acked" them vacuously against the frame watermark.
+    f.socket.onmessage!({
+      data: Uint8Array.from([TAG_UPDATE, ...flipFrame]).buffer,
+    });
+    expect(f.pending()).toEqual([
+      { key: "sessions:S2", state: "pending" },
+      { key: "sessions:S3", state: "pending" },
+    ]);
+    // Echo every frame the lane actually sent (the server acks each
+    // accepted frame): the original placements land, coverage closes
+    // every row, and the final fold holds the corrections' content.
+    for (const fr of f.updateFrames().slice(1)) {
+      f.socket.onmessage!({
+        data: Uint8Array.from([TAG_UPDATE, ...fr]).buffer,
+      });
+    }
+    expect(f.pending()).toEqual([]);
+    expect(f.client.renderView().getMap("sessions").get("S1")).toBe(
+      sessionText(null),
+    );
   });
 
   test("a create's order id is not re-pushed while its first send is in flight", () => {
@@ -1053,14 +1123,16 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     vi.advanceTimersByTime(500); // gen 2
     const framesPreOpen = h.updateFrames().length;
     h.socket.openSocket();
-    // The natural reconnect with a pending write MUST resend at open:
-    // the reforked staging doc mints a fresh peer id, so the re-staged
-    // row is provably-new bytes against the sync doc (re-fork re-issues
-    // ops as fresh — Loro 1.19.1), and the open path exports them.
-    // Silence at open exists only with nothing pending, and that leg
-    // is pinned definite in the acked-write witness below (frames
-    // unchanged across close→open). The row stays PENDING either way,
-    // and pre-close evidence survives the reopen.
+    // The natural reconnect with a pending write resends at open WHEN
+    // the fresh fork carries real ops: a refork mints a fresh peer id,
+    // so re-staged rows are provably-new bytes (re-fork re-issues ops
+    // as fresh — Loro 1.19.1). Silence at open has TWO arms: nothing
+    // pending (pinned in the acked-write witness below), or a pending
+    // row whose restage is a zero-op no-op (pinned by the dead-rewrite
+    // strand witness — the zero-counter export gate, not emptiness of
+    // `pending`, produces the silence). This leg: ops exist on the fork,
+    // so the send is definite. The row stays PENDING either way, and
+    // pre-close evidence survives the reopen.
     expect(h.updateFrames().length).toBeGreaterThan(framesPreOpen);
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     expect(

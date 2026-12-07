@@ -714,13 +714,14 @@ async fn garbage_frames_sever_and_their_bytes_never_persist() {
     assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
     assert!(reason(&v).contains("pending"), "{}", reason(&v));
 
-    // Resend-with-gaps: a valid prefix plus the same orphan in one frame —
-    // the gap survives the batch, the whole frame severs. (Loro update
-    // blobs are not a concatenation format: two exported blobs pasted
-    // into one byte string import as NOTHING — probed: success empty,
-    // pending empty, doc untouched. An earlier "partial import" fixture
-    // rewrite fell for exactly that, and the real single-blob partial is
-    // built below.)
+    // Concatenated blobs (probed behavior pinned): pasting two exported
+    // updates into one byte string is NOT a valid Loro encoding — the
+    // frame fails to DECODE (trailing bytes break the checksum) and the
+    // gate severs it as an undecodable blob, so framing games cannot
+    // ride the update channel. No pending state here; the genuine
+    // causal gap (pending non-empty after a successful import) is the
+    // orphan alone above, and the real one-blob half-partial is built
+    // below (#7284).
     let mut both = op1.clone();
     both.extend_from_slice(&orphan);
     let before = svc.doc().state_frontiers();
@@ -1664,10 +1665,9 @@ mod ws {
         // Starvation detector (same 3 s pump discipline as the flood
         // test): a read timeout means the server reader never reached
         // our frames; a send timeout means the server reader stopped
-        // draining us. Either way the delivery demand is environment-
-        // bound, not regression. The err SHAPE is asserted wherever a
-        // frame is captured — bytes cannot depend on the scheduler.
-        let mut self_stalled = false;
+        // draining us. Timeouts FAIL here (round-8): the controlled
+        // test is the deterministic delivery demand — an open silent
+        // socket is the regression itself, never a skip.
         let mut sent = 0u32;
         while sent < 26 && !saw_close && err.is_none() {
             // Read-first pump: drain whatever is ready so our window
@@ -1703,8 +1703,12 @@ mod ws {
                     .await
                     {
                         Err(_elapsed) => {
-                            self_stalled = true;
-                            break;
+                            panic!(
+                                "controlled rate test: 10s SEND timeout after \
+                                 {sent} frames — the server reader stalled \
+                                 mid-burst; if the CI machine is starved \
+                                 this raises, never silently skips"
+                            );
                         }
                         // A send FAIL means the server already severed:
                         // the pump's tail loop below still demands the
@@ -1716,11 +1720,14 @@ mod ws {
             }
         }
         // Finish the stream (await-drain: buffered frames may still be
-        // owed when the breach fires). A 3 s read timeout marks the
-        // frozen-server regime; otherwise the err must arrive before
-        // the close, by TCP order (jam impossible, see doc comment).
+        // owed when the breach fires). A read timeout FAILS the test:
+        // an open socket with no err after every frame was written is
+        // exactly the rate-accounting regression, and skipping on
+        // timeout would pass it (round-8). 10 s bounds the legal
+        // scheduler stall at this frame size (jam-close impossible,
+        // see doc comment).
         while !saw_close {
-            match tokio::time::timeout(Duration::from_secs(3), a.next()).await {
+            match tokio::time::timeout(Duration::from_secs(10), a.next()).await {
                 Ok(Some(Ok(Message::Binary(f)))) => {
                     if f.first() == Some(&TAG_ERR) && err.is_none() {
                         let code = f.get(1).copied().unwrap_or(0);
@@ -1732,27 +1739,22 @@ mod ws {
                 }
                 Ok(Some(Ok(_))) => {}
                 Ok(Some(Err(_))) | Ok(None) => saw_close = true,
-                Err(_) => {
-                    self_stalled = true;
-                    break;
-                }
+                Err(_elapsed) => panic!(
+                    "controlled rate test: 10s read timeout after every \
+                     frame was written and the socket stayed OPEN with no \
+                     code-2 err — rate accounting regressed (this branch \
+                     must fail, not skip: round-8)"
+                ),
             }
         }
-        if self_stalled {
-            eprintln!(
-                "controlled rate test: 3s pump timeout (server task frozen); \
-                 delivery not demanded — err shape checked wherever seen"
-            );
-        } else {
-            let (code, reason) = err.expect(
-                "a never-stalled run must receive the code-2 rate err \
-                 (jam-close is window-impossible at this frame size — \
-                 close-without-err is a regression)",
-            );
-            assert_eq!(code, 2);
-            assert!(reason.contains("rate"));
-            assert!(saw_close, "err sent but connection never closed");
-        }
+        let (code, reason) = err.expect(
+            "every frame was written; the code-2 rate err must arrive \
+             before the close (jam-close is window-impossible at this \
+             frame size — close-without-err is a regression)",
+        );
+        assert_eq!(code, 2);
+        assert!(reason.contains("rate"));
+        assert!(saw_close, "err sent but connection never closed");
         server.abort();
     }
 }

@@ -93,6 +93,12 @@ export interface PendingOpinion {
   activeAttempt?: { peer: PeerID; through: number; gen: number };
   /** Fork-local counter of `activeAttempt`'s last span end. */
   attemptCounter?: number;
+  /** The fork `attemptCounter` counts within. A send whose attempt lives
+   * on a DIFFERENT fork has a FOREIGN counter space: the new fork's
+   * contribution must stamp even at a lower raw counter (round-8: the
+   * old fork's higher attemptCounter vetoed the correction's watermark
+   * forever). */
+  attemptFork?: unknown;
   /** The staging fork `stagedPeer`/`stagedFrom`/`stagedThrough` refer to. */
   stagedFork?: unknown;
 }
@@ -462,18 +468,31 @@ export class SyncClient {
       // Same-fork test is BY FORK IDENTITY: re-forks assign fresh
       // random peers, so peer equality alone cannot prove the row's
       // staged counters refer to THIS frame's fork.
+      // Same-fork test is BY FORK IDENTITY: re-forks assign fresh
+      // random peers, so counters only mean anything within their own
+      // fork. On the SAME fork a row's contribution is stamped once (a
+      // later superset frame must not re-stamp it — `t >
+      // attemptCounter`). After a re-fork the counters live in a
+      // FOREIGN space: the restaged ops ARE the owed bytes again, so a
+      // fresh-fork contribution always stamps. Comparing a new fork's
+      // `t` against the old fork's attemptCounter silently dropped a
+      // correction's watermark — the accepted correction could then
+      // never ack by coverage and the row sat pending until the next
+      // generation aged the dead mark out (round-8).
       const sameFork = write.stagedFork === this.staging;
-      const inherited =
-        write.attemptCounter !== undefined &&
-        write.stagedFork !== this.staging &&
-        write.activeAttempt !== undefined &&
-        !this.markDecided(write.activeAttempt, this.doc.frontiersToVV(this.doc.frontiers()));
-      if (t > (write.stagedFrom ?? 0) && (t > (write.attemptCounter ?? 0) || inherited)) {
+      if (
+        t > (write.stagedFrom ?? 0) &&
+        (write.attemptFork !== this.staging || t > (write.attemptCounter ?? 0))
+      ) {
         // The row contributed an op to this frame: stamp its own
         // evidence. After a re-fork, an uncovered attempt MIGRATES with
         // the restaged ops — the fresh ops ARE the owed bytes again.
         write.sent = [{ peer, through: t, gen: this.connGen }];
-        write.attemptCounter = sameFork ? Math.max(t, write.attemptCounter ?? 0) : t;
+        write.attemptCounter =
+          write.attemptFork === this.staging
+            ? Math.max(t, write.attemptCounter ?? 0)
+            : t;
+        write.attemptFork = this.staging;
         write.activeAttempt = { peer, through: t, gen: this.connGen };
       } else if (
         sameFork &&
@@ -487,6 +506,7 @@ export class SyncClient {
         // bytes again — so while uncovered, the attempt advances with
         // the frame.
         write.attemptCounter = through;
+        write.attemptFork = this.staging;
         write.activeAttempt = { peer, through, gen: this.connGen };
       }
       // Attempt-span bookkeeping (attribution-independent): while the
