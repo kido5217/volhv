@@ -5,13 +5,14 @@
 // fake fetch throughout — the real server is not needed (sync.test.ts
 // precedent).
 
-import { LoroDoc } from "loro-crdt";
+import { EphemeralStore, LoroDoc } from "loro-crdt";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   ERR_OPINION_SCHEMA,
   ERR_TURN_FAILURE,
   OPINION_PENDING_TIMEOUT_MS,
   SyncClient,
+  TAG_EPHEMERAL,
   TAG_ERR,
   TAG_HELLO,
   TAG_UPDATE,
@@ -874,6 +875,103 @@ describe("review round-5 witnesses", () => {
     h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...correction]).buffer });
     expect(h.pending()).toEqual([]);
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
+  test("an accepted un-echoed correction cannot strand a later offline rewrite", () => {
+    // Round-9 escalation (thread 397): the server ACCEPTED the
+    // correction A but its echo never arrived; the socket dies; the
+    // user rewrites B offline while the syncing doc still holds B.
+    // The B row must NOT clear as "already synced" while the
+    // correction is still undecided — catch-up may deliver A and
+    // silently outrank B. The row survives, catch-up delivers A, and
+    // the reissue pushes B again: last user intent wins on the
+    // fleet, not the lost-echo ghost of an earlier send.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE), {
+      create: true,
+    });
+    h.echo(); // doc holds B
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // correction A
+    const frames = h.updateFrames();
+    const aFrame = frames[frames.length - 1]!;
+    h.server.import(aFrame); // server ACCEPTED A — no echo delivered
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2
+    // Offline rewrite: the doc still shows B (no echo landed), so a
+    // naive settle would call B "synced" and drop the row on a
+    // dead-generation correction that catch-up WILL deliver.
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B again
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    h.socket.openSocket();
+    // Catch-up delivers the server's accepted A (its whole log). B is
+    // now MISSING from the doc — the row must survive the settle and
+    // reissue B as a real op without any manual Retry.
+    h.deliverPeer(h.server.export({ mode: "update" }));
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // The SYNCING DOC holds A (the accepted correction); the row's B
+    // intent lives only in staging until reissued — reading the doc,
+    // not renderView's overlay, is what proves B is genuinely missing.
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    // The lane reissued B (onopen resend and/or the auto-push after
+    // the settle): drain every owed echo, then the last intent holds.
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(
+      sessionText(RESPONSE_LATE),
+    );
+  });
+
+  test("ephemeral before catch-up does not decide an earlier-generation send", () => {
+    // Round-9 (thread 746): the join can deliver an EPHEMERAL frame
+    // before the catch-up UPDATE. catchupPending clears ONLY on the
+    // UPDATE import, so a dead-generation mark stays undecided — and
+    // an accepted-but-late commit (the detached turn task can reach
+    // the guard AFTER the join exported its snapshot) is outranked by
+    // causality: the later rewrite op beats the earlier send once the
+    // snapshot lands. Witness: rewrite A pending while B sits in the
+    // old task; reconnect; ephemeral frame first, then the snapshot;
+    // the row waits, then settles covered with the fleet holding A.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // A synced
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B sent
+    const bFrame = h.updateFrames().slice(-1)[0]!;
+    h.server.import(bFrame); // server took B — commit task delayed, no echo
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // rewrite A, sent
+    const aFrame = h.updateFrames().slice(-1)[0]!;
+    h.server.import(aFrame); // server took A too — still no echoes
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2
+    h.socket.openSocket();
+    // EPHEMERAL first: a real EphemeralStore export (one live key)
+    // delivered ahead of the catch-up UPDATE — it must not touch the
+    // doc or clear the pending row (round-9 correction: catchupPending
+    // clears only on the UPDATE import).
+    const eph = new EphemeralStore(60_000);
+    eph.set("turn:01BLOCK0000000000000000000X", "partial text");
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_EPHEMERAL, ...eph.encodeAll()]).buffer,
+    });
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Catch-up UPDATE: the server log holds BOTH ops; A is causally
+    // later, so the fold holds A. The late "commit" of B rides the
+    // same causal order — it can never outrank A.
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_UPDATE, ...h.server.export({ mode: "snapshot" })])
+        .buffer,
+    });
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(
+      sessionText(null),
+    );
   });
 
   test("version-mismatch close is final: no reconnect follows the close", () => {
