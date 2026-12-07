@@ -926,6 +926,19 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     // — batch-stamping would have appended Q's watermark here.
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     expect(h.client.pendingOpinions()[0].sent.length).toBe(evidenceBefore);
+    // Flip-order leg (round-8): a later settle re-forks and re-stages the
+    // ghost-gated row as a no-op on a fork that has ALREADY carried Q's
+    // ops. The contribution proof is row-local (stagedFrom→stagedThrough),
+    // not frame-level, so an inherited counter cannot ack it in either
+    // restage order: no frame, no stamp, evidence untouched.
+    const framesFlip = h.updateFrames().length;
+    const peer2 = new LoroDoc();
+    peer2.import(h.client.doc.export({ mode: "snapshot" }));
+    peer2.getMovableList("sessions_order").push("S8");
+    h.deliverPeer(peer2.export({ mode: "update" }));
+    expect(h.updateFrames().length).toBe(framesFlip);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.client.pendingOpinions()[0].sent.length).toBe(evidenceBefore);
   });
 
   test("a create's order id is not re-pushed while its first send is in flight", () => {
@@ -956,7 +969,29 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     // send's fate is known (the optimistic ENTRY stays visible; its row
     // carries a pending marker in the meantime).
     expect(orderS2()).toBe(0);
-    expect(h.client.renderView().getMap("sessions").get("S2")).toBe(sessionText(null));
+    // Round-8 (2742): the entry is REWRITTEN while the create's send is
+    // un-acked. Push evidence must survive the rewrite — a re-fork
+    // replay after it must still not re-issue the placement.
+    h.client.stageOpinion("sessions", "S2", sessionText(RESPONSE_LATE));
+    const peerR = new LoroDoc();
+    peerR.import(h.server.export({ mode: "snapshot" }));
+    peerR.getMap("sessions").set("S9R", sessionText(null));
+    peerR.commit();
+    h.deliverPeer(peerR.export({ mode: "update" })); // refork replay, still no echo
+    // Fold every frame the client ever sent onto a copy of the server:
+    // the placement id appears EXACTLY ONCE no matter how many frames
+    // carried the entry (a re-pushed placement would duplicate it).
+    const probe = new LoroDoc();
+    probe.import(h.server.export({ mode: "snapshot" }));
+    for (const f of h.updateFrames()) probe.import(f);
+    expect(
+      probe
+        .getMovableList<string>("sessions_order")
+        .toArray()
+        .map(String)
+        .filter((x) => x === "S2").length,
+    ).toBe(1);
+    expect(h.client.renderView().getMap("sessions").get("S2")).toBe(sessionText(RESPONSE_LATE));
     // Send DIES: reconnect, catch-up WITHOUT S2 — the placement was
     // never accepted. The push's own watermark is a dead-generation
     // mark now proven undeliverable, so the next restage re-issues the

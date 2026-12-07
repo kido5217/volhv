@@ -303,6 +303,13 @@ export class SyncClient {
       firstSent: prev?.firstSent ?? Date.now(),
       state: "pending",
       sent: sameObligation ? prev.sent : [],
+      // Push evidence survives every rewrite (round-8 2742): it proves
+      // the PLACEMENT's bytes are in flight, and no text rewrite can
+      // retire them — only doc coverage or a dead generation does. A
+      // rewrite that dropped it left sendInFlight consulting only the
+      // reset `sent`, so a re-fork replay re-issued the order push and
+      // the server folded a DUPLICATE placement (measured: 2).
+      pushThrough: prev?.pushThrough,
     };
     this.pending.set(key, write);
     this.applyStaged(write);
