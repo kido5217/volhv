@@ -51,8 +51,9 @@ const sessionTitleEl = document.getElementById("session-title") as HTMLInputElem
 const sessionStatusEl = document.getElementById("session-status")!;
 
 // Space-press re-pairing across tree repaints: a peer write landing
-// between keydown and keyup must not drop the activation (#7298).
-wireSpaceActivation(treeEl, () => document.activeElement);
+// between keydown and keyup must not drop the activation (#7298). Any
+// pointerdown abandons an undecided press.
+wireSpaceActivation(treeEl, () => document.activeElement, window);
 document.getElementById("crdt-version")!.textContent = `crdt ${LORO_VERSION}`;
 
 // Real DOM elements satisfy the Ui facade structurally at runtime; the
