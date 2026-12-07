@@ -24,6 +24,26 @@ export const ERR_OPINION_SCHEMA = 4;
 /** Pending opinion write past this age renders "unsynced" (design D4). */
 export const OPINION_PENDING_TIMEOUT_MS = 10_000;
 
+/**
+ * Quiet window for supersession ghosts after a generation's catch-up
+ * lands (round-10, thread 67356). A dead-generation ghost was NOT
+ * proven dead by a missing catch-up: the server's per-connection
+ * reader serializes gate tasks, so a frame can sit UNREAD in a
+ * half-closed socket's buffer when the next join's snapshot exports —
+ * the join's drain only covers frames already ADMITTED (server-side
+ * `opinion_arrived`), never unread ones. Such bytes can still land
+ * LATER as a live update. The grace window bounds the decision: the
+ * old reader's admission follows its buffer order within one gate
+ * task of transport-death detection, so a covered-unchanged ghost
+ * past the window is lost with overwhelming probability. The residual
+ * (a reader stalled past the window) is documented in
+ * `ghostsSettled`; the common case is proven: a ghost that DOES land
+ * flips the doc while the gated row is still pending, and the refork
+ * restage is causally AFTER the late bytes — a re-write that always
+ * wins (no LWW coin flip).
+ */
+export const GHOST_GRACE_MS = 5_000;
+
 /** The four client-writable containers pair by kind (design D1). */
 export type OpinionKind = "projects" | "sessions";
 
@@ -221,13 +241,26 @@ export class SyncClient {
    */
   private ghosts = new Map<
     string,
-    Array<{ peer: PeerID; through: number; gen: number; text: string; orderInsert: boolean }>
+    Array<{
+      peer: PeerID;
+      through: number;
+      gen: number;
+      text: string;
+      orderInsert: boolean;
+      /**
+       * Epoch-ms from which an uncovered stale-generation ghost may be
+       * presumed lost; stamped when the live generation's catch-up
+       * imports (round-10, thread 67356 — see `GHOST_GRACE_MS`).
+       */
+      decideAt?: number;
+    }>
   >();
   /**
    * Connection generation, bumped on every `start()`. Send marks stamp
-   * it; ghosts older than the live generation are decided (see
-   * `ghostsSettled`). Marks still at the live generation are in flight
-   * and stay gated.
+   * it; ghosts older than the live generation are decided once this
+   * generation's catch-up landed PLUS the ghost quiet window (see
+   * `ghostsSettled` and `GHOST_GRACE_MS`). Marks still at the live
+   * generation are in flight and stay gated.
    */
   private connGen = 0;
   /**
@@ -278,10 +311,15 @@ export class SyncClient {
     // echo of an EARLIER text/order state must not clear the rewrite —
     // that would silently drop the rewrite from reconnect resends. Reset
     // the records whenever text or order obligation changes; the rewrite
-    // earns its own send watermark now.
+    // earns its own send watermark now. A rewrite that RESTORES the
+    // superseded obligation ghosts the old marks too (round-10, thread
+    // 69246): the reused record carries only the NEWEST send, so without
+    // a ghost nothing gates the no-op settle against the earlier
+    // still-in-flight send (B sent → rewrite back to A → A equals the
+    // doc → no-op settle while B's bytes may still land).
     const sameObligation =
       prev !== undefined && prev.text === text && prev.orderInsert === orderInsert;
-    if (!sameObligation && prev !== undefined && prev.sent.length > 0) {
+    if (prev !== undefined && prev.sent.length > 0) {
       // A rewrite drops prev's records (an old echo must not clear it),
       // but un-acked ones still owe: their bytes can land and echo after
       // this rewrite settles against the doc. Carry them as a ghost until
@@ -563,7 +601,7 @@ export class SyncClient {
    * our own accepted ops). With `refork`, staging restarts from the
    * updated doc and un-acked writes replay onto the fresh fork.
    */
-  private settlePending(refork: boolean): void {
+  private settlePending(refork: boolean, skipNoOpSettle = false): void {
     const vv = this.doc.frontiersToVV(this.doc.frontiers());
     for (const [key, write] of this.pending) {
       // Coverage acks — UNLESS the row still owes its order-insert and
@@ -597,9 +635,19 @@ export class SyncClient {
         attempt.gen < this.connGen &&
         !this.catchupPending &&
         this.syncedInDoc(write);
+      // Ghost gating applies to the CONTENT-MATCHING closes only
+      // (round-10, thread 67356): a doc-equal row may close on dead
+      // bytes while an un-acked ghost's content still sits server-side
+      // or in a half-closed buffer, and the doc's equal value can be
+      // causally EARLIER than the ghost — the late bytes would win the
+      // merge under the closed row. A COVERAGE close needs no gate: it
+      // acks a send strictly LATER than every dead-generation ghost,
+      // so a late-landing ghost loses the LWW fold by construction and
+      // cannot strand content the acked write doesn't already hold.
+      const ghostGateHolds = this.ghostsSettled(key, (s) => (vv.get(s.peer) ?? 0) >= s.through);
       if (
         write.activeAttempt !== undefined &&
-        (bytesLanded || diedWithIntentHeld || attemptDead) &&
+        (bytesLanded || ((diedWithIntentHeld || attemptDead) && ghostGateHolds)) &&
         this.orderPlacedInDoc(write)
       ) {
         // The row's last send attempt is DECIDED — its span (which
@@ -623,6 +671,7 @@ export class SyncClient {
       // `ghostsSettled` proves the ghosts inert (coverage, or a dead
       // generation that can never echo).
       else if (
+        !skipNoOpSettle &&
         this.ghostsSettled(key, (s) => (vv.get(s.peer) ?? 0) >= s.through) &&
         (write.activeAttempt === undefined || this.markDecided(write.activeAttempt, vv)) &&
         this.syncedInDoc(write)
@@ -656,18 +705,21 @@ export class SyncClient {
    *
    * * COVERED — the doc's version vector includes the watermark: the
    *   echoed bytes landed and their content is absorbed.
-   * * STALE GENERATION — the bytes rode a dead connection. A join's
-   *   catch-up delivers EVERYTHING the server ever accepted (its whole
-   *   log against the client's VV), so once a new generation is live,
-   *   an uncovered old mark means the server never received those
-   *   bytes: they died with the socket and can never echo. An old mark
-   *   that WAS accepted is covered by that catch-up — the first proof.
-   *   The proof holds only once THIS generation's catch-up has actually
-   *   imported (`catchupPending`): before it, an accepted B may still be
-   *   on its way and must keep a rewrite-A pending (round-8).
-   *   After a reconnect, every old ghost is therefore decided; ghosts
-   *   at the live generation are in flight (their echo can still land
-   *   and overwrite) and stay gated.
+   * * STALE GENERATION + QUIET WINDOW — the bytes rode a dead
+   *   connection, this generation's catch-up has imported, and the
+   *   grace stamped at that import has elapsed. Catch-up alone is NOT
+   *   the proof it used to be (round-10, thread 67356): the server's
+   *   per-connection reader serializes gate tasks, so a frame left
+   *   UNREAD in a half-closed socket's buffer is absent even from a
+   *   fully drained snapshot (the drain covers ADMITTED frames —
+   *   server `opinion_arrived`) and can still land later as a live
+   *   update. The window bounds that decision; see [`GHOST_GRACE_MS`]
+   *   for the delivery-latency argument and the residual. Bytes that
+   *   do land inside the window flip the doc while the gated row is
+   *   still pending — the refork restage is causally after them, so
+   *   the re-write always outranks the late bytes (no LWW coin flip).
+   *   Ghosts at the live generation are in flight (their echo can
+   *   still land and overwrite) and stay gated.
    */
   private ghostsSettled(
     key: string,
@@ -677,17 +729,40 @@ export class SyncClient {
     if (g === undefined || g.length === 0) return true;
     // A ghost is inert only when its BYTES are decided: COVERED by the
     // doc (its frame echoed), or a DEAD GENERATION past this
-    // generation's catch-up (the join snapshot delivered everything
-    // the server accepted; an uncovered old mark died with the
-    // socket). No content-based proof: concluding "synced" from a
-    // frame the server has not acked risks leaving the SERVER on a
-    // superseded value — delivery evidence the server actually saw is
-    // the only thing the client may trust.
-    if (g.every((s) => covered(s) || (s.gen < this.connGen && !this.catchupPending))) {
+    // generation's catch-up AND past its quiet window (an uncovered
+    // old mark that stays silent through the window is presumed lost
+    // with its socket). No content-based proof: concluding "synced"
+    // from a frame the server has not acked risks leaving the SERVER
+    // on a superseded value — delivery evidence the server actually
+    // saw is the only thing the client may trust.
+    const now = Date.now();
+    if (
+      g.every(
+        (s) =>
+          covered(s) ||
+          (s.gen < this.connGen &&
+            !this.catchupPending &&
+            s.decideAt !== undefined &&
+            now >= s.decideAt),
+      )
+    ) {
       this.ghosts.delete(key);
       return true;
     }
     return false;
+  }
+
+  /**
+   * Stamp the quiet-window deadline onto every stale-generation ghost
+   * the moment this generation's catch-up imports: from there, an
+   * uncovered old mark either lands (coverage decides) or falls
+   * silent past `decideAt` (presumed lost — see [`GHOST_GRACE_MS`]).
+   */
+  private stampGhostGrace(): void {
+    const decideAt = Date.now() + GHOST_GRACE_MS;
+    for (const list of this.ghosts.values())
+      for (const s of list)
+        if (s.gen < this.connGen && s.decideAt === undefined) s.decideAt = decideAt;
   }
 
   private docCovered(s: { peer: PeerID; through: number }): boolean {
@@ -753,6 +828,17 @@ export class SyncClient {
       // A pure timeout transition repaints (the marker changes state with
       // no doc update) — same posture as the ephemeral expiry sweep.
       if (flipped) this.handlers.onChange();
+      // Ghost-gated rows hold their close until a stale-generation
+      // ghost's quiet window elapses (round-10, thread 67356) — only
+      // wall-clock advance decides them, and only this tick observes
+      // it. Sweep-settle skips the no-op branch: closing a
+      // zero-watermark row on doc-equal content belongs to the open
+      // path AFTER its resend (settling before the resend deletes the
+      // row before it re-earned an evidence-bearing send — the
+      // fake-ack the zero-watermark rule exists to prevent).
+      const sizeBefore = this.pending.size;
+      this.settlePending(false, true);
+      if (this.pending.size !== sizeBefore) this.handlers.onChange();
     }, 1000);
   }
 
@@ -917,7 +1003,9 @@ export class SyncClient {
         // watermarks: the server may lead the join with an EPHEMERAL
         // snapshot (sync.rs sends it first), and a watermark is only
         // proven undeliverable once the doc holds everything the
-        // server ever accepted.
+        // server could still deliver — and the ghost quiet window
+        // starts here (round-10, thread 67356).
+        if (this.catchupPending) this.stampGhostGrace();
         this.catchupPending = false;
         this.refreshOrder();
         // Rebase BEFORE deciding tip moves: a catch-up frame can place

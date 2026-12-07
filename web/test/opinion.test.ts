@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   ERR_OPINION_SCHEMA,
   ERR_TURN_FAILURE,
+  GHOST_GRACE_MS,
   OPINION_PENDING_TIMEOUT_MS,
   SyncClient,
   TAG_EPHEMERAL,
@@ -755,9 +756,12 @@ describe("review round-5 witnesses", () => {
     // row stranded forever (Retry restages A as a no-op against the
     // converged doc: `through === 0`, silent). Peer C carries A through
     // the restarted server: the doc converges to exactly the staged
-    // text. A mark from a DEAD generation is decided once the new join
-    // is live: the join's catch-up delivers everything the server ever
-    // accepted, so an uncovered old mark means the bytes died.
+    // text. A mark from a DEAD generation is decided once the new
+    // join's catch-up lands PLUS the quiet window elapses (round-10,
+    // thread 67356: an unread buffered frame is absent from even a
+    // drained snapshot yet can still land — the window bounds that
+    // decision; a ghost that does land flips the doc while the row is
+    // still gated, and the restage causally outranks it).
     const h = harness();
     h.client.start(); // gen 1
     h.socket.openSocket();
@@ -776,7 +780,12 @@ describe("review round-5 witnesses", () => {
     c.getMovableList("sessions_order").push("S1");
     c.commit();
     h.deliverPeer(c.export({ mode: "update" })); // catch-up: doc := A
-    // Ghost gen1 < gen2: decided; doc text == staged text: settled.
+    // Ghost gen1 < gen2 but inside the quiet window: NOT yet decided —
+    // the bytes are absent from the snapshot yet a half-closed buffer
+    // could still have delivered them (round-10, thread 67356).
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Past the window, silence proves loss: the sweep tick settles it.
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
     expect(h.pending()).toEqual([]);
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
   });
@@ -933,6 +942,95 @@ describe("review round-5 witnesses", () => {
     expect(h.pending()).toEqual([]);
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText("C"));
     expect(h.server.getMap("sessions").get("S1")).toBe(sessionText("C"));
+  });
+
+  test("a snapshot exported before a late admission holds the matching rewrite until the late commit lands", () => {
+    // Round-11 (thread 4827767356) client half of the unread-frame
+    // interleave: B sits unread in the old socket's kernel buffer while
+    // the reconnecting snapshot exports the pre-B state, so the
+    // content-matching rewrite must NOT settle — the quiet-window ghost
+    // holds it. The old reader then admits B and it arrives as a LIVE
+    // update: the held row restages against B and the fleet converges
+    // on the user's A. Graceful-close TCP semantics guarantee the old
+    // reader eventually reads every buffered frame (FIN follows the
+    // bytes), so this leg — not the timeout — is the normal arrival
+    // path for the interleave's bytes.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // A synced — server and doc hold A
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B sent, never read
+    const bFrame = h.updateFrames().slice(-1)[0]!;
+    // The doc-matching rewrite rides the SAME generation: its send dies
+    // unread too, so the snapshot-time close check evaluates a DEAD
+    // attempt whose content matches — the exact case the quiet-window
+    // ghost gate exists to hold (non-vacuity: without the gate the row
+    // closes here and nothing reissues when B lands below).
+    h.client.stageOpinion("sessions", "S1", sessionText(null));
+    h.socket.close(); // dies with B and the rewrite unread server-side
+    vi.advanceTimersByTime(500); // gen 2 (offline)
+    h.socket.openSocket();
+    // Snapshot exported BEFORE the old reader admitted B: state = A.
+    h.deliverPeer(h.server.export({ mode: "snapshot" }));
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    // Content matches — and the row must still be held: the dead-gen
+    // send's quiet window is the retention (thread 69246's rule applied
+    // to the snapshot case).
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // The late admission lands: B arrives as a live update.
+    h.server.import(bFrame);
+    h.deliverPeer(bFrame);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+    // The held row survives to reissue the correction against B.
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
+  test("a matching-document offline rewrite cannot settle before its accepted predecessor is decided", () => {
+    // Round-10 (thread 69246): the same-value rewrite that RESTORES the
+    // doc's current value reuses the row's send record (sameObligation)
+    // — without ghosting the un-acked predecessor, the doc-equal row
+    // no-op-settles with NO watermark at all. Then the predecessor B —
+    // accepted by the server before the socket died, never echoed —
+    // arrives via catch-up and nothing reissues the user's A. With the
+    // predecessor ghosted, the settle is held; catch-up's B moves the
+    // doc off the intent, the restage is a REAL causal-after op, and
+    // the fleet converges on the doc's own current value — the server
+    // ends holding it.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // A synced — the doc holds A
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B
+    const frames = h.updateFrames();
+    h.server.import(frames[frames.length - 1]!); // server ACCEPTED B — no echo
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // correction A (sent, un-acked)
+    h.socket.close(); // dies before the server sees the correction
+    vi.advanceTimersByTime(500); // gen 2 (offline)
+    // Stage the doc's CURRENT value offline: same obligation as the
+    // correction, doc-equal — the no-op settle the fix must hold.
+    h.client.stageOpinion("sessions", "S1", sessionText(null));
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Reconnect; catch-up delivers the server's state: B, correction
+    // never arrived (the unread-buffer race of thread 67356 in the
+    // client-visible half).
+    h.socket.openSocket();
+    h.deliverPeer(h.server.export({ mode: "update" }));
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+    // The doc moved off the intent — the row survives and reissues.
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Drain every owed echo: the server ends holding the doc's own
+    // current value — the user's A, not the lost predecessor B.
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
   });
 
   test("an accepted un-echoed correction cannot strand a later offline rewrite", () => {
@@ -1357,6 +1455,10 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     server.getMovableList("sessions_order").push("S1");
     server.commit();
     h.deliverPeer(server.export({ mode: "update" })); // catch-up: no S2
+    // The push ghost from gen 1 is uncovered in the snapshot — inside
+    // the quiet window it stays undecided (round-10, thread 67356);
+    // past it, silence proves the bytes lost with the socket.
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
     // The entry rides along; the push may already ride THIS frame (its
     // counter sits inside the export span once the gate opens) — so the
     // row may settle immediately. Either way: never two placements.

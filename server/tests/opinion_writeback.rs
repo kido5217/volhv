@@ -522,7 +522,25 @@ async fn race_folded_offlane_smuggle_severs_whole_frame() {
 /// A same-value smuggle cannot move off-lane state beyond what it
 /// already was: the probe pins the imported span (both ops), the root
 /// value at the holder's, and the live doc + fleet end byte-identical
-/// to the no-smuggle fold either way.
+/// to the no-smuggle fold either way — INCLUDING the replica built
+/// from the base state without the holder write (round-11: inert must
+/// hold in EVERY causal order, and there the smuggled op WINS its
+/// fold): its value is the holder's literal, so the deep value equals
+/// the live doc's either way.
+///
+/// Round 10 measured WHY no gate channel can reach this class on Loro
+/// 1.19.1's facade (the pre-cleared-fork probe was built and ran): a
+/// probe fork whose off-lane keys are deleted or sentinel-overwritten
+/// commits those local ops at the doc's CURRENT frontier — strictly
+/// later lamports than the smuggled op — so the fold erases the smuggled
+/// op from the probe's final state too, and diff events are computed on
+/// final-state comparison (the `race_folded` sever fires because that
+/// frame's smuggled op WINS its fold — measured, its probe ends on the
+/// smuggled value). Op-level targets are `pub(crate)` inside
+/// loro-internal, and `ImportStatus.success` carries peer spans only —
+/// no container attribution. Severing this class needs an upstream
+/// op-inspection surface, not a gate rework: the fold-erased, zero-
+/// state-effect op replays to nothing everywhere, forever.
 #[tokio::test]
 async fn same_value_offlane_smuggle_is_state_inert_and_merges_like_a_loser() {
     let dir = TempDir::new().unwrap();
@@ -622,6 +640,46 @@ async fn same_value_offlane_smuggle_is_state_inert_and_merges_like_a_loser() {
     assert_eq!(
         root_text(&late, "parents", seed).as_deref(),
         Some("holder-value"),
+    );
+    // The other causal order (round 11, thread 4827795717): a replica
+    // holding the base WITHOUT the holder write — here the smuggled op
+    // WINS the fold (nothing concurrent), and inertness means its value
+    // equals the holder's content exactly, so the replica's deep values
+    // match the live doc root-for-root. The staged client replica is
+    // itself that base-only state (the staging fork carries the frame's
+    // ops, `client.doc` does not).
+    let base_only = LoroDoc::new();
+    base_only
+        .import(
+            &client
+                .doc
+                .export(loro::ExportMode::StateOnly(None))
+                .unwrap(),
+        )
+        .unwrap();
+    let status = base_only.import(&frame).unwrap();
+    assert!(
+        status.pending.is_none(),
+        "frame imports fully onto base-only state: {status:?}"
+    );
+    assert_eq!(
+        root_text(&base_only, "parents", seed).as_deref(),
+        Some("holder-value"),
+        "smuggled op wins this fold — its value must BE the holder content",
+    );
+    assert_eq!(
+        deep_root(&base_only, "parents"),
+        deep_root(&svc.doc(), "parents"),
+        "deep value identical to the live doc in this order too",
+    );
+    assert_eq!(
+        deep_root(&base_only, "order"),
+        deep_root(&svc.doc(), "order"),
+    );
+    assert_eq!(
+        root_text(&base_only, "sessions", "01SESSIONTWINAAAAAAAAAAAAA").as_deref(),
+        Some(session_body("Twin").as_str()),
+        "the lane half lands in this order too",
     );
 }
 
@@ -1883,11 +1941,14 @@ mod ws {
     /// kernel buffer, where TCP order puts the err bytes before the
     /// close — regardless of how the scheduler treats US. The only
     /// remaining failure mode is the SERVER task being frozen (never
-    /// reaching the breach at all), and that manifests as a 3 s read
-    /// timeout on our side: exactly the starvation regime, marked and
-    /// excused. A breach is structurally guaranteed: 26 frames exceed
-    /// the 20-token burst, and no real-elapsed flood of 26 round-trips
-    /// refills the bucket back to zero breaches.
+    /// reaching the breach at all), and that manifests as a 3 s read or
+    /// send timeout on our side — which FAILS here (round 8: an open
+    /// silent socket is the regression itself, never a skip). A breach
+    /// is structurally guaranteed: 26 frames exceed the 20-token burst,
+    /// the pump drains reads so no round-trip pacing can stretch the
+    /// flood long enough for the 10/s refill to pay the overage, and no
+    /// real-elapsed flood of 26 round-trips refills the bucket back to
+    /// zero breaches.
     #[tokio::test]
     async fn rate_breach_delivers_code_two_err_before_close_controlled() {
         let dir = TempDir::new().unwrap();

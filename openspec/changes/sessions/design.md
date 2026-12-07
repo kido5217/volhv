@@ -72,6 +72,21 @@ ops (all ops already known — benign resend) ⇒ inert drop: no persist,
 no relay, no close. Touched containers outside the allow-list (mixed
 included — the whole frame is the unit) ⇒ apply nothing, close
 (preserves today's sever semantics verbatim for content writes).
+**Zero-effect operations take the merge-loser posture (contract
+decision, review round 11):** a fully-applied operation with no
+observable effect — it changes no container value in any causal order
+(a same-value write), materializes nothing, removes nothing — is
+indistinguishable from a merge loser at Loro 1.19.1's public surface:
+`ImportStatus` reports peer counter spans, never container targets
+(op-level targets are `pub(crate)` inside loro-internal), diff events
+are computed on final-state comparison, and a probe fork pre-cleared of
+off-allow-list content still cannot see the op — the clear commits at a
+later Lamport and wins the fold, erasing the op from the probe's state
+too (measured, PR #21 round 11). Severing such an operation is not
+implementable at the surface the gate reads; tolerating it is safe:
+the operation carries no state delta, so its BLOB replays to nothing on
+every replica, present or future. The contract decision is recorded in
+the spec delta; the tested posture is the spec, not a deviation from it.
 All-clean-and-inside (the fork phase is the transport/container
 prefilter — no state-dependent checks) ⇒ take the commits guard (with
 the recovery re-check) and run the schema pass (D3) against the live

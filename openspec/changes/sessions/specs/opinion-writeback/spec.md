@@ -39,11 +39,11 @@ is dropped inertly and none is answered with an error frame.
   document, persisted in no log, and relayed to no peer
 
 ### Requirement: Peer document updates are accepted only within opinion containers
-A frame whose import fully applies but changes any container outside
-the opinion allow-list (project and session entries and their display
-orders) — mixed frames included, the whole frame is the unit — SHALL
-be a protocol violation closing the connection with nothing applied or
-relayed. Fully-applied updates confined to opinion containers SHALL
+A frame whose import fully applies but has an observable effect on any
+container outside the opinion allow-list SHALL be a protocol violation
+closing the connection with nothing applied or relayed. A fully-applied
+operation with no observable effect takes the merge-loser posture (see
+scenario). Fully-applied updates confined to opinion containers SHALL
 proceed to schema validation.
 
 #### Scenario: Content-container write severed
@@ -59,9 +59,18 @@ proceed to schema validation.
 
 #### Scenario: Mixed update applies nothing
 - **WHEN** a single update touches both an opinion container and a
-  non-opinion container
+  non-opinion container with observable effect on the latter
 - **THEN** it is severed whole, as a content-container write, with no
   partial application anywhere
+
+#### Scenario: Zero-effect touch of a non-opinion container follows the merge-loser posture
+- **WHEN** a fully-applied frame's only effect outside the allow-list
+  is an operation that changes no container value in any causal order
+  (a write of the value the container already carries)
+- **THEN** the frame is indistinguishable from a merge loser at the
+  public surface, proceeds to schema validation, and a schema-valid
+  frame is persisted and relayed — its off-allow-list operation having
+  no state effect on any replica, present or future
 
 ### Requirement: Entry schema validation rejects by shape only
 For gate-accepted updates, every created or modified entity entry SHALL
