@@ -1,0 +1,1027 @@
+//! Opinion-lane verdict matrix (sessions change, task 2.3): every gate
+//! outcome exercised at the doc-service surface (fast, deterministic),
+//! plus the per-connection rate bound at the ws surface. The gate contract
+//! under test (design D2/D3/D6): container violations and poison imports
+//! SEVER with nothing persisted or relayed; a benign full resend is INERT;
+//! shape failures answer err-4 with the connection intact; passing frames
+//! apply live, persist one block-less `loro_update` row, and relay to
+//! every peer INCLUDING the author (the echo is the commit ack).
+
+use futures_util::{SinkExt, StreamExt};
+use loro::{LoroDoc, LoroValue};
+use server::doc::{DocService, OpinionVerdict, SyncFrame};
+use server::settings::{
+    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ProjectsSettings, ServerSettings,
+    Settings,
+};
+use server::store::BlockStore;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+const ALPHA: &str = "/projects/alpha";
+const BETA: &str = "/projects/beta";
+/// Mirror of the private lane bounds (doc.rs); a drift here is a drift in
+/// the spec constant, which the bound tests below exist to catch.
+const FRAME_MAX: usize = 1024 * 1024;
+const ENTRY_MAX: usize = 64 * 1024;
+
+fn settings(path: &std::path::Path) -> Settings {
+    Settings {
+        llm: LlmSettings {
+            url: "https://x.test".into(),
+            model_id: "m".into(),
+            key: None,
+        },
+        log: LogSettings::default(),
+        database: DatabaseSettings {
+            url: format!("sqlite://{}", path.display()),
+        },
+        server: ServerSettings {
+            listen: DEFAULT_LISTEN.into(),
+        },
+        projects: ProjectsSettings {
+            roots: vec![ALPHA.into(), BETA.into()],
+        },
+    }
+}
+
+async fn open_store(dir: &TempDir) -> Arc<BlockStore> {
+    Arc::new(
+        BlockStore::open(&settings(&dir.path().join("lane.db")))
+            .await
+            .unwrap(),
+    )
+}
+
+/// Boot a service with the [projects] roots the serve command threads;
+/// the store handle comes back too for the row-count assertions.
+async fn service(dir: &TempDir) -> (DocService, Arc<BlockStore>) {
+    let store = open_store(dir).await;
+    let mut svc = DocService::open(store.clone()).await.unwrap();
+    svc.with_project_roots(vec![ALPHA.into(), BETA.into()]);
+    (svc, store)
+}
+
+/// A disposable replica: stage writes on a fork, export since the synced
+/// doc's VV — the exact client-side shape of the staging lane. The doc
+/// advances ONLY on the ack echo: a rejected frame's bytes must never
+/// enter the synced doc, or the next stage would depend on an op the
+/// server never applied (#478).
+struct Rep {
+    doc: LoroDoc,
+}
+
+impl Rep {
+    fn new() -> Rep {
+        Rep {
+            doc: LoroDoc::new(),
+        }
+    }
+
+    fn stage(&self, write: impl FnOnce(&LoroDoc)) -> Vec<u8> {
+        self.stage_tracking(write).0
+    }
+
+    /// Stage, export, and report the staging frontiers — the ack
+    /// watermark the web lane tracks (design D4).
+    fn stage_tracking(&self, write: impl FnOnce(&LoroDoc)) -> (Vec<u8>, Vec<loro::ID>) {
+        let floor = self
+            .doc
+            .frontiers_to_vv(&self.doc.state_frontiers())
+            .unwrap_or_default();
+        let staging = self.doc.fork();
+        write(&staging);
+        let want: Vec<loro::ID> = staging.state_frontiers().iter().collect();
+        let bytes = staging
+            .export(loro::ExportMode::updates(&floor))
+            .expect("staged export");
+        (bytes, want)
+    }
+
+    /// The author's view after the ack: fold the relayed echo back in.
+    fn ack(&mut self, bytes: &[u8]) {
+        self.doc.import(bytes).unwrap();
+    }
+}
+
+fn insert_session<'a>(id: &'a str, body: &'a str) -> impl FnOnce(&LoroDoc) + 'a {
+    move |doc: &LoroDoc| {
+        doc.get_map("sessions").insert(id, body).unwrap();
+    }
+}
+
+fn project_json(name: &str, path: &str) -> String {
+    format!(
+        "{{\"name\":{},\"path\":{}}}",
+        serde_json::to_string(name).unwrap(),
+        serde_json::to_string(path).unwrap()
+    )
+}
+
+/// A valid session entry in the web codec's exact wire shape (D3): keys
+/// `project`/`title`/`tip`; the referenced project deliberately dangles
+/// — the gate is existence-blind for refs (D3).
+fn session_body(title: &str) -> String {
+    format!(
+        "{{\"project\":\"01PARENT000000000000000000\",\"title\":{},\"tip\":null}}",
+        serde_json::to_string(title).unwrap()
+    )
+}
+
+fn insert_project<'a>(id: &'a str, title: &'a str, path: &'a str) -> impl FnOnce(&LoroDoc) + 'a {
+    move |doc: &LoroDoc| {
+        doc.get_map("projects")
+            .insert(id, project_json(title, path).as_str())
+            .unwrap();
+    }
+}
+
+async fn update_rows(store: &BlockStore) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM loro_update")
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+async fn block_rows(store: &BlockStore) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM block")
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+/// Read a root's deep value without materializing an absent container
+/// (`get_map` would CREATE one — the exact trap the lane gate avoids).
+fn deep_root(doc: &LoroDoc, name: &str) -> Option<LoroValue> {
+    let LoroValue::Map(roots) = doc.get_deep_value() else {
+        panic!("deep value is not a map of roots");
+    };
+    roots.get(name).cloned()
+}
+
+fn deep_entry(doc: &LoroDoc, map: &str, id: &str) -> Option<serde_json::Value> {
+    let LoroValue::Map(entries) = deep_root(doc, map)? else {
+        return None;
+    };
+    let LoroValue::String(text) = entries.get(id)? else {
+        return None;
+    };
+    serde_json::from_str(text.as_str()).ok()
+}
+
+/// Collect the Update frames a subscriber saw since the last drain.
+fn drain_updates(rx: &mut tokio::sync::broadcast::Receiver<SyncFrame>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        if let SyncFrame::Update(bytes) = frame {
+            out.push(bytes.to_vec());
+        }
+    }
+    out
+}
+
+fn reason(v: &OpinionVerdict) -> &str {
+    match v {
+        OpinionVerdict::Rejected(r) | OpinionVerdict::Sever(r) | OpinionVerdict::Failed(r) => r,
+        OpinionVerdict::Clean | OpinionVerdict::Applied | OpinionVerdict::Inert => "",
+    }
+}
+
+// ---------------------------------------------------------------- severals
+
+#[tokio::test]
+async fn content_write_severs_with_nothing_applied_or_persisted() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    let rep = Rep::new();
+    let frame = rep.stage(|doc| {
+        doc.get_movable_list("order")
+            .push("not-an-opinion")
+            .unwrap();
+    });
+    let v = svc.apply_opinion_frame(&frame).await;
+    assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
+    assert!(reason(&v).contains("order"), "{}", reason(&v));
+    assert_eq!(update_rows(&store).await, 0);
+    assert_eq!(block_rows(&store).await, 0);
+    assert!(drain_updates(&mut rx).is_empty(), "nothing relayed");
+    assert!(deep_root(&svc.doc(), "order").is_none_or(|v| matches!(
+        v,
+        LoroValue::List(l) if l.is_empty()
+    )));
+}
+
+#[tokio::test]
+async fn mixed_frame_severs_whole() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    let rep = Rep::new();
+    // One frame: a legal session entry AND an order-list (placement) push.
+    let frame = rep.stage(|doc| {
+        doc.get_map("sessions")
+            .insert("01SESSIONMIXEDAAAAAAAAAAA", session_body("Mix").as_str())
+            .unwrap();
+        doc.get_movable_list("order").push("smuggled").unwrap();
+    });
+    // Atomicity witness: the WHOLE live document must be byte-stable
+    // across a sever — frontiers and every container the frame touched.
+    let before = svc.doc().state_frontiers();
+    assert!(matches!(
+        svc.apply_opinion_frame(&frame).await,
+        OpinionVerdict::Sever(_)
+    ));
+    assert_eq!(
+        svc.doc().state_frontiers(),
+        before,
+        "a severed frame mutated the live doc"
+    );
+    // SEVERED WHOLE: the opinion half must not have landed either.
+    assert!(deep_entry(&svc.doc(), "sessions", "01SESSIONMIXEDAAAAAAAAAAA").is_none());
+    assert!(deep_root(&svc.doc(), "order").is_none_or(|v| matches!(
+        v,
+        LoroValue::List(l) if l.is_empty()
+    )));
+    assert_eq!(update_rows(&store).await, 0);
+    assert!(drain_updates(&mut rx).is_empty());
+}
+
+#[tokio::test]
+async fn garbage_frames_sever_and_their_bytes_never_persist() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+
+    // Undecodable.
+    assert!(matches!(
+        svc.apply_opinion_frame(&[0u8, 255, 127, 9, 9, 9]).await,
+        OpinionVerdict::Sever(_)
+    ));
+
+    // Dependency-less: op2 exported alone, its dep op1 never delivered.
+    let rep = Rep::new();
+    let op1 = rep.stage(|doc| {
+        doc.get_map("sessions")
+            .insert("01SESSIONDEP1AAAAAAAAAAAA", session_body("Dep1").as_str())
+            .unwrap();
+    });
+    let dep_doc = LoroDoc::new();
+    dep_doc.import(&op1).unwrap(); // the author HAS op1; the server does not
+    let floor = dep_doc
+        .frontiers_to_vv(&dep_doc.state_frontiers())
+        .unwrap_or_default();
+    let staging = dep_doc.fork();
+    staging
+        .get_map("sessions")
+        .insert("01SESSIONDEP2AAAAAAAAAAAA", session_body("Dep2").as_str())
+        .unwrap();
+    let orphan = staging
+        .export(loro::ExportMode::updates(&floor))
+        .expect("orphan export");
+    let v = svc.apply_opinion_frame(&orphan).await;
+    assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
+    assert!(reason(&v).contains("pending"), "{}", reason(&v));
+
+    // Resend-with-gaps: a valid prefix plus the same orphan in one frame —
+    // the gap survives the batch, the whole frame severs. (Loro update
+    // blobs are not a concatenation format: two exported blobs pasted
+    // into one byte string import as NOTHING — probed: success empty,
+    // pending empty, doc untouched. An earlier "partial import" fixture
+    // rewrite fell for exactly that, and the real single-blob partial is
+    // built below.)
+    let mut both = op1.clone();
+    both.extend_from_slice(&orphan);
+    let before = svc.doc().state_frontiers();
+    let v = svc.apply_opinion_frame(&both).await;
+    assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
+    assert_eq!(
+        svc.doc().state_frontiers(),
+        before,
+        "the gapped frame mutated the live doc"
+    );
+
+    // Genuine PARTIAL import, one blob (#7284). Loro stamps every op
+    // with its author-time causal deps, so ORDER IS EVERYTHING: the
+    // independent projects write is authored on an empty doc (deps = ∅,
+    // self-contained), and only AFTER it the sessions chain from the
+    // other peer arrives — the orphan sessions write authored next
+    // carries deps on the foreign peer's ops. Exporting with a floor VV
+    // that covers the foreign peer ships the blob WITHOUT those deps:
+    // a fresh receiver applies the projects half and leaves the
+    // dependency-less sessions write in the pending store — one blob,
+    // half-applied for real.
+    let floor = dep_doc
+        .frontiers_to_vv(&dep_doc.state_frontiers())
+        .unwrap_or_default(); // covers the sessions author's ops
+    let full = LoroDoc::new();
+    full.get_map("projects")
+        .insert(
+            "01PROJECTSOLOAAAAAAAAAAAA",
+            project_json("Solo", &format!("{ALPHA}/solo")).as_str(),
+        )
+        .unwrap(); // authored FIRST: deps empty, rides self-contained
+    full.import(&op1).unwrap(); // foreign ops land BEFORE the orphan
+    full.get_map("sessions")
+        .insert("01SESSIONDEP2AAAAAAAAAAAA", session_body("Dep2").as_str())
+        .unwrap(); // deps cite the ops the floor will hide
+    let partial = full
+        .export(loro::ExportMode::updates(&floor))
+        .expect("partial export");
+    // Fixture sanity on a disposable replica: the blob must HALF-apply.
+    let probe = LoroDoc::new();
+    let detail = probe
+        .import_batch_detailed(std::slice::from_ref(&partial))
+        .expect("probe import");
+    assert!(
+        !detail.status.success.is_empty(),
+        "fixture must apply the self-contained half"
+    );
+    assert!(
+        detail.status.pending.is_some(),
+        "fixture must leave the orphan half pending"
+    );
+    assert!(
+        probe
+            .get_map("projects")
+            .get("01PROJECTSOLOAAAAAAAAAAAA")
+            .is_some(),
+        "the applied half must be VISIBLE on the probe"
+    );
+    assert!(
+        probe
+            .get_map("sessions")
+            .get("01SESSIONDEP2AAAAAAAAAAAA")
+            .is_none(),
+        "the orphan half must NOT be in the probe doc"
+    );
+    // The gate must sever on the pending half and commit NEITHER op —
+    // the half that would apply on a guardless import included (#475:
+    // nothing persists on a severed frame).
+    let before = svc.doc().state_frontiers();
+    let v = svc.apply_opinion_frame(&partial).await;
+    assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
+    assert!(reason(&v).contains("pending"), "{}", reason(&v));
+    assert_eq!(
+        svc.doc().state_frontiers(),
+        before,
+        "the half-applied frame mutated the live doc"
+    );
+    assert!(deep_entry(&svc.doc(), "projects", "01PROJECTSOLOAAAAAAAAAAAA").is_none());
+    assert!(deep_entry(&svc.doc(), "sessions", "01SESSIONDEP1AAAAAAAAAAAA").is_none());
+    assert!(deep_entry(&svc.doc(), "sessions", "01SESSIONDEP2AAAAAAAAAAAA").is_none());
+
+    assert_eq!(update_rows(&store).await, 0);
+    assert!(drain_updates(&mut rx).is_empty());
+    assert!(deep_root(&svc.doc(), "sessions").is_none_or(|v| matches!(
+        v,
+        LoroValue::Map(m) if m.is_empty()
+    )));
+}
+
+#[tokio::test]
+async fn oversized_frame_severs_before_any_doc_work() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let junk = vec![7u8; FRAME_MAX + 1];
+    let v = svc.apply_opinion_frame(&junk).await;
+    assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
+    assert!(reason(&v).contains("exceeds"), "{}", reason(&v));
+    assert_eq!(update_rows(&store).await, 0);
+}
+
+#[tokio::test]
+async fn recovery_required_severs_every_frame_including_benign_duplicates() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rep = Rep::new();
+    let frame = rep.stage(insert_session(
+        "01SESSIONRECOVAAAAAAAAAAAA",
+        &session_body("R"),
+    ));
+    assert!(matches!(
+        svc.apply_opinion_frame(&frame).await,
+        OpinionVerdict::Applied
+    ));
+    rep.ack(&frame);
+    svc.set_recovery_required();
+    // A fresh write during recovery: sever.
+    let later = rep.stage(insert_session(
+        "01SESSIONRECOV2AAAAAAAAAA",
+        &session_body("R2"),
+    ));
+    assert!(matches!(
+        svc.apply_opinion_frame(&later).await,
+        OpinionVerdict::Sever(_)
+    ));
+    // The same-bytes benign resend, inert in any other state, also severs:
+    // recovery precedes every other lane outcome.
+    assert!(matches!(
+        svc.apply_opinion_frame(&frame).await,
+        OpinionVerdict::Sever(_)
+    ));
+    assert_eq!(
+        update_rows(&store).await,
+        1,
+        "only the pre-flag write persisted"
+    );
+}
+
+// ---------------------------------------------------------------- inert
+
+#[tokio::test]
+async fn benign_full_resend_is_inert() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    let mut rep = Rep::new();
+    let frame = rep.stage(insert_session(
+        "01SESSIONDUPAAAAAAAAAAAAA",
+        &session_body("Dup"),
+    ));
+    assert!(matches!(
+        svc.apply_opinion_frame(&frame).await,
+        OpinionVerdict::Applied
+    ));
+    assert_eq!(drain_updates(&mut rx).len(), 1, "one relay for the apply");
+    rep.ack(&frame);
+    // Exact resend: everything already known — no row, no relay, no close.
+    assert!(matches!(
+        svc.apply_opinion_frame(&frame).await,
+        OpinionVerdict::Inert
+    ));
+    assert_eq!(update_rows(&store).await, 1);
+    assert!(
+        drain_updates(&mut rx).is_empty(),
+        "the inert frame relayed nothing"
+    );
+}
+
+#[tokio::test]
+async fn order_lists_tolerate_missing_duplicate_and_dead_ids() {
+    // D3: "ids pointing at missing or tombstoned entries are tolerated
+    // (renderers filter)" — and a duplicate id is the client's DESIGNED
+    // re-fork replay artifact (D4), never schema poison. A frame whose
+    // order list carries a dangling id, a tombstoned id, and the same id
+    // twice must APPLY.
+    let dir = TempDir::new().unwrap();
+    let (svc, _store) = service(&dir).await;
+    let mut rep = Rep::new();
+    let dead = "01PROJECTDEADAAAAAAAAAAAA";
+    let f = rep.stage(insert_project(dead, "Dead", &format!("{ALPHA}/dead")));
+    assert!(matches!(
+        svc.apply_opinion_frame(&f).await,
+        OpinionVerdict::Applied
+    ));
+    rep.ack(&f);
+    let tomb = rep.stage(|doc| {
+        doc.get_map("projects")
+            .insert(
+                dead,
+                format!(r#"{{"name":"Dead","path":"{ALPHA}/dead","deleted":true}}"#).as_str(),
+            )
+            .unwrap();
+    });
+    assert!(matches!(
+        svc.apply_opinion_frame(&tomb).await,
+        OpinionVerdict::Applied
+    ));
+    rep.ack(&tomb);
+    let messy = rep.stage(|doc| {
+        let list = doc.get_movable_list("projects_order");
+        list.push("01NEVEREXISTEDAAAAAAAAAAAAA").unwrap(); // missing
+        list.push(dead).unwrap(); // tombstoned
+        list.push(dead).unwrap(); // duplicate (replay artifact)
+    });
+    let v = svc.apply_opinion_frame(&messy).await;
+    assert!(
+        matches!(v, OpinionVerdict::Applied),
+        "D3 tolerates missing/dead/duplicate order ids, got {v:?}: {}",
+        reason(&v)
+    );
+}
+
+// ------------------------------------------------------------ apply path
+
+#[tokio::test]
+async fn clean_update_applies_persists_blockless_and_relays_to_everyone() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    // Two peers plus the author's SECOND connection — the relay must
+    // reach all of them, the author included (the echo is the ack, D4).
+    let mut a2 = svc.subscribe_frames();
+    let mut p1 = svc.subscribe_frames();
+    let mut p2 = svc.subscribe_frames();
+
+    let rep = Rep::new();
+    let frame = rep.stage(|doc| {
+        doc.get_map("projects")
+            .insert(
+                "01PROJECTCLEANAAAAAAAAAAA",
+                project_json("Clean", &format!("{ALPHA}/work")).as_str(),
+            )
+            .unwrap();
+        doc.get_movable_list("projects_order")
+            .push("01PROJECTCLEANAAAAAAAAAAA")
+            .unwrap();
+    });
+    assert!(matches!(
+        svc.apply_opinion_frame(&frame).await,
+        OpinionVerdict::Applied
+    ));
+    assert_eq!(update_rows(&store).await, 1, "exactly one update row");
+    assert_eq!(block_rows(&store).await, 0, "no block row for an opinion");
+    for rx in [&mut a2, &mut p1, &mut p2] {
+        let got = drain_updates(rx);
+        assert_eq!(got.len(), 1, "every connection got the frame");
+        assert_eq!(got[0], frame[..], "the relay is the frame's own bytes");
+    }
+    // Applied to the LIVE doc with the exact entity text.
+    assert_eq!(
+        deep_entry(&svc.doc(), "projects", "01PROJECTCLEANAAAAAAAAAAA").unwrap()["path"],
+        format!("{ALPHA}/work")
+    );
+}
+
+#[tokio::test]
+async fn unknown_fields_and_absurd_values_relay_verbatim() {
+    let dir = TempDir::new().unwrap();
+    let (svc, _store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    let rep = Rep::new();
+    let body = r#"{"title":"🎉 <script>alert(1)</script> \"quoted\"","project":"01NOSUCHPROJECTAAAAAAAAAAAA","tip":null,"future":{"nested":[1,2,3]},"deleted":true,"weird":-0.0}"#;
+    let frame = rep.stage(insert_session("01SESSIONWEIRDAAAAAAAAAAA", body));
+    let v = svc.apply_opinion_frame(&frame).await;
+    assert!(matches!(v, OpinionVerdict::Applied), "got {v:?}");
+    let got = drain_updates(&mut rx);
+    assert_eq!(got[0], frame[..], "relay is byte-exact, never rewritten");
+    let landed = deep_entry(&svc.doc(), "sessions", "01SESSIONWEIRDAAAAAAAAAAA").unwrap();
+    assert_eq!(landed["future"]["nested"][2], 3, "unknown fields survive");
+    assert_eq!(
+        landed["project"], "01NOSUCHPROJECTAAAAAAAAAAAA",
+        "dangling project refs pass — the server stays blind to refs"
+    );
+}
+
+// ------------------------------------------------------- err-4 (shape)
+
+#[tokio::test]
+async fn shape_failures_reject_without_apply_and_lane_stays_live() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    let rep = Rep::new();
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("01SESSIONBADAAAAAAAAAAAAA", r#"{"project":"x"}"#, "title"),
+        (
+            "01SESSIONNOTDELAAAAAAAAAA",
+            r#"{"project":"01PARENT000000000000000000","title":"ND","tip":null,"deleted":false}"#,
+            "deleted",
+        ),
+        ("01SESSIONNOJSONAAAAAAAAAA", "not json at all", "JSON"),
+        (
+            "01SESSIONNOTIPAAAAAAAAAAA",
+            r#"{"project":"01PARENT000000000000000000","title":"Ghost","tip":"01NOTACOMMITTEDBLOCKAAAAAAAA"}"#,
+            "not a committed block",
+        ),
+        (
+            "01SESSIONNOKEYTIPAAAAAAAA",
+            r#"{"project":"01PARENT000000000000000000","title":"NoKey"}"#,
+            "`tip`",
+        ),
+    ];
+    for (id, body, needle) in cases {
+        let frame = rep.stage(insert_session(id, body));
+        let v = svc.apply_opinion_frame(&frame).await;
+        assert!(matches!(v, OpinionVerdict::Rejected(_)), "{id}: got {v:?}");
+        assert!(reason(&v).contains(needle), "{id}: {}", reason(&v));
+    }
+
+    // Oversized entry (past the 64 KiB bound).
+    let huge = session_body(&"x".repeat(ENTRY_MAX));
+    let big = rep.stage(insert_session("01SESSIONHUGEAAAAAAAAAAAA", &huge));
+    let v = svc.apply_opinion_frame(&big).await;
+    assert!(matches!(v, OpinionVerdict::Rejected(_)), "got {v:?}");
+    assert!(reason(&v).contains("bytes"), "{}", reason(&v));
+
+    // Nothing landed, nothing persisted, the lane is still live: a valid
+    // write after five shape failures applies.
+    assert_eq!(update_rows(&store).await, 0);
+    assert!(drain_updates(&mut rx).is_empty());
+    let good = rep.stage(insert_session(
+        "01SESSIONAFTERAAAAAAAAAAA",
+        &session_body("After"),
+    ));
+    assert!(matches!(
+        svc.apply_opinion_frame(&good).await,
+        OpinionVerdict::Applied
+    ));
+}
+
+// ------------------------------------------------------- path discipline
+
+#[tokio::test]
+async fn path_grammar_matrix() {
+    let dir = TempDir::new().unwrap();
+    let (svc, _store) = service(&dir).await;
+    let mut rep = Rep::new();
+
+    // Each rejection stages a FRESH id against the un-advanced replica:
+    // rejected bytes never enter the synced doc, so no dep chains form.
+    let rejects: Vec<(&str, String, &str)> = vec![
+        ("01PROJECTOUTSIDEAAAAA", "/etc/passwd".into(), "not below"),
+        (
+            "01PROJECTLOOKALIKEAAAA",
+            format!("{ALPHA}X/sub"),
+            "not below",
+        ),
+        (
+            "01PROJECTRELATIVEAAA",
+            "projects/alpha/x".into(),
+            "absolute",
+        ),
+        (
+            "01PROJECTDOTDOTAAAAAA",
+            format!("{ALPHA}/../beta"),
+            "forbidden",
+        ),
+        (
+            "01PROJECTDOTDOTOUTAAA",
+            "/projects/../beta".into(),
+            "forbidden",
+        ),
+        (
+            // A trailing slash is NORMALIZED (D3 `/a/b` = `/a/b/`), not
+            // a grammar error — so this must fail on ROOTS, proving
+            // normalization did not smuggle it under ALPHA.
+            "01PROJECTTRAILINGAAAA",
+            format!("{ALPHA}X/sub/"),
+            "not below",
+        ),
+        (
+            "01PROJECTDOUBLESLASHA",
+            "/projects//alpha".into(),
+            "empty component",
+        ),
+    ];
+    for (id, path, needle) in &rejects {
+        let frame = rep.stage(insert_project(id, "P", path));
+        let v = svc.apply_opinion_frame(&frame).await;
+        assert!(
+            matches!(v, OpinionVerdict::Rejected(_)),
+            "{path}: got {v:?}"
+        );
+        assert!(reason(&v).contains(needle), "{path}: {}", reason(&v));
+    }
+
+    // Exact match of a declared root is accepted…
+    let at_root = rep.stage(insert_project("01PROJECTATROOTAAAAAA", "Root", ALPHA));
+    assert!(matches!(
+        svc.apply_opinion_frame(&at_root).await,
+        OpinionVerdict::Applied
+    ));
+    rep.ack(&at_root);
+    // …and a path below a declared root needs nothing on disk (existence
+    // is never checked — the whole lane touches no filesystem).
+    let deep_nonexistent = rep.stage(insert_project(
+        "01PROJECTDEEPNODISKAAAA",
+        "Deep",
+        &format!("{ALPHA}/definitely/not/on/disk"),
+    ));
+    let v = svc.apply_opinion_frame(&deep_nonexistent).await;
+    assert!(
+        matches!(v, OpinionVerdict::Applied),
+        "declared-root paths need no disk existence, got {v:?}: {}",
+        reason(&v)
+    );
+}
+
+#[tokio::test]
+async fn path_uniqueness_matrix() {
+    let dir = TempDir::new().unwrap();
+    let (svc, _store) = service(&dir).await;
+    let mut rep = Rep::new();
+
+    // Create p1 at /alpha/x.
+    let p1 = "01PROJECTUNI1AAAAAAAAAA";
+    let f = rep.stage(insert_project(p1, "One", &format!("{ALPHA}/x")));
+    assert!(matches!(
+        svc.apply_opinion_frame(&f).await,
+        OpinionVerdict::Applied
+    ));
+    rep.ack(&f);
+
+    // Create p2 at the same live path: rejected (create).
+    let p2 = "01PROJECTUNI2AAAAAAAAAA";
+    let f = rep.stage(insert_project(p2, "Two", &format!("{ALPHA}/x")));
+    let before = svc.doc().state_frontiers();
+    let v = svc.apply_opinion_frame(&f).await;
+    assert!(matches!(v, OpinionVerdict::Rejected(_)), "got {v:?}");
+    assert!(reason(&v).contains("unique"), "{}", reason(&v));
+    assert_eq!(
+        svc.doc().state_frontiers(),
+        before,
+        "a rejected frame mutated the live doc"
+    );
+    assert!(deep_entry(&svc.doc(), "projects", p2).is_none());
+
+    // p2 lives at its own path…
+    let own = rep.stage(insert_project(p2, "Two", &format!("{ALPHA}/y")));
+    assert!(matches!(
+        svc.apply_opinion_frame(&own).await,
+        OpinionVerdict::Applied
+    ));
+    rep.ack(&own);
+    // …re-pointing it onto p1's live path: same refusal (re-point).
+    let f = rep.stage(insert_project(p2, "Two", &format!("{ALPHA}/x")));
+    let before = svc.doc().state_frontiers();
+    let v = svc.apply_opinion_frame(&f).await;
+    assert!(matches!(v, OpinionVerdict::Rejected(_)), "got {v:?}");
+    assert!(reason(&v).contains("unique"), "{}", reason(&v));
+    assert_eq!(
+        svc.doc().state_frontiers(),
+        before,
+        "a rejected re-point mutated the live doc"
+    );
+    assert!(
+        deep_entry(&svc.doc(), "projects", p2)
+            .is_some_and(|e| e.get("path").and_then(|p| p.as_str()) == Some(&format!("{ALPHA}/y"))),
+        "the rejected re-point must leave p2 on its own path"
+    );
+
+    // Two same-path creates INSIDE ONE frame: the projected-state check
+    // sees both and refuses the frame whole — BOTH twins, not one.
+    let before = svc.doc().state_frontiers();
+    let both = rep.stage(|doc| {
+        doc.get_map("projects")
+            .insert(
+                "01PROJECTTWINLAAAAAAAAA",
+                project_json("L", &format!("{ALPHA}/twin")).as_str(),
+            )
+            .unwrap();
+        doc.get_map("projects")
+            .insert(
+                "01PROJECTTWINRAAAAAAAAA",
+                project_json("R", &format!("{ALPHA}/twin")).as_str(),
+            )
+            .unwrap();
+    });
+    let v = svc.apply_opinion_frame(&both).await;
+    assert!(matches!(v, OpinionVerdict::Rejected(_)), "got {v:?}");
+    assert!(reason(&v).contains("unique"), "{}", reason(&v));
+    assert_eq!(
+        svc.doc().state_frontiers(),
+        before,
+        "the twin-create rejection mutated the live doc"
+    );
+    assert!(deep_entry(&svc.doc(), "projects", "01PROJECTTWINLAAAAAAAAA").is_none());
+    assert!(deep_entry(&svc.doc(), "projects", "01PROJECTTWINRAAAAAAAAA").is_none());
+
+    // Delete frees the folder: tombstone p1, then claim its path.
+    let f = rep.stage(|doc| {
+        doc.get_map("projects")
+            .insert(
+                p1,
+                format!(r#"{{"name":"One","path":"{ALPHA}/x","deleted":true}}"#).as_str(),
+            )
+            .unwrap();
+    });
+    assert!(matches!(
+        svc.apply_opinion_frame(&f).await,
+        OpinionVerdict::Applied
+    ));
+    rep.ack(&f);
+    let claim = rep.stage(insert_project(
+        "01PROJECTCLAIMAAAAAAA",
+        "Claim",
+        &format!("{ALPHA}/x"),
+    ));
+    let v = svc.apply_opinion_frame(&claim).await;
+    assert!(
+        matches!(v, OpinionVerdict::Applied),
+        "a tombstoned project does not hold its path, got {v:?}: {}",
+        reason(&v)
+    );
+    rep.ack(&claim);
+
+    // Undelete p1 into the since-claimed folder: rejected (undelete).
+    let undelete = rep.stage(insert_project(p1, "One", &format!("{ALPHA}/x")));
+    let before = svc.doc().state_frontiers();
+    let v = svc.apply_opinion_frame(&undelete).await;
+    assert!(matches!(v, OpinionVerdict::Rejected(_)), "got {v:?}");
+    assert!(reason(&v).contains("unique"), "{}", reason(&v));
+    assert_eq!(
+        svc.doc().state_frontiers(),
+        before,
+        "the undelete rejection mutated the live doc"
+    );
+    assert!(
+        deep_entry(&svc.doc(), "projects", p1)
+            .is_some_and(|e| e.get("deleted").and_then(|d| d.as_bool()) == Some(true)),
+        "the rejected undelete must leave p1 tombstoned"
+    );
+
+    // D3 normalization: the `/a/b` == `/a/b/` EQUALITY holds — the
+    // trailing-slash spelling of p2's live `/alpha/y` passes grammar and
+    // loses the uniqueness contest against p2 (the spelling the spec
+    // legalizes is accepted, and no near-name twin can form beside it).
+    let slash = rep.stage(insert_project(
+        "01PROJECTSLASHEQAAAAA",
+        "Eq",
+        &format!("{ALPHA}/y/"),
+    ));
+    let v = svc.apply_opinion_frame(&slash).await;
+    assert!(
+        matches!(v, OpinionVerdict::Rejected(_)),
+        "got {v:?}: {}",
+        reason(&v)
+    );
+    assert!(
+        reason(&v).contains("unique"),
+        "must lose on normalized-path uniqueness, not grammar: {}",
+        reason(&v)
+    );
+}
+
+// ------------------------------------------------------------ restart
+
+#[tokio::test]
+async fn restart_replay_carries_entities_to_a_fresh_service() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir).await;
+    let mut svc = DocService::open(store.clone()).await.unwrap();
+    svc.with_project_roots(vec![ALPHA.into(), BETA.into()]);
+    let rep = Rep::new();
+    let f = rep.stage(|doc| {
+        doc.get_map("sessions")
+            .insert(
+                "01SESSIONRESTARTAAAAAAA",
+                // Byte-exact `encodeEntry` output for a SessionEntry — the
+                // canonical field order the web codec emits (JSON key
+                // insertion order): the same bytes a browser sends.
+                r#"{"project":"01PARENT000000000000000000","title":"Persisted","tip":null}"#,
+            )
+            .unwrap();
+        doc.get_movable_list("sessions_order")
+            .push("01SESSIONRESTARTAAAAAAA")
+            .unwrap();
+    });
+    assert!(matches!(
+        svc.apply_opinion_frame(&f).await,
+        OpinionVerdict::Applied
+    ));
+    drop(svc);
+
+    // Fresh boot from the same store: the boot replay must restore entity
+    // state — block-less rows included.
+    let svc2 = DocService::open(store).await.unwrap();
+    assert_eq!(
+        deep_entry(&svc2.doc(), "sessions", "01SESSIONRESTARTAAAAAAA").unwrap()["title"],
+        "Persisted"
+    );
+}
+
+// ------------------------------------------------- ws-level rate bound
+
+mod ws {
+    use super::*;
+    use server::app::AppState;
+    use server::provider::ScriptedProvider;
+    use server::sync::{TAG_ERR, TAG_HELLO, TAG_UPDATE, hello_payload};
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+    async fn serve(dir: &TempDir) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let state = Arc::new(
+            AppState::with_project_roots(
+                open_store(dir).await,
+                Arc::new(ScriptedProvider::new("x").chunk_size(8)),
+                vec![ALPHA.into(), BETA.into()],
+            )
+            .await
+            .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = state.router();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (addr, handle)
+    }
+
+    async fn join(
+        addr: SocketAddr,
+    ) -> (
+        WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+        LoroDoc,
+    ) {
+        let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let doc = LoroDoc::new();
+        let vv = doc
+            .frontiers_to_vv(&doc.state_frontiers())
+            .unwrap_or_default()
+            .encode();
+        let mut hello = vec![TAG_HELLO];
+        hello.append(&mut hello_payload(loro::LORO_VERSION, &vv));
+        ws.send(Message::Binary(hello.into())).await.unwrap();
+        (ws, doc)
+    }
+
+    /// Per-connection token bucket (burst 20, +10/s): a 120-frame flood
+    /// must breach — surviving 120 would take TEN seconds of refill, so
+    /// even a pathologically loaded CI (frames processed slower than the
+    /// socket delivers them) cannot drain the bucket faster than it is
+    /// emptied. The loop exits early once the server severs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn opinion_rate_breach_severs_and_spares_other_peers() {
+        let dir = TempDir::new().unwrap();
+        let (addr, server) = serve(&dir).await;
+        let (mut a, a_doc) = join(addr).await;
+        // B joins BEFORE the flood: a peer connected only after A closed
+        // proves nothing about connections alive during the breach — if
+        // the rate-limit path ever severed every peer, this ordering is
+        // what catches it.
+        let (mut b, b_doc) = join(addr).await;
+
+        let rep = Rep { doc: a_doc };
+        for i in 0..120u32 {
+            let id = format!("01SESSIONRATE{i:013}");
+            let frame = rep.stage(move |doc| {
+                doc.get_map("sessions")
+                    .insert(id.as_str(), session_body("Rate").as_str())
+                    .unwrap();
+            });
+            let mut f = vec![TAG_UPDATE];
+            f.extend_from_slice(&frame);
+            // Post-sever sends fail — the flood outlives the connection.
+            if a.send(Message::Binary(f.into())).await.is_err() {
+                break;
+            }
+        }
+        // A must see the RATE-LIMIT err frame (code 2, rate reason)
+        // before the close: any close would pass a weaker witness, but
+        // a protocol regression that severs on the FIRST valid opinion
+        // carries a different reason — the name of the cause is the
+        // contract.
+        let mut saw_err = false;
+        let mut saw_close = false;
+        for _ in 0..256 {
+            match tokio::time::timeout(Duration::from_secs(5), a.next()).await {
+                Ok(Some(Ok(Message::Binary(f)))) => {
+                    if f.first() == Some(&TAG_ERR) {
+                        let code = f.get(1).copied().unwrap_or(0);
+                        let reason = String::from_utf8_lossy(&f[2..]).to_string();
+                        assert_eq!(code, 2, "rate sever carried code {code}: {reason}");
+                        assert!(reason.contains("rate"), "unexpected sever reason: {reason}");
+                        saw_err = true;
+                    }
+                }
+                Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) => {
+                    saw_close = true;
+                    break;
+                }
+                Ok(Some(Ok(_))) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(saw_err, "A was closed with no rate-limit err frame");
+        assert!(saw_close, "the abuser's connection was never severed");
+
+        // B's ORIGINAL socket — open across the whole flood — still
+        // commits and gets its echo: one connection's bucket is global
+        // to that connection only.
+        let rep = Rep { doc: b_doc };
+        let (frame, want) = rep.stage_tracking(|doc| {
+            doc.get_map("sessions")
+                .insert("01SESSIONSPAREDAAAAAAAA", session_body("Spared").as_str())
+                .unwrap();
+        });
+        let mut f = vec![TAG_UPDATE];
+        f.extend_from_slice(&frame);
+        b.send(Message::Binary(f.into())).await.unwrap();
+        // The ack is frontier coverage (B's join catch-up carries the
+        // 20 accepted flood entries — presence of the key proves nothing).
+        let mut acked = false;
+        for _ in 0..32 {
+            let have = rep.doc.state_frontiers();
+            if want.iter().all(|w| have.iter().any(|h| &h == w)) {
+                acked = true;
+                break;
+            }
+            let Ok(Some(Ok(Message::Binary(b)))) =
+                tokio::time::timeout(Duration::from_secs(5), b.next()).await
+            else {
+                break;
+            };
+            if b.first() == Some(&TAG_UPDATE) {
+                rep.doc.import(&b[1..]).unwrap();
+            }
+        }
+        assert!(acked, "the clean peer's write never acked");
+        server.abort();
+    }
+}

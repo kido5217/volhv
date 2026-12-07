@@ -63,6 +63,9 @@ export default defineConfig({
       "/ws": { target: "ws://127.0.0.1:8765", ws: true },
       "/turn": "http://127.0.0.1:8765",
       "/blocks": "http://127.0.0.1:8765",
+      // Sessions inspector context preview (design D6) — dev proxy only;
+      // production is same-origin (the server serves dist/).
+      "/debug": "http://127.0.0.1:8765",
     },
   },
   build: {

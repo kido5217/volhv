@@ -204,6 +204,26 @@ impl BlockStore {
         Ok(())
     }
 
+    /// Persist opinion-lane Loro update BLOBs with NO block row (sessions
+    /// change D2): the same `loro_update` table, triggers, and boot replay
+    /// as block-attached updates — the table is seq-keyed with no block FK
+    /// (`0002_loro_update.sql`), so block-less rows are native, not a
+    /// migration. One statement, one transaction: either every slice of the
+    /// frame persists or none does (they are one causal chain; boot replays
+    /// in row order). Callers hold the commits guard, so seq order equals
+    /// commit order.
+    pub async fn persist_opinion_updates(&self, updates: &[Vec<u8>]) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        for update in updates {
+            sqlx::query("INSERT INTO loro_update (payload) VALUES (?)")
+                .bind(update)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Every persisted Loro update in sequence order — the boot-replay
     /// source (design D3). Read paths return `Result`: a DB failure is never
     /// a silently empty replay.
@@ -219,6 +239,38 @@ impl BlockStore {
                 })
             })
             .collect()
+    }
+
+    /// Batch retrieve: the subset of `ids` that exist, keyed by id.
+    /// Duplicates in the input are irrelevant (set semantics on the read);
+    /// an id with no row simply has no entry. The opinion lane's tip check
+    /// (every session tip must be a committed block) runs this once per
+    /// frame instead of one round-trip per tip.
+    pub async fn get_many(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Block>, StoreError> {
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        // SQLite has no array-bind in sqlx; chunk the IN-list. The opinion
+        // bound caps tip count at OPINION_ENTRY_COUNT_MAX, so the chunking
+        // also keeps any single statement under SQLite's variable limit.
+        const CHUNK: usize = 500;
+        for chunk in ids.chunks(CHUNK) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                "SELECT id, parent_id, kind, payload, provenance, created FROM block WHERE id IN (",
+            );
+            qb.push_values(chunk, |mut b, id| {
+                b.push_bind(id);
+            });
+            qb.push(")");
+            for row in qb.build().fetch_all(&self.pool).await? {
+                out.insert(row.try_get::<String, _>("id")?, row_to_block(&row)?);
+            }
+        }
+        Ok(out)
     }
 
     /// Retrieve one block; an unknown id is `Ok(None)`, a store failure is

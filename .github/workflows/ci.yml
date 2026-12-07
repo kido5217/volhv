@@ -49,6 +49,11 @@ jobs:
           # by argument order.
           nix develop --command pnpm test test/guard.test.ts
           nix develop --command pnpm test test/sync.test.ts
+          # Then the whole suite unfiltered: `pnpm test <file>` is a
+          # filter, so without this run the sessions-lane suites
+          # (staging, entry readers, ulid, inspector) would be gated
+          # nowhere and a broken staging lane could merge green.
+          nix develop --command pnpm test
 
       - name: Web build
         working-directory: web

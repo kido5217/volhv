@@ -7,7 +7,8 @@ use server::app::AppState;
 use server::commands::serve;
 use server::provider::ScriptedProvider;
 use server::settings::{
-    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ServerSettings, Settings,
+    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ProjectsSettings, ServerSettings,
+    Settings,
 };
 use server::store::{BlockKind, BlockStore};
 use std::net::SocketAddr;
@@ -72,6 +73,7 @@ fn settings(path: &std::path::Path) -> Settings {
         server: ServerSettings {
             listen: DEFAULT_LISTEN.into(),
         },
+        projects: ProjectsSettings { roots: vec![] },
     }
 }
 

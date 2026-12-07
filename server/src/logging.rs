@@ -249,6 +249,7 @@ mod tests {
             server: crate::settings::ServerSettings {
                 listen: crate::settings::DEFAULT_LISTEN.into(),
             },
+            projects: crate::settings::ProjectsSettings { roots: vec![] },
         }
     }
 

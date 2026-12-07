@@ -12,12 +12,36 @@
       <span id="crdt-version"></span>
     </header>
     <div id="banner" class="banner hidden"></div>
-    <main id="blocks"></main>
+    <div class="layout">
+      <main id="blocks"></main>
+      <aside id="aside">
+        <section>
+          <h2>Sessions</h2>
+          <div id="session-tree"></div>
+          <form id="project-form">
+            <input id="project-name" type="text" placeholder="project name" autocomplete="off" />
+            <input id="project-path" type="text" placeholder="/absolute/path" autocomplete="off" />
+            <button type="submit">Add project</button>
+            <span id="project-status"></span>
+          </form>
+          <form id="session-form">
+            <input id="session-title" type="text" placeholder="session title" autocomplete="off" />
+            <button type="submit">Add session</button>
+            <span id="session-status"></span>
+          </form>
+        </section>
+        <section>
+          <h2>Context preview</h2>
+          <div id="context-preview"></div>
+        </section>
+      </aside>
+    </div>
     <form id="prompt-form">
       <input id="prompt-text" type="text" placeholder="Ask volhv…" autocomplete="off" />
       <button type="submit">Send</button>
       <span id="form-status"></span>
     </form>
+    <div id="prompt-target" class="target-hint"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

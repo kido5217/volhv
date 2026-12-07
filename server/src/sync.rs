@@ -3,15 +3,24 @@
 //! Hand-rolled version-vector exchange in Axum — `loro-websocket-server`'s
 //! interval-persistence model conflicts with the same-transaction BLOB
 //! persistence (memory #302), so the relay borrows only the standard shape:
-//! hello → catch-up export → live fan-out. Browsers are read-only replicas:
-//! a peer that sends anything after its hello is severed, never absorbed.
+//! hello → catch-up export → live fan-out. Browsers are read-only replicas
+//! of block content: a post-hello frame is absorbed only through the
+//! opinion lane below (client-writable order/tip/entry opinions, never
+//! content or placement); anything else severs, never absorbed.
 //!
 //! Frame contract (D6, byte-level, binary WS messages): 1-byte tag +
 //! payload. `0x01 hello` = `u8 ver_len` + UTF-8 version + `u32be vv_len` +
 //! state-vector bytes; `0x02 update` = raw Loro update export bytes; `0x03
 //! ephemeral` = raw EphemeralStore encode bytes (group 5); `0x04 err` = `u8
 //! code` + UTF-8 reason, codes 1 version-mismatch / 2 protocol-violation /
-//! 3 turn-failure.
+//! 3 turn-failure / 4 opinion-schema-violation (sessions change D6: the
+//! frame is rejected, the connection stays).
+//!
+//! Post-hello, `0x02` is the ONE frame kind a peer may send, and only via
+//! the opinion lane (sessions change D2): every such frame passes the gate
+//! in [`crate::doc::DocService::apply_opinion_frame`] — opinion-only
+//! containers, schema pass under the commits guard — and anything else
+//! severs, never absorbed.
 
 use crate::app::AppState;
 use crate::doc::SyncFrame;
@@ -36,10 +45,22 @@ pub const TAG_UPDATE: u8 = 0x02;
 pub const TAG_EPHEMERAL: u8 = 0x03;
 pub const TAG_ERR: u8 = 0x04;
 
-/// `err` codes (D6): 1–2 sever, 3 is a broadcast survivors receive.
+/// `err` codes (D6): 1–2 sever, 3 is a broadcast survivors receive, 4
+/// rejects one opinion frame while the connection stays (sessions D6).
 pub const ERR_VERSION_MISMATCH: u8 = 1;
 pub const ERR_PROTOCOL: u8 = 2;
 pub const ERR_TURN_FAILURE: u8 = 3;
+pub const ERR_OPINION_SCHEMA: u8 = 4;
+
+/// What the reader does with the peer after a gate verdict on its frame.
+pub enum OpinionAction {
+    /// Applied or inertly dropped: keep the connection open.
+    Keep,
+    /// Send the err frame and KEEP the connection (code-4 rejections).
+    Notice { code: u8, reason: String },
+    /// Send the err frame, then close (protocol violations).
+    Sever { code: u8, reason: String },
+}
 
 /// How long a socket may take to produce its hello frame. "Missing hello"
 /// is only observable as a timeout; the value is generous because the
@@ -379,6 +400,19 @@ async fn run_peer(
                         .await;
                         break;
                     }
+                    Some(PeerControl::Notice { code, reason }) => {
+                        // err frame, no close (code-4). A write the stalled
+                        // peer cannot receive is treated as death — same
+                        // cap discipline as every other write.
+                        let sent = timeout(
+                            WRITE_CAP,
+                            sink.send(WsMessage::Binary(err_frame(code, &reason).into())),
+                        )
+                        .await;
+                        if !matches!(sent, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
                     Some(PeerControl::Bye) | None => break,
                 },
                 live_frame = live.recv() => match live_frame {
@@ -413,29 +447,113 @@ async fn run_peer(
     });
 
     let reader = tokio::spawn(async move {
+        // The opinion lane (sessions change D2): the ONE frame kind a peer
+        // may send post-hello is 0x02, and only through the gate. A frame
+        // under review holds the reader — later frames queue behind it in
+        // the socket — serializing one connection's own writes, the shape
+        // the staging client sends (one write, await the ack).
+        //
+        // Per-connection token bucket (task 2.1 lane bound): every accepted
+        // 0x02 buys a fork (O(doc)) plus a guard-held validation — cheap to
+        // ask, costly to answer. Burst 20, +10/s refill: a human-driven
+        // client writes tens per minute; the breach path exists for flood
+        // abusers, not for typing. Breach severs as a protocol violation
+        // (the frame is abuse, not a schema slip).
+        const OPINION_BURST: u32 = 20;
+        const OPINION_REFILL_PER_SEC: u64 = 10;
+        let mut tokens = OPINION_BURST;
+        let mut last_refill = std::time::Instant::now();
         while let Some(msg) = stream.next().await {
-            let violation = match msg {
-                Ok(WsMessage::Binary(bytes)) => match bytes.first() {
-                    // Browsers send nothing post-handshake (D1): an update
-                    // frame — the dangerous case — and every other payload
-                    // sever exactly this connection, never the doc.
-                    Some(&TAG_UPDATE) => "peers must not send updates".to_string(),
-                    Some(_) => "peers must not send frames".to_string(),
-                    None => "empty frame".to_string(),
+            let action: OpinionAction = match msg {
+                Ok(WsMessage::Binary(bytes)) => match bytes.split_first() {
+                    Some((tag, payload)) if *tag == TAG_UPDATE => {
+                        let now = std::time::Instant::now();
+                        let refill =
+                            now.duration_since(last_refill).as_secs() * OPINION_REFILL_PER_SEC;
+                        if refill > 0 {
+                            tokens = tokens
+                                .saturating_add(refill.min(u32::MAX as u64) as u32)
+                                .min(OPINION_BURST);
+                            last_refill = now;
+                        }
+                        if tokens == 0 {
+                            OpinionAction::Sever {
+                                code: ERR_PROTOCOL,
+                                reason: "opinion frame rate exceeded".into(),
+                            }
+                        } else {
+                            tokens -= 1;
+                            // Detached commit owner. The gate's tail —
+                            // live import, persist, rewind-on-failure,
+                            // relay — must NOT live or die with this
+                            // socket: if the writer side exits first
+                            // (dead or stalled peer), the select below
+                            // ABORTS this reader, and an in-flight
+                            // `.await` inside `apply_opinion_frame` would
+                            // be dropped between the live mutation and
+                            // its BLOB row — the doc then carries an
+                            // opinion no log holds, and the next join
+                            // exports it. Same discipline as a committed
+                            // turn outliving its HTTP connection (#344):
+                            // spawn the sequence, await only its verdict.
+                            // If this reader dies, the task runs to
+                            // completion — persist or rewind finishes,
+                            // and the relay rides the service's fan-out
+                            // channel, not this socket.
+                            let svc = service.clone();
+                            let bytes = payload.to_vec();
+                            match tokio::spawn(async move { svc.apply_opinion_frame(&bytes).await })
+                                .await
+                            {
+                                Ok(action) => action.into_action(),
+                                // The gate task panicked: a server-side
+                                // fault, not the peer's protocol error —
+                                // sever with the protocol code (the only
+                                // D6 action for a fault verdict), the
+                                // reason names the true cause.
+                                Err(_) => OpinionAction::Sever {
+                                    code: ERR_PROTOCOL,
+                                    reason: "opinion gate task failed".into(),
+                                },
+                            }
+                        }
+                    }
+                    Some((_, _)) => OpinionAction::Sever {
+                        code: ERR_PROTOCOL,
+                        reason: "peers must not send frames".into(),
+                    },
+                    None => OpinionAction::Sever {
+                        code: ERR_PROTOCOL,
+                        reason: "empty frame".into(),
+                    },
                 },
-                Ok(WsMessage::Text(_)) => "text frames not accepted".to_string(),
+                Ok(WsMessage::Text(_)) => OpinionAction::Sever {
+                    code: ERR_PROTOCOL,
+                    reason: "text frames not accepted".into(),
+                },
                 Ok(_) => continue, // ping/pong close: axum answers pings; close ends the stream
                 Err(_) => break,   // transport death: no frame to send
             };
-            // Ordering: the writer emits the err frame then closes; after
-            // sending, no further peer frames are processed.
-            let _ = tx
-                .send(PeerControl::Sever {
-                    code: ERR_PROTOCOL,
-                    reason: violation,
-                })
-                .await;
-            break;
+            match action {
+                // Frame applied (or dropped inertly): connection stays.
+                // The writer relays an applied frame to every peer incl.
+                // this one — the echo is the commit ack (D4).
+                OpinionAction::Keep => continue,
+                // err frame without close (code-4: the client discards the
+                // staged op, the connection stays — D6).
+                OpinionAction::Notice { code, reason } => {
+                    if tx.send(PeerControl::Notice { code, reason }).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                // Ordering: the writer emits the err frame then closes;
+                // after sending, no further peer frames are processed.
+                OpinionAction::Sever { code, reason } => {
+                    let _ = tx.send(PeerControl::Sever { code, reason }).await;
+                    break;
+                }
+            }
         }
         // Peer closed or died: let the writer drain and exit.
         let _ = tx.send(PeerControl::Bye).await;
@@ -458,6 +576,9 @@ async fn run_peer(
 enum PeerControl {
     /// Send the typed err frame, then sever — err-before-close per D6.
     Sever { code: u8, reason: String },
+    /// Send the typed err frame and KEEP the connection (code-4 opinion
+    /// rejections; D6: the frame fails, the connection survives).
+    Notice { code: u8, reason: String },
     /// Peer-initiated end: close quietly.
     Bye,
 }

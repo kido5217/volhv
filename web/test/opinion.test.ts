@@ -1,0 +1,479 @@
+// Staging write-back lane (sessions task 4.1/4.2): optimistic writes live
+// only in the staging fork; the relay echo is the commit ack; err-4
+// discards staged ops; the timeout marks writes unsynced; the tip-move is
+// authored when a tracked turn's response block arrives. Fake WebSocket +
+// fake fetch throughout — the real server is not needed (sync.test.ts
+// precedent).
+
+import { LoroDoc } from "loro-crdt";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import {
+  ERR_OPINION_SCHEMA,
+  ERR_TURN_FAILURE,
+  OPINION_PENDING_TIMEOUT_MS,
+  SyncClient,
+  TAG_ERR,
+  TAG_HELLO,
+  TAG_UPDATE,
+  decodeFrame,
+  type Block,
+  type Deps,
+} from "../src/sync";
+
+const t = new TextEncoder();
+
+function fakeSocket() {
+  const ws = {
+    binaryType: "",
+    // Mirrors native states: a CONNECTING socket THROWS on send (the
+    // lane's readyState guard exists precisely for this); openSocket()
+    // plays the OPEN transition (fires onopen, as the browser does).
+    readyState: 0,
+    onopen: null as null | (() => void),
+    onmessage: null as null | ((ev: { data: ArrayBuffer }) => void),
+    onclose: null as null | (() => void),
+    sent: [] as Uint8Array[],
+    closed: false,
+    send(data: Uint8Array) {
+      if (this.readyState !== 1) throw new Error("InvalidStateError");
+      this.sent.push(data);
+    },
+    openSocket() {
+      this.readyState = 1;
+      this.onopen?.();
+    },
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    },
+  };
+  return ws;
+}
+
+interface Harness {
+  client: SyncClient;
+  socket: ReturnType<typeof fakeSocket>;
+  /** The fake server replica: imports what we send, like the real one. */
+  server: LoroDoc;
+  /** Deliver the newest sent 0x02 frame back (the relay echo = ack). */
+  echo(): void;
+  /** Deliver an arbitrary doc update as a 0x02 frame (a peer's write). */
+  deliverPeer(update: Uint8Array): void;
+  updateFrames(): Uint8Array[];
+  pending(): { key: string; state: string }[];
+  rejected: string[];
+}
+
+function harness(blocks: Record<string, Block> = {}): Harness {
+  const socket = fakeSocket();
+  const server = new LoroDoc();
+  const rejected: string[] = [];
+  const deps: Deps = {
+    fetch: async (input) => {
+      const url = String(input);
+      if (url === "/blocks") return new Response("[]", { status: 200 });
+      if (url.startsWith("/blocks/")) {
+        const block = blocks[url.slice("/blocks/".length)];
+        return block
+          ? new Response(JSON.stringify(block), { status: 200 })
+          : new Response("no such block", { status: 404 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+    WebSocket: () => socket as unknown as WebSocket,
+  };
+  const client = new SyncClient(
+    deps,
+    {
+      onChange: () => {},
+      onStaleClient: () => {},
+      onTurnFailure: () => {},
+      onOpinionRejected: (r) => rejected.push(r),
+    },
+    "ws://test/ws",
+  );
+  function updateFrames(): Uint8Array[] {
+    return socket.sent
+      .map((f) => decodeFrame(f.slice().buffer as ArrayBuffer))
+      .filter((f) => f.tag === TAG_UPDATE)
+      .map((f) => f.body);
+  }
+  return {
+    client,
+    socket,
+    server,
+    updateFrames,
+    echo() {
+      const frames = updateFrames();
+      const update = frames[frames.length - 1];
+      if (!update) throw new Error("no 0x02 frame was sent");
+      // No gate in this fake — the client-side lane under test is the
+      // staging/ack machinery. The gate's acceptance of the EXACT entry
+      // bytes these tests author is pinned cross-language: golden
+      // `encodeEntry` output in test/sessions.test.ts is embedded
+      // byte-for-byte in the server suite (opinion_writeback.rs
+      // `01SESSIONRESTARTAAAAAAA`), which runs the real gate on them.
+      server.import(update);
+      socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...update]).buffer });
+    },
+    deliverPeer(update) {
+      server.import(update);
+      socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...update]).buffer });
+    },
+    pending: () => client.pendingOpinions().map((p) => ({ key: p.key, state: p.state })),
+    rejected,
+  };
+}
+
+const PROJECT_TEXT = '{"name":"proj","path":"/srv/work/proj"}';
+const SESSION_TEXT = '{"project":"P1","title":"chat","tip":null}';
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("staging lane: writes never touch the syncing doc", () => {
+  test("a staged create renders, sends 0x02, and leaves the syncing doc clean", () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("projects", "P1", PROJECT_TEXT, { create: true });
+    // Rendered view (doc ⊕ staging) shows it optimistically…
+    expect(h.client.renderView().getMap("projects").get("P1")).toBe(PROJECT_TEXT);
+    expect(h.client.renderView().getMovableList<string>("projects_order").toArray()).toEqual([
+      "P1",
+    ]);
+    // …the syncing doc holds NOTHING of it (D4: no compensating delete,
+    // because nothing was ever applied there).
+    expect(h.client.doc.getMap("projects").get("P1")).toBeUndefined();
+    expect(h.client.doc.getMovableList<string>("projects_order").toArray()).toEqual([]);
+    // Wire: exactly one 0x02 frame carrying the staged bytes.
+    expect(h.updateFrames().length).toBe(1);
+    expect(h.pending()).toEqual([{ key: "projects:P1", state: "pending" }]);
+  });
+
+  test("staging without a connection queues; the resync hello is followed by a re-export", () => {
+    const h = harness();
+    h.client.stageOpinion("sessions", "S1", SESSION_TEXT, { create: true }); // no start()
+    expect(h.updateFrames().length).toBe(0);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    h.client.start();
+    h.socket.openSocket();
+    const hello = h.socket.sent[0]!;
+    expect(decodeFrame(hello.slice().buffer as ArrayBuffer).tag).toBe(TAG_HELLO);
+    expect(h.updateFrames().length).toBe(1); // retry re-export after resync
+  });
+
+  test("staging while the socket CONNECTS neither throws nor skips the send-on-open", async () => {
+    // A native WebSocket in CONNECTING throws InvalidStateError on send;
+    // the lane must skip the send (onopen resends) yet still track the
+    // write and notify. A stage during connect that threw skipped the
+    // write entirely.
+    const h = harness();
+    h.client.start(); // socket exists, still CONNECTING (readyState 0)
+    h.client.stageOpinion("sessions", "S1", SESSION_TEXT, { create: true });
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.updateFrames().length).toBe(0); // nothing sent pre-open
+    // The open transition resends the deferred write (behind hello):
+    // the guard deferred it, nothing was lost.
+    h.socket.openSocket();
+    await Promise.resolve();
+    expect(h.updateFrames().length).toBe(1);
+  });
+});
+
+describe("the relay echo is the commit ack", () => {
+  test("ack applies the entry exactly once and re-forks staging", () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", SESSION_TEXT, { create: true });
+    h.echo();
+    expect(h.pending()).toEqual([]);
+    const order = h.client.doc.getMovableList<string>("sessions_order").toArray();
+    expect(order).toEqual(["S1"]); // not ["S1","S1"]: one entry, one ack
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(SESSION_TEXT);
+    // A replayed echo (server relays twice) stays inert.
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_UPDATE, ...h.updateFrames().at(-1)!]).buffer,
+    });
+    expect(h.client.doc.getMovableList<string>("sessions_order").toArray()).toEqual(["S1"]);
+    // The rendered view after ack also renders exactly once (re-forked
+    // staging = doc + nothing pending).
+    expect(h.client.renderView().getMovableList<string>("sessions_order").toArray()).toEqual([
+      "S1",
+    ]);
+  });
+
+  test("a re-staged create (no-op set, re-push guard) settles immediately after ack", () => {
+    // Sequence that used to risk a double order entry and a dead marker:
+    // stage, ack, then a follow-up write re-stages the pending order
+    // insert. The id-guard makes the re-push a no-op, and an
+    // export-nothing write is acked at once — no stuck "unsaved".
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", SESSION_TEXT, { create: true });
+    h.echo();
+    h.client.stageOpinion("sessions", "S1", SESSION_TEXT, { create: true });
+    expect(h.pending()).toEqual([]); // settled, not pending-until-echo
+    expect(h.client.renderView().getMovableList<string>("sessions_order").toArray()).toEqual([
+      "S1",
+    ]);
+  });
+
+  test("an echo of the FIRST send cannot ack a REWRITE", () => {
+    // Ack records exist to match a send's echo. When the text changes
+    // before the first echo lands, the old records must NOT survive:
+    // the first frame's echo covers only the FIRST staging version and
+    // would clear the rewrite, dropping it from reconnect resends.
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", SESSION_TEXT, { create: true });
+    // Rewrite BEFORE any echo: the obligation changed, watermarks reset.
+    const TEXT2 = '{"project":"P1","title":"chat","tip":null,"edited":true}';
+    h.client.stageOpinion("sessions", "S1", TEXT2);
+    // Deliver ONLY the first frame's echo.
+    const first = h.updateFrames()[0]!;
+    h.server.import(first);
+    h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...first]).buffer });
+    // The rewrite is still owed: pending, rendered, and its sweep armed.
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(TEXT2);
+    h.echo(); // the newest frame carries the rewrite
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(TEXT2);
+  });
+
+  test("an already-synced re-stage settles offline (no socket, no watermark)", () => {
+    // After an ack, disconnect and re-stage the identical entry with
+    // create: the entry and the order insertion are no-ops against the
+    // doc. With no socket the send records no watermark, so the only
+    // honest settlement is comparing against the DOC — an offline compare
+    // would wrongly mark synced content unsynced on the sweep.
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", SESSION_TEXT, { create: true });
+    h.echo();
+    h.socket.close();
+    h.client.stageOpinion("sessions", "S1", SESSION_TEXT, { create: true });
+    expect(h.pending()).toEqual([]);
+    vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS);
+    expect(h.pending()).toEqual([]); // never flapped to unsynced
+  });
+
+  test("un-acked writes survive a re-fork when an unrelated peer update lands", () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", SESSION_TEXT, { create: true });
+    // A peer's write arrives BEFORE our echo: staging re-forks from the
+    // merged doc and our staged entry must still render, still pending.
+    const peer = new LoroDoc();
+    peer.getMap("projects").set("PP", '{"name":"peer","path":"/srv/work/peer"}');
+    peer.getMovableList("projects_order").push("PP");
+    peer.commit();
+    h.deliverPeer(peer.export({ mode: "update" }));
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(SESSION_TEXT);
+    expect(h.client.renderView().getMap("projects").get("PP")).toBeDefined();
+    // Our echo still lands fine afterwards: the re-export starts from the
+    // doc's newer state, so the frame carries only our ops.
+    h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(SESSION_TEXT);
+  });
+});
+
+describe("err code 4 discards staged ops", () => {
+  test("staged writes vanish, the syncing doc never held them, the page learns why", () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("projects", "PX", '{"name":"x","path":"/etc/nope"}', {
+      create: true,
+    });
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_ERR, ERR_OPINION_SCHEMA, ...t.encode("path outside roots")])
+        .buffer,
+    });
+    expect(h.client.renderView().getMap("projects").get("PX")).toBeUndefined();
+    expect(h.client.renderView().getMovableList<string>("projects_order").toArray()).toEqual([]);
+    expect(h.client.doc.getMap("projects").get("PX")).toBeUndefined();
+    expect(h.client.pendingOpinions()).toEqual([]);
+    expect(h.rejected).toEqual(["path outside roots"]);
+    // The connection is NOT closed (unlike codes 1/2).
+    expect(h.socket.closed).toBe(false);
+  });
+
+  test("a discard re-fork drops the staged ops but keeps acked state", () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", SESSION_TEXT, { create: true });
+    h.echo(); // S1 lands
+    h.client.stageOpinion("sessions", "S2", '{"project":"P1","title":"bad","tip":"GHOST"}', {
+      create: true,
+    });
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_ERR, ERR_OPINION_SCHEMA, ...t.encode("no such block")]).buffer,
+    });
+    expect(h.client.renderView().getMap("sessions").get("S2")).toBeUndefined();
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(SESSION_TEXT); // acked stays
+  });
+});
+
+describe("pending timeout → unsynced → retry / discard", () => {
+  test("a write past the timeout flips to unsynced and repaints; retry re-exports", async () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "ST", SESSION_TEXT, { create: true });
+    const framesBefore = h.updateFrames().length;
+    await vi.advanceTimersByTimeAsync(OPINION_PENDING_TIMEOUT_MS + 1_100);
+    expect(h.pending()).toEqual([{ key: "sessions:ST", state: "unsynced" }]);
+    h.client.retryOpinions();
+    expect(h.pending()).toEqual([{ key: "sessions:ST", state: "pending" }]);
+    expect(h.updateFrames().length).toBe(framesBefore + 1);
+    // The retry's echo acks it (the fresh send recorded a new staging
+    // peer/counter watermark).
+    h.echo();
+    expect(h.pending()).toEqual([]);
+  });
+
+  test("discard ends tracking and un-renders the optimistic entry", () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "SD", SESSION_TEXT, { create: true });
+    h.client.discardOpinion("sessions:SD");
+    expect(h.client.pendingOpinions()).toEqual([]);
+    expect(h.client.renderView().getMap("sessions").get("SD")).toBeUndefined();
+  });
+
+  test("a rewrite keeps the create's order-insert owed until it lands", () => {
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "SR", SESSION_TEXT, { create: true });
+    h.client.stageOpinion("sessions", "SR", '{"project":"P1","title":"renamed","tip":null}');
+    const [write] = h.client.pendingOpinions();
+    expect(write.orderInsert).toBe(true); // create insert not lost
+    expect(write.text).toContain("renamed"); // latest text won (LWW entry)
+    h.echo(); // the newest echo carries BOTH ops → one ack clears
+    expect(h.pending()).toEqual([]);
+    expect(h.client.renderView().getMovableList<string>("sessions_order").toArray()).toEqual([
+      "SR",
+    ]);
+    expect(JSON.parse(String(h.client.doc.getMap("sessions").get("SR"))).title).toBe("renamed");
+  });
+});
+
+describe("tip-move authored on response commit (D5)", () => {
+  const P1: Block = {
+    id: "P1",
+    parent: null,
+    kind: "prompt",
+    payload: { text: "q" },
+    created: 1,
+  };
+  const R1: Block = {
+    id: "R1",
+    parent: "P1",
+    kind: "response",
+    payload: { text: "a" },
+    created: 2,
+  };
+
+  async function docWithSession(): Promise<Harness> {
+    const h = harness({ P1, R1 });
+    h.client.start();
+    h.socket.openSocket();
+    // A synced session with a null tip (as if created earlier and acked).
+    const peer = new LoroDoc();
+    peer.getMap("sessions").set("S9", '{"project":"","title":"chat","tip":null}');
+    peer.getMovableList("sessions_order").push("S9");
+    peer.commit();
+    h.deliverPeer(peer.export({ mode: "update" }));
+    return h;
+  }
+
+  test("the response block arriving on the sync plane rewrites the tip — staged", async () => {
+    const h = await docWithSession();
+    h.client.trackTipMove("P1", "S9");
+    await h.client.fetchBlock("P1"); // a prompt alone moves nothing
+    expect(h.client.pendingOpinions()).toEqual([]);
+    await h.client.fetchBlock("R1"); // the response child IS the trigger
+    const staged = h.client.pendingOpinions();
+    expect(staged.length).toBe(1);
+    expect(staged[0].key).toBe("sessions:S9");
+    expect(JSON.parse(staged[0].text)).toEqual({ project: "", title: "chat", tip: "R1" });
+    // Synced doc untouched until the echo…
+    expect(JSON.parse(String(h.client.doc.getMap("sessions").get("S9"))).tip).toBeNull();
+    h.echo(); // …and lands via the relay echo like any opinion write
+    expect(JSON.parse(String(h.client.doc.getMap("sessions").get("S9"))).tip).toBe("R1");
+    expect(h.client.pendingOpinions()).toEqual([]);
+  });
+
+  test("a block cached BEFORE the registration still moves the tip", async () => {
+    // Stalled-202-body order: the response block reaches the cache via
+    // the sync plane before `trackTipMove` runs; registration must
+    // self-evaluate — fetchBlockNow will never fire for a cached id.
+    const h = await docWithSession();
+    await h.client.fetchBlock("R1");
+    h.client.trackTipMove("P1", "S9");
+    const staged = h.client.pendingOpinions();
+    expect(staged.length).toBe(1);
+    expect(staged[0].key).toBe("sessions:S9");
+    expect(JSON.parse(staged[0].text)).toEqual({ project: "", title: "chat", tip: "R1" });
+  });
+
+  test("a failed turn kills its tip-move registration", async () => {
+    // code-3 means the response for that prompt never commits (D5:
+    // THE TURN'S response moves the tip) — the pairing is dead and
+    // must never fire, even on a later block arriving under that id.
+    const h = await docWithSession();
+    h.client.trackTipMove("P1", "S9");
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_ERR, ERR_TURN_FAILURE, ...t.encode("P1")]).buffer,
+    });
+    await h.client.fetchBlock("R1"); // response-shaped block under P1
+    expect(h.client.pendingOpinions()).toEqual([]);
+    expect(JSON.parse(String(h.client.doc.getMap("sessions").get("S9"))).tip).toBeNull();
+  });
+
+  test("a registration arriving after its own code-3 never lands", async () => {
+    // Pre-provider failure broadcasts code-3 before the client has
+    // consumed the 202 body — `trackTipMove` runs last and must see
+    // the turn already dead.
+    const h = await docWithSession();
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_ERR, ERR_TURN_FAILURE, ...t.encode("P1")]).buffer,
+    });
+    h.client.trackTipMove("P1", "S9");
+    await h.client.fetchBlock("R1");
+    expect(h.client.pendingOpinions()).toEqual([]);
+    expect(JSON.parse(String(h.client.doc.getMap("sessions").get("S9"))).tip).toBeNull();
+  });
+
+  test("an untracked prompt's response moves nothing", async () => {
+    const h = await docWithSession();
+    await h.client.fetchBlock("R1"); // R1 exists but no turn was tracked
+    expect(h.client.pendingOpinions()).toEqual([]);
+    expect(JSON.parse(String(h.client.doc.getMap("sessions").get("S9"))).tip).toBeNull();
+  });
+
+  test("a tip-move for a vanished session is skipped, not staged", async () => {
+    const h = harness({ P1, R1 });
+    h.client.start();
+    h.socket.openSocket();
+    h.client.trackTipMove("P1", "GONE");
+    await h.client.fetchBlock("R1");
+    expect(h.client.pendingOpinions()).toEqual([]);
+  });
+});

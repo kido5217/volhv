@@ -3,7 +3,7 @@
 //! EphemeralStore, the WS relay, and the block read surface. The page only
 //! consumes this module; it never touches fetch/WebSocket/Loro directly.
 
-import { EphemeralStore, LoroDoc } from "loro-crdt";
+import { EphemeralStore, LoroDoc, type PeerID } from "loro-crdt";
 
 /** Baked at build time from package.json (vite.config define). */
 declare const __LORO_VERSION__: string;
@@ -17,6 +17,42 @@ export const TAG_ERR = 0x04;
 export const ERR_VERSION_MISMATCH = 1;
 export const ERR_PROTOCOL = 2;
 export const ERR_TURN_FAILURE = 3;
+/** 4 = opinion-schema-violation: the frame failed the server's entry
+ * gate; the connection stays open and the client discards its staged ops. */
+export const ERR_OPINION_SCHEMA = 4;
+
+/** Pending opinion write past this age renders "unsynced" (design D4). */
+export const OPINION_PENDING_TIMEOUT_MS = 10_000;
+
+/** The four client-writable containers pair by kind (design D1). */
+export type OpinionKind = "projects" | "sessions";
+
+/**
+ * One optimistic opinion write held in the staging replica until the
+ * relay echo acks it. `sent` records every send attempt as the staging
+ * doc's peer id plus that peer's counter at send time: the write is
+ * committed once the syncing doc's version vector covers one of them.
+ */
+export interface PendingOpinion {
+  key: string;
+  kind: OpinionKind;
+  id: string;
+  /** Staged entry JSON text (the map value the server must receive). */
+  text: string;
+  /** Create writes also place the id in the kind's order list. */
+  orderInsert: boolean;
+  /** Date.now of the first send — the timeout anchor. */
+  firstSent: number;
+  state: "pending" | "unsynced";
+  sent: { peer: PeerID; through: number }[];
+}
+
+/** Shape of GET /debug/context?parent=<id> (design D6). */
+export interface ContextPreview {
+  parent: string | null;
+  truncated: { applied: boolean; dropped: number | null };
+  messages: { role: string; content: string }[];
+}
 
 export interface Block {
   id: string;
@@ -38,6 +74,9 @@ export interface SyncHandlers {
   onStaleClient: (serverReason: string) => void;
   /** Code 3: the named prompt's turn died — failed state for that card. */
   onTurnFailure: (promptId: string) => void;
+  /** Code 4: an opinion write failed the server's schema gate; the
+   * staged ops have been discarded and the page shows the reason. */
+  onOpinionRejected: (reason: string) => void;
 }
 
 /** D6 hello payload: u8 ver_len + UTF-8 version + u32be vv_len + vv bytes. */
@@ -102,6 +141,20 @@ export class SyncClient {
   // The poll below is the stand-in for the missing notification.
   private hadLiveEphemeral = false;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  /**
+   * Staging replica (design D4): a fork of the syncing doc that carries
+   * every un-acked optimistic opinion write. Its ops NEVER enter `doc`
+   * directly — Loro ops form a causal chain, so a compensating delete
+   * in the syncing doc would hang every later local op behind the
+   * rejected op the server never imported. The syncing doc therefore
+   * never contains an unaccepted opinion op, and rejection costs no
+   * compensation: the staged ops simply stop existing with the fork.
+   */
+  private staging = this.doc.fork();
+  private pending = new Map<string, PendingOpinion>();
+  private pendingSweepTimer: ReturnType<typeof setInterval> | null = null;
+  /** prompt id → session id for turns whose tip-move is owed (D5). */
+  private tipMoves = new Map<string, string>();
 
   constructor(
     private deps: Deps,
@@ -112,6 +165,264 @@ export class SyncClient {
   /** Committed trunk order straight from Loro (the placement opinion). */
   committedOrder(): string[] {
     return [...this.order];
+  }
+
+  /**
+   * The document the page renders: the syncing doc merged with the
+   * staging overlay, so optimistic entries appear immediately (behind
+   * pending markers) and a staged entry already synced renders exactly
+   * once — the map holds one value per key.
+   */
+  renderView(): LoroDoc {
+    return this.staging;
+  }
+
+  /**
+   * Stage an optimistic opinion entry write: apply to the staging fork
+   * ONLY, track it as pending, and send the staging delta as a 0x02
+   * frame. `create` additionally places the id in the kind's order list.
+   */
+  stageOpinion(
+    kind: OpinionKind,
+    id: string,
+    text: string,
+    opts: { create?: boolean } = {},
+  ): void {
+    const key = `${kind}:${id}`;
+    const prev = this.pending.get(key);
+    const orderInsert = opts.create === true || prev?.orderInsert === true;
+    // Ack records survive a rewrite ONLY when the obligation is
+    // unchanged. Records prove a send whose echo could still land; an
+    // echo of an EARLIER text/order state must not clear the rewrite —
+    // that would silently drop the rewrite from reconnect resends. Reset
+    // the records whenever text or order obligation changes; the rewrite
+    // earns its own send watermark now.
+    const sameObligation =
+      prev !== undefined && prev.text === text && prev.orderInsert === orderInsert;
+    const write: PendingOpinion = {
+      key,
+      kind,
+      id,
+      text,
+      // A create's order insert stays owed until it lands: a follow-up
+      // rewrite of the same entity must not silently drop it.
+      orderInsert,
+      firstSent: prev?.firstSent ?? Date.now(),
+      state: "pending",
+      sent: sameObligation ? prev.sent : [],
+    };
+    this.pending.set(key, write);
+    this.applyStaged(write);
+    this.staging.commit();
+    this.sendStaged();
+    // A no-op write (identical text, id already placed) exports nothing
+    // and is acked by definition — settle now so its marker does not sit
+    // pending until the next unrelated inbound frame.
+    this.settlePending(false);
+    if (this.pending.size > 0) this.startPendingSweep();
+    this.handlers.onChange();
+  }
+
+  retryOpinions(keys?: string[]): void {
+    for (const write of this.pending.values()) {
+      if (keys !== undefined && !keys.includes(write.key)) continue;
+      write.state = "pending";
+      write.firstSent = Date.now();
+      // Each retry is a FRESH send attempt with its own watermark: stale
+      // records from earlier attempts would let an old echo cover what
+      // this attempt re-issued (the re-fork's re-push in particular).
+      write.sent = [];
+    }
+    this.sendStaged();
+    // A retry while the socket is down settles nothing but repaints the
+    // states; the sweep keeps the unsynced clock honest either way.
+    this.settlePending(false);
+    this.handlers.onChange();
+  }
+
+  /**
+   * User discard: end client tracking of a write. If the server had
+   * already accepted the frame whose echo never arrived, the entry will
+   * still show up synced later — CRDT reality; the discard cannot
+   * un-send bytes and needs no un-stage beyond the re-fork.
+   */
+  discardOpinion(key: string): void {
+    if (!this.pending.delete(key)) return;
+    this.staging = this.doc.fork();
+    this.restageAll();
+    if (this.pending.size === 0) this.stopPendingSweep();
+    this.handlers.onChange();
+  }
+
+  pendingOpinions(): PendingOpinion[] {
+    return [...this.pending.values()];
+  }
+
+  private applyStaged(write: PendingOpinion): void {
+    // A set of the value the fork already holds records no op (Loro
+    // no-ops equal sets), so re-staging after a re-fork stays byte-cheap
+    // for entries whose text did not change.
+    this.staging.getMap(write.kind).set(write.id, write.text);
+    if (write.orderInsert) {
+      const list = this.staging.getMovableList<string>(
+        write.kind === "projects" ? "projects_order" : "sessions_order",
+      );
+      if (!list.toArray().map(String).includes(write.id)) list.push(write.id);
+    }
+  }
+
+  private restageAll(): void {
+    if (this.pending.size === 0) return;
+    for (const write of this.pending.values()) this.applyStaged(write);
+    this.staging.commit();
+  }
+
+  private sendStaged(): void {
+    // OPEN only: a native socket still CONNECTING throws
+    // InvalidStateError on send, and a stage during connect must not
+    // skip the sweep/notify that follow this call. onopen re-sends the
+    // pending writes (behind hello), so a deferred write loses nothing.
+    if (this.ws === null || this.ws.readyState !== WebSocket.OPEN || this.pending.size === 0)
+      return;
+    // Dependencies are always satisfied at the server: the export
+    // starts at the version vector of what the syncing doc already has
+    // (the repo vv idiom) — the server holds at least that state.
+    const from = this.doc.frontiersToVV(this.doc.frontiers());
+    const update = this.staging.export({ mode: "update", from });
+    const vv = this.staging.frontiersToVV(this.staging.frontiers());
+    const peer = this.staging.peerIdStr;
+    const through = vv.get(peer) ?? 0;
+    for (const write of this.pending.values()) write.sent.push({ peer, through });
+    const frame = new Uint8Array(1 + update.length);
+    frame[0] = TAG_UPDATE;
+    frame.set(update, 1);
+    this.ws.send(frame);
+  }
+
+  /**
+   * The relay echo IS the commit ack: a pending write clears once the
+   * syncing doc's version vector covers the staging peer counters it
+   * was sent with (our staging peers' counters only ever advance via
+   * our own accepted ops). With `refork`, staging restarts from the
+   * updated doc and un-acked writes replay onto the fresh fork.
+   */
+  private settlePending(refork: boolean): void {
+    const vv = this.doc.frontiersToVV(this.doc.frontiers());
+    for (const [key, write] of this.pending) {
+      if (write.sent.some((s) => (vv.get(s.peer) ?? 0) >= s.through)) this.pending.delete(key);
+      // Already-synced no-ops settle without an ack or a socket: a
+      // re-staged write whose text AND order obligation the syncing doc
+      // already holds produces no exportable op — if its send happened
+      // while offline (no watermark recorded), the unsynced sweep would
+      // otherwise fire on content that is fully synced. The comparison
+      // is against the DOC, so a genuine offline change (doc lacks it)
+      // correctly stays pending until the reconnect resend.
+      else if (this.syncedInDoc(write)) this.pending.delete(key);
+    }
+    if (refork) {
+      this.staging = this.doc.fork();
+      this.restageAll();
+    }
+    if (this.pending.size === 0) this.stopPendingSweep();
+  }
+
+  /** Does the SYNCING DOC already hold this write's full intent? */
+  private syncedInDoc(write: PendingOpinion): boolean {
+    if (this.doc.getMap(write.kind).get(write.id) !== write.text) return false;
+    if (!write.orderInsert) return true;
+    const list = this.doc.getMovableList<string>(
+      write.kind === "projects" ? "projects_order" : "sessions_order",
+    );
+    return list
+      .toArray()
+      .map(String)
+      .includes(write.id);
+  }
+
+  private startPendingSweep(): void {
+    if (this.pendingSweepTimer !== null) return;
+    this.pendingSweepTimer = setInterval(() => {
+      let flipped = false;
+      for (const write of this.pending.values()) {
+        if (
+          write.state === "pending" &&
+          Date.now() - write.firstSent > OPINION_PENDING_TIMEOUT_MS
+        ) {
+          write.state = "unsynced";
+          flipped = true;
+        }
+      }
+      // A pure timeout transition repaints (the marker changes state with
+      // no doc update) — same posture as the ephemeral expiry sweep.
+      if (flipped) this.handlers.onChange();
+    }, 1000);
+  }
+
+  private stopPendingSweep(): void {
+    if (this.pendingSweepTimer !== null) {
+      clearInterval(this.pendingSweepTimer);
+      this.pendingSweepTimer = null;
+    }
+  }
+
+  /**
+   * D5 tip-move registration: main.ts records the session a submitted
+   * turn was started from; when that turn's response block lands on the
+   * sync plane the session entry's tip is rewritten to it — one op,
+   * staged like any other write.
+   *
+   * A turn already known failed is never registered: its code-3 can
+   * beat the 202 body to the client (pre-provider failures broadcast
+   * within ms), and the prune in `onFrame` would otherwise fire before
+   * this call could re-add the dead pairing.
+   */
+  trackTipMove(promptId: string, sessionId: string): void {
+    if (this.failedTurns.has(promptId)) return;
+    this.tipMoves.set(promptId, sessionId);
+    // Evaluate immediately too: the response block can land on the sync
+    // plane BEFORE this registration (a stalled 202 body racing a fast
+    // committed turn), and `fetchBlockNow` — the other trigger — then
+    // never runs again for an already-cached block. Idempotent: the
+    // entry is consumed on match.
+    this.checkTipMoves();
+  }
+
+  private checkTipMoves(): void {
+    if (this.tipMoves.size === 0) return;
+    for (const [promptId, sessionId] of this.tipMoves) {
+      for (const block of this.blocks.values()) {
+        if (block.parent === promptId && block.kind === "response") {
+          this.tipMoves.delete(promptId);
+          this.authorTipMove(sessionId, block.id);
+          break;
+        }
+      }
+    }
+  }
+
+  private authorTipMove(sessionId: string, responseId: string): void {
+    const raw = this.staging.getMap("sessions").get(sessionId);
+    if (typeof raw !== "string") return; // entry gone (or never accepted)
+    let entry: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      entry = parsed as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (entry.tip === responseId) return;
+    // Rewrite from the rendered (staged) text: unknown extra fields ride
+    // along verbatim and a concurrent local rename is preserved.
+    entry.tip = responseId;
+    this.stageOpinion("sessions", sessionId, JSON.stringify(entry));
+  }
+
+  /** Context preview (design D6): the server's assembler over a tip. */
+  async fetchContext(parent: string): Promise<ContextPreview> {
+    const res = await this.deps.fetch(`/debug/context?parent=${encodeURIComponent(parent)}`);
+    if (!res.ok) throw new Error(`GET /debug/context -> ${res.status}`);
+    return (await res.json()) as ContextPreview;
   }
 
   /** Cumulative text streamed so far for an in-flight prompt, if any. */
@@ -139,6 +450,15 @@ export class SyncClient {
       hello[0] = TAG_HELLO;
       hello.set(payload, 1);
       ws.send(hello);
+      // Resync retry (D4): un-acked staged writes re-export over the new
+      // connection with a fresh grace window instead of rotting unsynced.
+      if (this.pending.size > 0) {
+        for (const write of this.pending.values()) {
+          write.state = "pending";
+          write.firstSent = Date.now();
+        }
+        this.sendStaged();
+      }
     };
     ws.onmessage = (ev) => this.onFrame(ev.data as ArrayBuffer);
     ws.onclose = () => {
@@ -155,6 +475,10 @@ export class SyncClient {
       case TAG_UPDATE:
         this.doc.import(body.slice());
         this.refreshOrder();
+        // The relay echo lands through this same path: settle clears the
+        // writes the doc now covers, re-forks staging from the doc, and
+        // replays un-acked writes onto the fresh fork (D4).
+        this.settlePending(true);
         this.handlers.onChange();
         break;
       case TAG_EPHEMERAL:
@@ -175,6 +499,12 @@ export class SyncClient {
         } else if (err.code === ERR_TURN_FAILURE) {
           this.failedTurns.add(err.reason);
           this.eph.delete(turnKey(err.reason));
+          // D5 moves the tip when THE TURN'S response commit arrives —
+          // a failed turn's response never commits, so its tip-move
+          // registration is dead: prune it instead of letting it
+          // linger (and match speculatively on any later block that
+          // arrives parented to the failed prompt).
+          this.tipMoves.delete(err.reason);
           if (!this.order.includes(err.reason)) {
             // A failure frame can land before the join catch-up carries the
             // prompt's order entry; register it now (the committed order
@@ -186,6 +516,16 @@ export class SyncClient {
           this.handlers.onTurnFailure(err.reason);
           // A code 3 with no order change must still paint (the failed
           // card lives under the prompt card): notify explicitly.
+          this.handlers.onChange();
+        } else if (err.code === ERR_OPINION_SCHEMA) {
+          // The whole frame failed the entry gate (path outside roots,
+          // nonexistent tip, bad shape). Staged ops existed only in the
+          // fork — discarding them is a plain re-fork, nothing in the
+          // syncing doc needs compensating away.
+          this.pending.clear();
+          this.staging = this.doc.fork();
+          this.stopPendingSweep();
+          this.handlers.onOpinionRejected(err.reason);
           this.handlers.onChange();
         }
         // Code 2 (protocol) targets a misbehaving connection; the server
@@ -279,6 +619,10 @@ export class SyncClient {
         const res = await this.deps.fetch(`/blocks/${id}`);
         if (res.ok) {
           this.blocks.set(id, (await res.json()) as Block);
+          // A fetched block may complete a tracked turn: the response
+          // block arriving here IS the tip-move trigger (before painting,
+          // so the tree already shows the moved tip).
+          this.checkTipMoves();
           this.handlers.onChange();
           return;
         }

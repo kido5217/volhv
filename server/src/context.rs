@@ -83,6 +83,31 @@ impl From<StoreError> for ContextError {
     }
 }
 
+/// What [`assemble`] produced: the block-derived messages, root-first, and
+/// the truncation outcome as DATA rather than a pre-rendered marker message.
+/// Rendering the marker is the requester's job (`run_turn` prefixes it at
+/// request build; `/debug/context` reports the counts) — the assembly
+/// itself is the same list either way, which is what makes the preview
+/// provably equal to what a real turn sends (sessions change D7).
+#[derive(Debug)]
+pub struct Assembly {
+    /// Block-derived messages, root-first, cap applied (marker NOT
+    /// included — it is additional at request build, never a stored block).
+    pub messages: Vec<ChatMessage>,
+    /// Blocks dropped by the cap: `None` when no truncation applied.
+    pub dropped: Option<usize>,
+}
+
+/// The exact system message `run_turn` prefixes when `Assembly::dropped`
+/// is `Some(n)` — one formatting site shared by the live turn and the
+/// preview route so the two can never drift.
+pub fn truncation_marker(dropped: usize) -> ChatMessage {
+    ChatMessage {
+        role: ChatRole::System,
+        content: format!("Earlier context omitted: {dropped} blocks (context truncated)."),
+    }
+}
+
 /// Assemble the provider request for the turn whose prompt block is
 /// `prompt_id`: the ancestors path from the root to that block, mapped to
 /// chat messages in order (root-first, ending with the turn's own prompt),
@@ -91,10 +116,7 @@ impl From<StoreError> for ContextError {
 /// The store walk is the single primitive; the chain is fully validated
 /// (root reached, every envelope decodes) BEFORE truncation, so a request
 /// is sent only for a provably complete ancestor path.
-pub async fn assemble(
-    store: &BlockStore,
-    prompt_id: &str,
-) -> Result<Vec<ChatMessage>, ContextError> {
+pub async fn assemble(store: &BlockStore, prompt_id: &str) -> Result<Assembly, ContextError> {
     // D1: the existing cycle-guarded walk, nearest-first; reversed into
     // chronological order below.
     let chain = store.ancestors(prompt_id).await?;
@@ -116,21 +138,22 @@ pub async fn assemble(
         messages.push(to_message(block)?);
     }
     // D4: keep the NEAREST `MAX_CONTEXT_MESSAGES` blocks (counting the
-    // final prompt); drop the oldest; prefix exactly one marker naming how
-    // many were dropped. The marker is additional — it never evicts the
-    // prompt, and no chain at or under the cap is touched.
+    // final prompt); drop the oldest. The marker naming the drop is the
+    // requester's prefix at request build (`truncation_marker`), never
+    // part of this list — it is additional, never evicts the prompt, and
+    // no chain at or under the cap is touched.
     if messages.len() > MAX_CONTEXT_MESSAGES {
         let dropped = messages.len() - MAX_CONTEXT_MESSAGES;
-        let kept = messages.split_off(dropped);
-        let mut out = Vec::with_capacity(kept.len() + 1);
-        out.push(ChatMessage {
-            role: ChatRole::System,
-            content: format!("Earlier context omitted: {dropped} blocks (context truncated)."),
+        messages.drain(..dropped);
+        return Ok(Assembly {
+            messages,
+            dropped: Some(dropped),
         });
-        out.extend(kept);
-        return Ok(out);
     }
-    Ok(messages)
+    Ok(Assembly {
+        messages,
+        dropped: None,
+    })
 }
 
 fn to_message(block: &Block) -> Result<ChatMessage, ContextError> {

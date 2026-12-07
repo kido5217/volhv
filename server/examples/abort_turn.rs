@@ -6,7 +6,8 @@
 use server::app::AppState;
 use server::provider::ScriptedProvider;
 use server::settings::{
-    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ServerSettings, Settings,
+    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ProjectsSettings, ServerSettings,
+    Settings,
 };
 use server::store::BlockStore;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ async fn main() {
         server: ServerSettings {
             listen: DEFAULT_LISTEN.into(),
         },
+        projects: ProjectsSettings { roots: vec![] },
     };
     let store = Arc::new(BlockStore::open(&settings).await.unwrap());
     let provider = Arc::new(

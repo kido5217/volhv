@@ -15,7 +15,8 @@ use server::commands::serve;
 use server::doc::SyncFrame;
 use server::provider::{ChatMessage, ChatRole, HttpProvider, ScriptedProvider};
 use server::settings::{
-    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ServerSettings, Settings,
+    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ProjectsSettings, ServerSettings,
+    Settings,
 };
 use server::store::{BlockDraft, BlockKind, BlockStore};
 use server::sync::{ERR_TURN_FAILURE, TAG_ERR, TAG_HELLO, frame, hello_payload};
@@ -45,6 +46,7 @@ fn db_settings(path: &std::path::Path) -> Settings {
         server: ServerSettings {
             listen: DEFAULT_LISTEN.into(),
         },
+        projects: ProjectsSettings { roots: vec![] },
     }
 }
 

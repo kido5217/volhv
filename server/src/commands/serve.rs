@@ -22,7 +22,7 @@ pub async fn run(settings: &Settings, web_dist: Option<std::path::PathBuf>) -> R
     // same object's accessor on every submission.
     let provider = Arc::new(HttpProvider::from_settings(&settings.llm));
     let state = Arc::new(
-        AppState::open(store, provider)
+        AppState::with_project_roots(store, provider, settings.projects.roots.clone())
             .await
             .map_err(|e| format!("doc replay failed: {e}"))?,
     );
