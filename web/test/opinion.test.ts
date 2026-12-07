@@ -877,6 +877,64 @@ describe("review round-5 witnesses", () => {
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
   });
 
+  test("an un-acked create push across a re-fork cannot fake the ack of a later value", () => {
+    // Round-10 (thread 397): the sequence starts BEFORE the create is
+    // acknowledged — its order push rides a frame the server never
+    // echoed — and a re-fork replays the create under a fresh fork
+    // (the replayed push counter belongs to a fork the rewrite never
+    // entered). Then the correction frame is ACCEPTED by the server
+    // without its echo; the socket dies; the user rewrites offline;
+    // reconnect and catch-up must converge the fleet on the LATER
+    // value — no counter inheritance anywhere may ack the row early.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), {
+      create: true,
+    });
+    // (1) Un-acked create: its push sits on fork-1's counter space.
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // (2) Re-fork + replay from an unrelated update: staging mints a
+    // fresh fork; the replayed create op carries a counter on the NEW
+    // fork, while the old push counter is foreign to it.
+    const peer = new LoroDoc();
+    peer.import(h.client.doc.export({ mode: "snapshot" })); // server-so-far base
+    peer.getMovableList("sessions_order").push("S9");
+    h.deliverPeer(peer.export({ mode: "update" })); // re-forks staging
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // (3) The correction: rewrite under the replay, sent cumulative
+    // (create + correction ride the same frame). The server ACCEPTS it
+    // — no echo delivered.
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B
+    const frames = h.updateFrames();
+    const corrFrame = frames[frames.length - 1]!;
+    h.server.import(corrFrame);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // (4) Socket dies; the user rewrites a LATER value offline.
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2
+    h.client.stageOpinion("sessions", "S1", sessionText("C")); // C, offline
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // (5) Reconnect: open resends whatever is provably new; then
+    // catch-up delivers the server's state (B landed, C never did).
+    h.socket.openSocket();
+    h.deliverPeer(h.server.export({ mode: "update" }));
+    // The doc moved to B — C is genuinely missing, so the row must
+    // survive the settle (never a foreign-counter fake-ack) and
+    // reissue automatically.
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(
+      sessionText(RESPONSE_LATE),
+    );
+    // (6) Drain every owed echo: the fleet converges on the LATER
+    // value — the server itself ends holding C.
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText("C"));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText("C"));
+  });
+
   test("an accepted un-echoed correction cannot strand a later offline rewrite", () => {
     // Round-9 escalation (thread 397): the server ACCEPTED the
     // correction A but its echo never arrived; the socket dies; the
@@ -923,6 +981,61 @@ describe("review round-5 witnesses", () => {
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(
       sessionText(RESPONSE_LATE),
     );
+  });
+
+  test("a commit that lands after the old socket dies is drained INTO catch-up, and the rewrite outranks it", () => {
+    // Round-10 (thread 746), the reviewer's exact interleaving:
+    // old socket sends B, whose commit is still queued; the user
+    // rewrites B→A and that correction never reaches the server;
+    // an unrelated update re-forks staging so restaging A is a no-op;
+    // the socket dies. The server-side fix guarantees the queued B
+    // commit DRAINS before the next join exports — so catch-up carries
+    // B (not a snapshot lacking a committed B). The client still owes
+    // A: the doc holding B ≠ intent A keeps the row owed across the
+    // settle, and the lane reissues A — the fleet converges on A with
+    // no manual retry. (The pre-fix server would have exported a
+    // snapshot WITHOUT B and delivered B later as a live update —
+    // `join_catch_up_drains_admitted_opinions_before_exporting` pins
+    // that cannot happen.)
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), {
+      create: true,
+    });
+    h.echo(); // A synced — the doc holds A
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B sent
+    const frames = h.updateFrames();
+    const bFrame = frames[frames.length - 1]!;
+    // B is on the wire: admitted, its commit still queued — the server
+    // holds it, the client has no echo.
+    h.server.import(bFrame);
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // correction A
+    // …which never reaches the server (old socket dies mid-flight).
+    // (2) An unrelated update re-forks staging: the doc holds A, the
+    // restaged A is a NO-OP (round-8's no-op-restage step of the
+    // reviewer's sequence), and the correction bytes are dead.
+    const peer = new LoroDoc();
+    peer.import(h.client.doc.export({ mode: "snapshot" })); // A-only base
+    peer.getMovableList("sessions_order").push("S9");
+    h.deliverPeer(peer.export({ mode: "update" }));
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2
+    h.socket.openSocket();
+    // (3) Catch-up: the drained snapshot carries the queued B.
+    h.deliverPeer(h.server.export({ mode: "update" }));
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(
+      sessionText(RESPONSE_LATE),
+    );
+    // The doc moved to B while the intent is A — the row must survive
+    // the settle (dead bytes decide the send, never the row's intent)
+    // and reissue A automatically.
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
   });
 
   test("ephemeral before catch-up does not decide an earlier-generation send", () => {

@@ -408,7 +408,7 @@ async fn race_folded_offlane_smuggle_severs_whole_frame() {
         .get_map("parents")
         .insert(seed, "holder-value")
         .unwrap();
-    let frame = client.stage(|doc| {
+    let (frame, want) = client.stage_tracking(|doc| {
         doc.set_peer_id(1).unwrap();
         doc.get_map("sessions")
             .insert("01SESSIONLOSERAAAAAAAAAAAA", session_body("Loser").as_str())
@@ -454,6 +454,24 @@ async fn race_folded_offlane_smuggle_severs_whole_frame() {
         status.pending.is_none(),
         "both staged ops must import fully: {status:?}"
     );
+    // Op COUNT, not just absence of pending (review round 10): success
+    // must span exactly the two staged ops on the staging peer — the
+    // smuggle op is proven imported, so the sever reason naming
+    // `parents` is judged against a frame whose off-lane op is there.
+    // Every emitted op (staging frontiers) inside the imported span —
+    // spans are contiguous from the peer's first imported op, so this
+    // proves EVERY op the frame carried imported, smuggle op included
+    // (review round 10: op counts, not just absence of pending).
+    for id in &want {
+        let span = status
+            .success
+            .get(&id.peer)
+            .unwrap_or_else(|| panic!("emitted op {id:?} not in success: {status:?}"));
+        assert!(
+            span.0 <= id.counter && id.counter <= span.1,
+            "emitted op {id:?} outside imported span {span:?}",
+        );
+    }
     assert_eq!(
         root_text(&probe, "parents", seed).as_deref(),
         Some("smuggled-value"),
@@ -483,6 +501,127 @@ async fn race_folded_offlane_smuggle_severs_whole_frame() {
     assert!(
         deep_entry(&svc.doc(), "sessions", "01SESSIONLOSERAAAAAAAAAAAA").is_none(),
         "the lane half of a severed frame lands nowhere"
+    );
+}
+
+/// PR #21 round-10 (thread 681/963): the reviewer's requested probe — a
+/// mixed frame whose off-lane write CONCURRENTLY writes the SAME VALUE
+/// the holder already wrote, so the root's value provably does not move.
+/// MEASURED VERDICT: `Applied` — persisted and relayed, exactly the
+/// spec's posture for a fully-applied update whose ops change nothing
+/// visible (the merge-loser policy from round 8: the schema-valid half
+/// must persist; dropping ops pends the author's causal chain). This is
+/// NOT a detection gap worth severing over: the only off-lane write
+/// invisible to BOTH gate channels is one whose value the root already
+/// holds — every different-valued off-lane op fires at least one
+/// channel, pinned by the two witnesses above (different value that
+/// WINS: `race_folded...` — the diff reports it and the value delta
+/// confirms; different value that LOSES the fold:
+/// `merge_losing_offlane_smuggle...` — the diff reports the erased op;
+/// value-erasing PAIR: `net_zero...` — the insert op fires the diff).
+/// A same-value smuggle cannot move off-lane state beyond what it
+/// already was: the probe pins the imported span (both ops), the root
+/// value at the holder's, and the live doc + fleet end byte-identical
+/// to the no-smuggle fold either way.
+#[tokio::test]
+async fn same_value_offlane_smuggle_is_state_inert_and_merges_like_a_loser() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    let seed = "block-seed-000000000000aa";
+    // Server places the seed edge and the client forks while it reads
+    // `base`; the holder write then lands, and the author — never
+    // seeing it — writes the SAME value concurrently.
+    svc.doc().get_movable_list("order").push(seed).unwrap();
+    svc.doc().get_map("parents").insert(seed, "base").unwrap();
+    svc.doc().commit();
+    let client = Rep::new();
+    client
+        .doc
+        .import(
+            &svc.doc()
+                .export(loro::ExportMode::updates(&Default::default()))
+                .unwrap(),
+        )
+        .unwrap();
+    svc.doc()
+        .get_map("parents")
+        .insert(seed, "holder-value")
+        .unwrap();
+    svc.doc().commit();
+    let (frame, want) = client.stage_tracking(|doc| {
+        doc.set_peer_id(1).unwrap();
+        doc.get_map("sessions")
+            .insert("01SESSIONTWINAAAAAAAAAAAAA", session_body("Twin").as_str())
+            .unwrap();
+        doc.get_map("parents").insert(seed, "holder-value").unwrap();
+    });
+    // Replica probe of the holder state: both ops import (span coverage
+    // of every emitted op — op counts, not just absence of pending),
+    // and the parents value is EXACTLY the holder value: the off-lane
+    // write is state-inert on the fold.
+    let probe = LoroDoc::new();
+    probe
+        .import(
+            &svc.doc()
+                .export(loro::ExportMode::updates(&Default::default()))
+                .unwrap(),
+        )
+        .unwrap();
+    let status = probe.import(&frame).unwrap();
+    assert!(status.pending.is_none(), "both ops must import: {status:?}");
+    for id in &want {
+        let span = status
+            .success
+            .get(&id.peer)
+            .unwrap_or_else(|| panic!("emitted op {id:?} not in success: {status:?}"));
+        assert!(
+            span.0 <= id.counter && id.counter <= span.1,
+            "emitted op {id:?} outside imported span {span:?}",
+        );
+    }
+    assert_eq!(
+        root_text(&probe, "parents", seed).as_deref(),
+        Some("holder-value"),
+        "same-value concurrent write: the root must not move",
+    );
+    assert_eq!(
+        root_text(&probe, "sessions", "01SESSIONTWINAAAAAAAAAAAAA").as_deref(),
+        Some(session_body("Twin").as_str()),
+        "the lane half lands on the probe",
+    );
+    let parents_before = deep_root(&svc.doc(), "parents");
+    let order_before = deep_root(&svc.doc(), "order");
+    let v = svc.apply_opinion_frame(&frame).await;
+    assert!(matches!(v, OpinionVerdict::Applied), "got {v:?}");
+    // The off-lane half changed NOTHING: the placement root stays at
+    // the holder value byte-for-byte, the order list untouched — the
+    // smuggled op rides the log but moves no state. The lane half
+    // applied, persisted one row, and relayed to every peer incl. the
+    // author (the merge-loser posture; a drop here would pend the
+    // author's next frame, the round-8 lesson).
+    assert_eq!(deep_root(&svc.doc(), "parents"), parents_before);
+    assert_eq!(deep_root(&svc.doc(), "order"), order_before);
+    assert_eq!(
+        root_text(&svc.doc(), "sessions", "01SESSIONTWINAAAAAAAAAAAAA").as_deref(),
+        Some(session_body("Twin").as_str()),
+    );
+    assert_eq!(update_rows(&store).await, 1, "fully-applied frame persists");
+    let relayed = drain_updates(&mut rx);
+    assert!(!relayed.is_empty(), "the applied frame relays");
+    // Fleet convergence: a replica that takes the catch-up fold and one
+    // that takes the smuggle both end at the holder value — the op
+    // cannot outlive its inertness.
+    let late = LoroDoc::new();
+    late.import(
+        &svc.doc()
+            .export(loro::ExportMode::updates(&Default::default()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        root_text(&late, "parents", seed).as_deref(),
+        Some("holder-value"),
     );
 }
 
@@ -536,7 +675,7 @@ async fn net_zero_on_existing_offlane_root_severs() {
     let parents_before = deep_root(&svc.doc(), "parents");
     let order_before = deep_root(&svc.doc(), "order");
     let rep = Rep::new();
-    let frame = rep.stage(|doc| {
+    let (frame, want) = rep.stage_tracking(|doc| {
         doc.get_map("sessions")
             .insert("01SESSIONEXISTINGAAAAAAAA", session_body("Exists").as_str())
             .unwrap();
@@ -565,6 +704,21 @@ async fn net_zero_on_existing_offlane_root_severs() {
         status.pending.is_none(),
         "both staged ops must import fully: {status:?}"
     );
+    // Op COUNT (review round 10): the frontier op (the parents delete)
+    // sits inside the imported span, and spans are contiguous from the
+    // peer's first imported op — so the insert it folds away imported
+    // too. The pair really applied; the absence of the key is a fold
+    // result of two imported ops, not a dropped op.
+    for id in &want {
+        let span = status
+            .success
+            .get(&id.peer)
+            .unwrap_or_else(|| panic!("emitted op {id:?} not in success: {status:?}"));
+        assert!(
+            span.0 <= id.counter && id.counter <= span.1,
+            "emitted op {id:?} outside imported span {span:?}",
+        );
+    }
     assert_eq!(
         root_text(&probe, "parents", "block-seed-000000000000aa").as_deref(),
         Some("root-seed-000000000000a"),
@@ -1784,7 +1938,7 @@ mod ws {
                     {
                         Err(_elapsed) => {
                             panic!(
-                                "controlled rate test: 10s SEND timeout after \
+                                "controlled rate test: 3s SEND timeout after \
                                  {sent} frames — the server reader stalled \
                                  mid-burst; if the CI machine is starved \
                                  this raises, never silently skips"
@@ -1837,4 +1991,52 @@ mod ws {
         assert!(saw_close, "err sent but connection never closed");
         server.abort();
     }
+}
+
+/// PR #21 round-10 (thread 746): catch-up completeness. A frame admitted
+/// over the wire must be IN the next join's snapshot — never committed
+/// after the export so it reaches the new subscriber only as a live
+/// update while the client judged its watermark from the snapshot. Hold
+/// the admission count exactly as the WS reader does at frame arrival,
+/// run the gate commit in a task, and start a join: it must not export
+/// until the admission drains, and its catch-up must carry the effect.
+#[tokio::test]
+async fn join_catch_up_drains_admitted_opinions_before_exporting() {
+    let dir = TempDir::new().unwrap();
+    let (svc, _store) = service(&dir).await;
+    let svc = Arc::new(svc);
+    // Exactly what run_peer does on wire arrival, before the gate task.
+    let inflight = svc.opinion_arrived();
+    let svc2 = svc.clone();
+    let commit = tokio::spawn(async move {
+        let rep = Rep::new();
+        let frame = rep.stage(insert_session(
+            "01SESSIONDRAINEDAAAAAAAA",
+            &session_body("Drained"),
+        ));
+        assert!(
+            svc2.commit_opinion(&frame).await.unwrap(),
+            "the staged session entry must apply"
+        );
+    });
+    let svc3 = svc.clone();
+    let mut join = tokio::spawn(async move { svc3.join_snapshot(&Default::default()).await });
+    // The drain holds the join: no export may complete while an
+    // admitted opinion is uncommitted.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut join)
+            .await
+            .is_err(),
+        "join exported while an admitted opinion was still uncommitted"
+    );
+    commit.await.unwrap();
+    drop(inflight); // the gate task finished; its guard released
+    let (_live, _eph, catch_up) = join.await.unwrap().expect("join after drain");
+    let replica = LoroDoc::new();
+    replica.import(&catch_up).unwrap();
+    assert_eq!(
+        root_text(&replica, "sessions", "01SESSIONDRAINEDAAAAAAAA").as_deref(),
+        Some(session_body("Drained").as_str()),
+        "the drained frame must ride the catch-up",
+    );
 }

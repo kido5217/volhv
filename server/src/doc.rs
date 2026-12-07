@@ -20,7 +20,7 @@ use loro::awareness::EphemeralStore;
 use loro::event::DiffEvent;
 use loro::{LoroDoc, LoroError, LoroValue, Subscription};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
@@ -116,6 +116,11 @@ pub struct DocService {
     /// opinion lane's path validator admits only continuations of these.
     /// Immutable after construction — settings resolve once at boot.
     project_roots: Vec<std::path::PathBuf>,
+    /// Opinion-lane frames admitted but not yet committed+relayed — see
+    /// [`DocService::opinion_arrived`] and the drain in [`DocService::join_snapshot`].
+    opinion_inflight: Arc<AtomicUsize>,
+    /// Notified whenever `opinion_inflight` reaches zero.
+    opinion_idle: Arc<tokio::sync::Notify>,
 }
 
 impl DocService {
@@ -185,6 +190,8 @@ impl DocService {
             recovery_required: AtomicBool::new(false),
             recent_failures: Mutex::new(VecDeque::new()),
             project_roots: Vec::new(),
+            opinion_inflight: Arc::new(AtomicUsize::new(0)),
+            opinion_idle: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -829,6 +836,30 @@ impl DocService {
         peer_vv: &loro::VersionVector,
     ) -> Result<(broadcast::Receiver<SyncFrame>, Option<Vec<u8>>, Vec<u8>), JoinError> {
         let live = self.subscribe_frames();
+        // Catch-up completeness for the opinion lane (PR #21 round-10,
+        // thread 746): a frame admitted over an already-dead socket may
+        // still sit between admission and relay — its commit queued
+        // behind this join's guard section — and would then reach the
+        // new subscriber as a LIVE update while the exported snapshot
+        // lacks it. A client that decided its dead-generation send from
+        // the snapshot would be silently overridden by that late commit.
+        // Drain the admitted-but-uncommitted set first: the live
+        // subscription is registered BEFORE the drain, so anything
+        // admitted after it can only deliver live — and its bytes
+        // arrived strictly after this connection's predecessor closed,
+        // which the client treats as undelivered, never as acked.
+        let idle = self.opinion_idle.notified();
+        tokio::pin!(idle);
+        loop {
+            // Register interest before reading the counter: a decrement
+            // that lands between the read and the await wakes this
+            // (enabled) waiter instead of being lost.
+            idle.as_mut().enable();
+            if self.opinion_inflight.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            idle.as_mut().await;
+        }
         let _guard = self.commits.lock().await;
         if self.recovery_required() {
             return Err(JoinError::RecoveryRequired);
@@ -846,10 +877,46 @@ impl DocService {
     pub fn doc(&self) -> LoroDoc {
         self.doc.lock().unwrap().clone()
     }
+
+    /// Count an opinion-lane frame from its wire arrival until its gate
+    /// sequence (validate → live import → persist → relay) finishes.
+    /// [`DocService::join_snapshot`] will not export a catch-up snapshot
+    /// while the count is nonzero, so an update accepted before a peer
+    /// closed can never be absent from that peer's next join while still
+    /// on its way to the doc (thread 746). The WS reader calls this
+    /// synchronously when it reads the frame — arrival happens-before any
+    /// later join's drain check, because the same reader processes the
+    /// close (and the client's next connect follows it) only after.
+    /// Public for the contract witness (`tests/opinion_writeback.rs`);
+    /// production callers are the WS reader only.
+    pub fn opinion_arrived(&self) -> OpinionInflight {
+        self.opinion_inflight.fetch_add(1, Ordering::Release);
+        OpinionInflight {
+            count: self.opinion_inflight.clone(),
+            idle: self.opinion_idle.clone(),
+        }
+    }
     /// Encoded state frontiers of the live doc — the restart-convergence
     /// witness used by the boot test.
     pub fn state_frontiers(&self) -> Vec<u8> {
         self.doc().state_frontiers().encode()
+    }
+}
+
+/// RAII count for one in-flight opinion-lane frame — see
+/// [`DocService::opinion_arrived`]. Dropping it (the gate sequence
+/// finished, whatever the verdict) decrements and wakes any join waiting
+/// for the catch-up drain.
+pub struct OpinionInflight {
+    count: Arc<AtomicUsize>,
+    idle: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for OpinionInflight {
+    fn drop(&mut self) {
+        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle.notify_waiters();
+        }
     }
 }
 

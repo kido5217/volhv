@@ -480,10 +480,23 @@ async fn run_peer(
                             // completion — persist or rewind finishes,
                             // and the relay rides the service's fan-out
                             // channel, not this socket.
+                            // Counted from WIRE ARRIVAL, not gate entry:
+                            // a join started after this point (the
+                            // earliest possible is after the close this
+                            // reader reads next) must see this frame in
+                            // its catch-up or learn it live with the
+                            // client's undelivered watermark intact —
+                            // never a snapshot gap with a late commit
+                            // (thread 746). The guard rides into the
+                            // gate task and drops after the verdict.
+                            let inflight = service.opinion_arrived();
                             let svc = service.clone();
                             let bytes = payload.to_vec();
-                            match tokio::spawn(async move { svc.apply_opinion_frame(&bytes).await })
-                                .await
+                            match tokio::spawn(async move {
+                                let _inflight = inflight;
+                                svc.apply_opinion_frame(&bytes).await
+                            })
+                            .await
                             {
                                 Ok(action) => action.into_action(),
                                 // The gate task panicked: a server-side
