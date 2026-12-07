@@ -72,11 +72,12 @@ proceed to schema validation.
   frame is persisted and relayed — taking exactly a lane merge loser's
   posture: the recorded operation reproduces that already-accepted
   value wherever the log replays against the concurrent accepted write,
-  and it holds no power over any later fold beyond its own Lamport
-  timestamp — the same bound a persisted loser (which this spec
-  mandates persisting) carries, with fold outcomes identical to the
-  record-free history whenever a third write is not sealed inside the
-  zero-effect operation's millisecond window
+  and it holds no power over any later fold beyond its own (lamport,
+  peer) fold rank — the same bound a persisted loser (which this spec
+  mandates persisting) carries: fold outcomes are identical to the
+  record-free history whenever every third write ranks strictly above
+  the recorded operation in Loro's (lamport, peer) order, and only a
+  concurrent lower-ranked write can lose to it
 
 ### Requirement: Entry schema validation rejects by shape only
 For gate-accepted updates, every created or modified entity entry SHALL

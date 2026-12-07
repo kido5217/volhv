@@ -76,10 +76,13 @@ included — the whole frame is the unit) ⇒ apply nothing, close
 decision, review rounds 11–12):** a fully-applied operation with no
 observable effect — zero-effect AGAINST THE STATE IT MERGES INTO (a
 same-value write; NOT "no effect in any causal order": the recorded
-op can outrank a later concurrent write sealed inside its own
-millisecond, exactly as a persisted lane loser can — round-12
-verdict, and the third-write witness pins fold-equality for spaced
-third writes), materializes nothing, removes nothing — is
+op holds its (lamport, peer) fold rank, so a CONCURRENT write ranked
+below it can lose to it — Loro derives lamport from causal depth and
+tie-breaks by peer id, never by wall-clock, so "later in time" does
+not mean "later in fold order" — exactly as a persisted lane loser
+can; round-13 verdict, and the controlled third-write witness pins
+fold-equality for a causally-later third write), materializes
+nothing, removes nothing — is
 indistinguishable from a merge loser at Loro 1.19.1's public surface:
 `ImportStatus` reports peer counter spans, never container targets
 (op-level targets are `pub(crate)` inside loro-internal), diff events

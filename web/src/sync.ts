@@ -259,6 +259,8 @@ export class SyncClient {
       decideAt?: number;
     }>
   >();
+  /** A settle converted a close to the unsynced state (notify once). */
+  private stateDirty = false;
   /**
    * Connection generation, bumped on every `start()`. Send marks stamp
    * it; ghosts older than the live generation are decided once this
@@ -652,6 +654,13 @@ export class SyncClient {
         (vv.get(s.peer) ?? 0) >= s.through,
       );
       const ghostGateHolds = ghostVerdict.settled;
+      // Round-13 (thread 4828309073): an UNSYNCED row survives every
+      // later settle — the converting close also deletes the ghost, so
+      // from the NEXT settle on `presumedLost` reads false and the old
+      // dead-bytes close deleted the row silently on the next sweep.
+      // Only DELIVERY evidence (the row's own bytes covered) closes an
+      // unsynced row; the user's Retry re-arms the normal paths.
+      const unsyncedHold = write.state === "unsynced" && !bytesLanded;
       if (
         write.activeAttempt !== undefined &&
         (bytesLanded || ((diedWithIntentHeld || attemptDead) && ghostGateHolds)) &&
@@ -663,13 +672,14 @@ export class SyncClient {
         // text-only row's attempt span physically cannot carry an
         // order push (no such op was authored), so the placement
         // obligation only gates rows that ever authored one.
-        if (ghostVerdict.presumedLost && !bytesLanded) {
+        if ((ghostVerdict.presumedLost || unsyncedHold) && !bytesLanded) {
           // Round-12 (thread 4828309073): the ghost retired on the
           // quiet-window PRESUMPTION, not on delivery evidence — a
           // late frame can still land and flip the doc. The row does
           // not vanish; it surfaces unsynced (design D4), where
           // Retry re-issues it causally after any late bytes.
           write.state = "unsynced";
+          this.stateDirty = true;
         } else {
           this.pending.delete(key);
         }
@@ -696,8 +706,10 @@ export class SyncClient {
         // retired on the quiet-window presumption (its earlier bytes
         // were PRESUMED lost, never proven) stays visible as unsynced
         // rather than silently vanishing under a possible late flip.
-        if (ghostVerdict.presumedLost) write.state = "unsynced";
-        else this.pending.delete(key);
+        if (ghostVerdict.presumedLost || unsyncedHold) {
+          write.state = "unsynced";
+          this.stateDirty = true;
+        } else this.pending.delete(key);
       }
     }
     if (refork) {
@@ -883,7 +895,14 @@ export class SyncClient {
       // fake-ack the zero-watermark rule exists to prevent).
       const sizeBefore = this.pending.size;
       this.settlePending(false, true);
-      if (this.pending.size !== sizeBefore) this.handlers.onChange();
+      // Round-13 (thread 4828309073): the grace-expiry conversion to
+      // unsynced neither closes a row nor flips the timeout branch —
+      // without `stateDirty` the inspector would never render the
+      // marker for a ghost-presume close.
+      if (this.stateDirty || this.pending.size !== sizeBefore) {
+        this.stateDirty = false;
+        this.handlers.onChange();
+      }
     }, 1000);
   }
 
