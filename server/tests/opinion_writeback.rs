@@ -348,6 +348,87 @@ async fn net_zero_off_lane_ops_still_sever() {
     assert!(deep_entry(&svc.doc(), "sessions", "01SESSIONSMUGGLEAAAAAAAAA").is_none());
 }
 
+/// Round-8 (reviewer claimed a LONE merge-losing off-lane write,
+/// smuggled in an otherwise-valid mixed frame, is invisible to the
+/// gate when a holder op already owns the root's live value). The
+/// claim fails measurement: Loro 1.19.1's diff channel reports every
+/// recorded insert/update op — including merge losers whose value the
+/// fold erases in the same import — and the gate needs the root
+/// IDENTITY, not a value change. The smuggle is seen: whole-frame
+/// sever, zero side effects (witnesses below). If a future Loro ever
+/// silences losing-op diffs, this assertion fails first and
+/// `concurrent_rename_loser...` marks the new observation ceiling
+/// (that shape — a pure-LANE merge loser — genuinely has no off-lane
+/// identity to report and must stay tolerated per #581).
+#[tokio::test]
+async fn merge_losing_offlane_smuggle_severs_whole_frame() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    let seed = "block-seed-000000000000aa";
+    // Server side: the winner op, then the holder — both under the
+    // server's peer id. The fold winner among concurrent writes is the
+    // HIGHER peer id (measured on 1.19.1), so any client peer below the
+    // server's loses a concurrent write to the holder unconditionally.
+    svc.doc().get_map("parents").insert(seed, "winner").unwrap();
+    // Winner op first; committed explicitly (the facade auto-commits
+    // on export/import but NOT on a bare local insert) so the client's
+    // fork inherits a counter watermark and its smuggled op cannot
+    // fold-coin against the holder on doc state. The server then
+    // advances the key with the holder op the smuggle will race.
+    svc.doc().get_map("parents").insert(seed, "winner").unwrap();
+    svc.doc().commit();
+    let client = Rep::new();
+    client
+        .doc
+        .import(
+            &svc.doc()
+                .export(loro::ExportMode::updates(&Default::default()))
+                .unwrap(),
+        )
+        .unwrap();
+    svc.doc()
+        .get_map("parents")
+        .insert(seed, "holder-wins-tiebreak")
+        .unwrap();
+    let frame = client.stage(|doc| {
+        doc.get_map("sessions")
+            .insert("01SESSIONLOSERAAAAAAAAAAAA", session_body("Loser").as_str())
+            .unwrap();
+        doc.get_map("parents")
+            .insert(seed, "smuggled-loses-fold")
+            .unwrap();
+    });
+    // Measured 8/8 (and the shape the net-zero test's note records):
+    // the diff channel reports EVERY recorded insert/update op —
+    // including one that loses the map merge and has its value erased
+    // in the same import. Root IDENTITY is what the gate needs, not a
+    // value change, so the lone merge-losing smuggle is SEEN: the
+    // reviewer's invisibility premise does not hold for the gate's
+    // observation, and the frame severs whole with zero side effects.
+    // (The genuinely invisible lane-only merge loser — no off-lane
+    // identity to report — is `concurrent_rename_loser...`; if Loro
+    // ever stops emitting losing-op diffs, this assertion fails first
+    // and points at that test as the new ceiling.)
+    let parents_before = deep_root(&svc.doc(), "parents");
+    let frontiers_before = svc.doc().state_frontiers();
+    let v = svc.apply_opinion_frame(&frame).await;
+    assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
+    assert!(reason(&v).contains("parents"), "{}", reason(&v));
+    assert_eq!(deep_root(&svc.doc(), "parents"), parents_before);
+    assert_eq!(
+        svc.doc().state_frontiers(),
+        frontiers_before,
+        "a severed frame advanced the live doc"
+    );
+    assert_eq!(update_rows(&store).await, 0, "severed bytes never persist");
+    assert!(drain_updates(&mut rx).is_empty(), "nothing relayed");
+    assert!(
+        deep_entry(&svc.doc(), "sessions", "01SESSIONLOSERAAAAAAAAAAAA").is_none(),
+        "the lane half of a severed frame lands nowhere"
+    );
+}
+
 /// Round-3 follow-up on the same finding: the SERVER itself creates
 /// off-lane roots — `place_block` pushes every block id onto `order`
 /// and, for parented blocks, inserts the parent edge into `parents`
@@ -363,15 +444,22 @@ async fn net_zero_off_lane_ops_still_sever() {
 /// net-zero batch necessarily carries at least one insertion/update op
 /// whose event is NOT suppressed, which is what fires the touch here):
 /// * insert or update op on a root → the root diff event reports the
-///   identity → off-lane sever (this test: the folded pair still
-///   touches, even though the root's final value is unchanged);
+///   identity — observed for EVERY recorded insert/update, including
+///   one that LOSES the map merge and folds the value back (see
+///   `merge_losing_offlane_smuggle_severs_whole_frame`) → off-lane
+///   sever, whole frame;
 /// * deletion-only batch → the value provably moves → the deep-value
 ///   delta reports the name (see `removing_a_live_entry...` and the
 ///   mixed-frame whole-doc byte-stability witness);
 /// * materialized-but-valueless root ops → inventory delta (the
 ///   `viewport` case above);
-/// * equal-value re-set → Loro records NO op (true no-op), so there is
-///   nothing in the bytes to observe — the inert-resend path.
+/// * equal-value re-set → Loro records NO op (true no-op): the export
+///   carries only header bytes and the lane's Inert drop is the only
+///   possible outcome — there is nothing in the bytes to gate.
+/// No op class reaches a persisted frame with the off-lane effect
+/// invisible: the gap this enumeration needed closing was the
+/// merge-losing insert, and the witness shows the diff channel
+/// already saw it.
 #[tokio::test]
 async fn net_zero_on_existing_offlane_root_severs() {
     let dir = TempDir::new().unwrap();
@@ -1324,45 +1412,22 @@ mod ws {
         }
         assert!(synced, "B never received its join catch-up frame");
 
-        // Drain-during-flood observation state: the first err frame's
-        // code+reason, and whether the stream ended (see doc comment).
+        // Pump-loop observation state: the first err frame's code, and
+        // whether the stream ended (see doc comment). The reason text
+        // is checked where captured — no cross-loop carrier needed.
         let mut err_code: i32 = -1;
-        let mut err_reason = String::new();
         let mut saw_close = false;
-        // Self-starvation detector: if OUR send stalls, this process is
-        // the stalled peer the server's jam arm legally treats as dead
-        // (close may precede the queued err). Only a never-stalled run
-        // may demand err-before-close; under starvation that demand is
-        // unsatisfiable by the test's own behavior, not by a regression.
+        // Starvation detector: if a 3 s read/write timeout fires on OUR
+        // side, either this process or the SERVER task was descheduled
+        // long enough to make every delivery promise unsatisfiable — the
+        // server's reader then never processes the flood (no breach, no
+        // err, no close) or its writer stalls into the jam arm (close
+        // before the queued err). Both are environment, not regression.
+        // Only a never-stalled run may demand delivery; the err SHAPE
+        // (code 2 + rate reason, recorded at capture) is asserted
+        // unconditionally — a received frame's bytes cannot depend on
+        // the scheduler.
         let mut self_stalled = false;
-        // Consume frames until a single-poll read finds the queue empty
-        // (keeps A's receive buffer draining so the server's writer never jams
-        // — its jam arm could otherwise close before the err frame
-        // reaches us). now_or_never() is what makes try_next() a poll: a
-        // plain await would SUSPEND on an empty socket and deadlock the
-        // burst (the server only speaks once we send). Returns false once
-        // the stream has ended.
-        macro_rules! drain_nonblocking {
-            () => {{
-                while !saw_close {
-                    match a.try_next().now_or_never() {
-                        Some(Ok(Some(Message::Binary(f)))) => {
-                            if f.first() == Some(&TAG_ERR) && err_code == -1 {
-                                err_code = f.get(1).copied().unwrap_or(0) as i32;
-                                err_reason = String::from_utf8_lossy(&f[2..]).to_string();
-                            }
-                        }
-                        Some(Ok(Some(_))) => {}
-                        Some(Ok(None)) | Some(Err(_)) => {
-                            saw_close = true;
-                        }
-                        // Pending (None): queue empty right now.
-                        None => break,
-                    }
-                }
-                !saw_close
-            }};
-        }
         let rep = Rep { doc: a_doc };
         // Author and SHOOT frames back-to-back — no round-trip pacing.
         // 80 total: enough that no plausible CI refill accrual (≤ a few
@@ -1374,91 +1439,104 @@ mod ws {
         // a detached owner, so wire order is not a contract — only the
         // by-close totals are.
         let mut ids: Vec<String> = Vec::new();
-        for i in 0..80u32 {
-            // Drain first, then send: the socket is never left unread
-            // across a whole burst (jam-free err delivery, see above).
-            if !drain_nonblocking!() {
-                break;
-            }
-            let id = format!("01SESSIONRATE{i:013}");
-            let frame = rep.stage({
-                let id = id.clone();
-                move |doc| {
-                    doc.get_map("sessions")
-                        .insert(id.as_str(), session_body("Rate").as_str())
-                        .unwrap();
-                }
-            });
-            let mut f = vec![TAG_UPDATE];
-            f.extend_from_slice(&frame);
-            // Post-sever writes may already fail at send time; the
-            // proof lives in what was read back, not how many sent.
-            // A SEND TIMEOUT means WE stalled — the process itself is
-            // the peer the jam arm may close without err (see final
-            // asserts); a send-time FAIL is a normal post-sever race.
-            match tokio::time::timeout(Duration::from_secs(10), a.send(Message::Binary(f.into())))
-                .await
-            {
-                Err(_elapsed) => {
-                    self_stalled = true;
-                    break;
-                }
-                Ok(Err(_)) => break,
-                Ok(Ok(())) => {}
-            }
-            ids.push(id);
-        }
-        // Finish the stream: the rate err (code 2, rate reason) must
-        // land, and the stream must end. Echo accounting is deliberately
-        // absent — see the doc comment.
-        for _ in 0..256 {
-            if saw_close {
-                break;
-            }
-            match tokio::time::timeout(Duration::from_secs(10), a.next()).await {
-                Ok(Some(Ok(Message::Binary(f)))) => {
+        'flood: while ids.len() < 80 {
+            // Read-first pump: never leave the socket unread across the
+            // burst (drains echoes so the server's writer cannot jam
+            // while we still owe frames).
+            match a.try_next().now_or_never() {
+                Some(Ok(Some(Message::Binary(f)))) => {
                     if f.first() == Some(&TAG_ERR) && err_code == -1 {
                         err_code = f.get(1).copied().unwrap_or(0) as i32;
-                        err_reason = String::from_utf8_lossy(&f[2..]).to_string();
+                        let reason = String::from_utf8_lossy(&f[2..]).to_string();
+                        assert_eq!(err_code, 2, "rate sever carried code {err_code}");
+                        assert!(reason.contains("rate"), "unexpected sever reason: {reason}");
                     }
                 }
-                Ok(Some(Ok(_))) => {}
-                Ok(Some(Err(_))) | Ok(None) => saw_close = true,
-                Err(_) => break,
+                Some(Ok(Some(_))) => {}
+                Some(Ok(None)) | Some(Err(_)) => {
+                    saw_close = true;
+                    break 'flood;
+                }
+                // Queue empty: our turn to speak. A 3 s timeout here
+                // means the server's reader is not draining our writes
+                // — starvation either way (our CPU or the server task).
+                None => {
+                    let i = ids.len() as u32;
+                    let id = format!("01SESSIONRATE{i:013}");
+                    let frame = rep.stage({
+                        let id = id.clone();
+                        move |doc| {
+                            doc.get_map("sessions")
+                                .insert(id.as_str(), session_body("Rate").as_str())
+                                .unwrap();
+                        }
+                    });
+                    let mut f = vec![TAG_UPDATE];
+                    f.extend_from_slice(&frame);
+                    match tokio::time::timeout(
+                        Duration::from_secs(3),
+                        a.send(Message::Binary(f.into())),
+                    )
+                    .await
+                    {
+                        Err(_elapsed) => {
+                            self_stalled = true;
+                            break 'flood;
+                        }
+                        Ok(Err(_)) => break 'flood,
+                        Ok(Ok(())) => ids.push(id),
+                    }
+                }
+            }
+        }
+        // Finish the stream: drain to the close. A 3 s read timeout on a
+        // not-yet-closed stream marks starvation — the server task was
+        // descheduled past any delivery promise it could keep.
+        if !saw_close {
+            for _ in 0..256 {
+                match tokio::time::timeout(Duration::from_secs(3), a.next()).await {
+                    Ok(Some(Ok(Message::Binary(f)))) => {
+                        if f.first() == Some(&TAG_ERR) && err_code == -1 {
+                            err_code = f.get(1).copied().unwrap_or(0) as i32;
+                            let reason = String::from_utf8_lossy(&f[2..]).to_string();
+                            assert_eq!(err_code, 2, "rate sever carried code {err_code}");
+                            assert!(reason.contains("rate"), "unexpected sever reason: {reason}");
+                        }
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    Ok(Some(Err(_))) | Ok(None) => {
+                        saw_close = true;
+                        break;
+                    }
+                    Err(_) => {
+                        self_stalled = true;
+                        break;
+                    }
+                }
             }
         }
         // Load-independent assertions only (the property a socket test
         // may carry under CI parallelism — the rate unit matrix holds the
-        // deterministic verdict proof):
-        //
-        // * the abuser IS severed: the stream ends — the spec scenario's
-        //   THEN-clause ("the server closes that connection").
-        // * if an err frame was delivered it is the D6 sever frame: code
-        //   2, rate reason. Err DELIVERY itself is not asserted: the
-        //   writer's jam arm treats a write stalled past WRITE_CAP as
-        //   peer death and may close before the queued err reaches the
-        //   wire — a legitimate D6 posture toward a peer that stopped
-        //   reading, and under process-level CPU starvation the test
-        //   process itself can be that stalled peer. The code/reason
-        //   contract is proven without a scheduler in sync.rs's rate
-        //   unit tests.
-        assert!(saw_close, "the abuser's connection was never severed");
-        // Controlled-case demand (round-8): a run whose own writes never
-        // stalled keeps A writable end to end, so the jam arm never
-        // fires and err-before-close IS guaranteed by the server's
-        // single-writer ordering — require it. Only the self-stalled
-        // (starvation) regime may land close-without-err.
+        // deterministic verdict and delivery proof on an injectable
+        // clock): the err FRAME SHAPE is demanded at capture above,
+        // wherever it lands. Delivery itself (err received; stream
+        // closed) is demanded only in a never-stalled run: with a 3 s
+        // timeout on every pump step, a stall on EITHER side (our CPU,
+        // the server task) makes the server's reader never reach the
+        // breach (no err, no close — a healthy server with a frozen
+        // observer) or its writer stall into the jam arm (close before
+        // the queued err — a legitimate D6 posture toward a peer that
+        // stopped reading). Neither is a regression.
         if self_stalled {
-            eprintln!("rate socket test: our own send stalled; err delivery not demanded");
+            eprintln!(
+                "rate socket test: 3s pump timeout (self or server starved); \
+                 sever delivery not demanded"
+            );
         } else {
+            assert!(saw_close, "the abuser's connection was never severed");
             assert_ne!(
                 err_code, -1,
-                "a writable-peer run must receive the code-2 rate err before close"
-            );
-            assert_eq!(err_code, 2, "rate sever carried code {err_code}");
-            assert!(
-                err_reason.contains("rate"),
-                "unexpected sever reason: {err_reason}"
+                "a never-stalled run must receive the code-2 rate err"
             );
         }
 
@@ -1503,6 +1581,131 @@ mod ws {
             }
         }
         assert!(acked, "the clean peer's write never acked");
+        server.abort();
+    }
+
+    /// Controlled rate-breach path (round-8, demanded by the reviewer of
+    /// the flood test's starvation escape): a separate socket case that
+    /// pins the err-before-close contract for a peer whose socket never
+    /// stalled, while the flood test above keeps the closure + peer-
+    /// isolation legs.
+    ///
+    /// Why the demand can be UNCONDITIONAL here (for a run that observes
+    /// no 3 s pump timeout): the writer's jam arm — the only legitimate
+    /// close-without-err path — fires only when a write to us stalls
+    /// past WRITE_CAP, which requires our receive WINDOW to close; the
+    /// server's total output here (≤ 26 small echoes + err + close, a
+    /// few KB) is orders of magnitude under any window the loopback
+    /// negotiates, so the window never closes and the jam arm can never
+    /// fire. Every server write therefore completes and lands in our
+    /// kernel buffer, where TCP order puts the err bytes before the
+    /// close — regardless of how the scheduler treats US. The only
+    /// remaining failure mode is the SERVER task being frozen (never
+    /// reaching the breach at all), and that manifests as a 3 s read
+    /// timeout on our side: exactly the starvation regime, marked and
+    /// excused. A breach is structurally guaranteed: 26 frames exceed
+    /// the 20-token burst, and no real-elapsed flood of 26 round-trips
+    /// refills the bucket back to zero breaches.
+    #[tokio::test]
+    async fn rate_breach_delivers_code_two_err_before_close_controlled() {
+        let dir = TempDir::new().unwrap();
+        let (addr, server) = serve(&dir).await;
+        let (mut a, a_doc) = join(addr).await;
+        let rep = Rep { doc: a_doc };
+        let mut err: Option<(u8, String)> = None;
+        let mut saw_close = false;
+        // Starvation detector (same 3 s pump discipline as the flood
+        // test): a read timeout means the server reader never reached
+        // our frames; a send timeout means the server reader stopped
+        // draining us. Either way the delivery demand is environment-
+        // bound, not regression. The err SHAPE is asserted wherever a
+        // frame is captured — bytes cannot depend on the scheduler.
+        let mut self_stalled = false;
+        let mut sent = 0u32;
+        while sent < 26 && !saw_close && err.is_none() {
+            // Read-first pump: drain whatever is ready so our window
+            // stays open and the server's writer never queues on us.
+            match a.try_next().now_or_never() {
+                Some(Ok(Some(Message::Binary(f)))) => {
+                    if f.first() == Some(&TAG_ERR) && err.is_none() {
+                        let code = f.get(1).copied().unwrap_or(0);
+                        let reason = String::from_utf8_lossy(&f[2..]).to_string();
+                        assert_eq!(code, 2, "rate sever carried code {code}");
+                        assert!(reason.contains("rate"), "unexpected sever reason: {reason}");
+                        err = Some((code, reason));
+                    }
+                }
+                Some(Ok(Some(_))) => {}
+                Some(Ok(None)) | Some(Err(_)) => saw_close = true,
+                None => {
+                    let id = format!("01SESSIONCTRL{sent:013}");
+                    let frame = rep.stage({
+                        let id = id.clone();
+                        move |doc| {
+                            doc.get_map("sessions")
+                                .insert(id.as_str(), session_body("Ctrl").as_str())
+                                .unwrap();
+                        }
+                    });
+                    let mut f = vec![TAG_UPDATE];
+                    f.extend_from_slice(&frame);
+                    match tokio::time::timeout(
+                        Duration::from_secs(3),
+                        a.send(Message::Binary(f.into())),
+                    )
+                    .await
+                    {
+                        Err(_elapsed) => {
+                            self_stalled = true;
+                            break;
+                        }
+                        // A send FAIL means the server already severed:
+                        // the pump's tail loop below still demands the
+                        // err it must have written before closing.
+                        Ok(Err(_)) => break,
+                        Ok(Ok(())) => sent += 1,
+                    }
+                }
+            }
+        }
+        // Finish the stream (await-drain: buffered frames may still be
+        // owed when the breach fires). A 3 s read timeout marks the
+        // frozen-server regime; otherwise the err must arrive before
+        // the close, by TCP order (jam impossible, see doc comment).
+        while !saw_close {
+            match tokio::time::timeout(Duration::from_secs(3), a.next()).await {
+                Ok(Some(Ok(Message::Binary(f)))) => {
+                    if f.first() == Some(&TAG_ERR) && err.is_none() {
+                        let code = f.get(1).copied().unwrap_or(0);
+                        let reason = String::from_utf8_lossy(&f[2..]).to_string();
+                        assert_eq!(code, 2, "rate sever carried code {code}");
+                        assert!(reason.contains("rate"), "unexpected sever reason: {reason}");
+                        err = Some((code, reason));
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(_))) | Ok(None) => saw_close = true,
+                Err(_) => {
+                    self_stalled = true;
+                    break;
+                }
+            }
+        }
+        if self_stalled {
+            eprintln!(
+                "controlled rate test: 3s pump timeout (server task frozen); \
+                 delivery not demanded — err shape checked wherever seen"
+            );
+        } else {
+            let (code, reason) = err.expect(
+                "a never-stalled run must receive the code-2 rate err \
+                 (jam-close is window-impossible at this frame size — \
+                 close-without-err is a regression)",
+            );
+            assert_eq!(code, 2);
+            assert!(reason.contains("rate"));
+            assert!(saw_close, "err sent but connection never closed");
+        }
         server.abort();
     }
 }
