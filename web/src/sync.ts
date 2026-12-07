@@ -540,9 +540,28 @@ export class SyncClient {
         !this.catchupPending &&
         this.doc.getMap(write.kind).get(write.id) === write.text &&
         !this.sendInFlight(write);
+      // A dead-generation mark decides the SEND (those bytes can never
+      // echo) — it does NOT decide the row's INTENT. Closing the row on
+      // dead bytes while the doc holds something else strands the write:
+      // catch-up delivered the server's accepted B, the rewrite-A's
+      // bytes died with the old socket, and deleting the row here would
+      // leave the fleet on B with no reissue (round-8, functional
+      // consequence). Dead bytes close the row only when the doc
+      // already holds the content anyway; otherwise the row survives
+      // this settle, the refork restages it as a REAL op, and the
+      // auto-push below reissues it. Coverage (bytes landed) closes
+      // unconditionally — the ack-contract posture: a landed write that
+      // a later remote overwrote is legitimately outranked.
+      const attempt = write.activeAttempt;
+      const bytesLanded = attempt !== undefined && (vv.get(attempt.peer) ?? 0) >= attempt.through;
+      const diedWithIntentHeld =
+        attempt !== undefined &&
+        attempt.gen < this.connGen &&
+        !this.catchupPending &&
+        this.syncedInDoc(write);
       if (
         write.activeAttempt !== undefined &&
-        (this.markDecided(write.activeAttempt, vv) || attemptDead) &&
+        (bytesLanded || diedWithIntentHeld || attemptDead) &&
         this.orderPlacedInDoc(write)
       ) {
         // The row's last send attempt is DECIDED — its span (which

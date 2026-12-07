@@ -813,6 +813,60 @@ describe("review round-5 witnesses", () => {
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
   });
 
+  test("catch-up over a dead rewrite resurfaces the intent — never a silent strand", () => {
+    // Round-8 focused check (2771): the server ACCEPTED B without
+    // echoing; the corrective A's bytes died with the socket; an
+    // unrelated update (based on the A-only doc) re-forks staging, so
+    // restaging A is a zero-op no-op and open is SILENT (a zero-counter
+    // fork exports nothing — sending would stamp a trivially-covered
+    // watermark and fake the ack). Then catch-up delivers B: dead bytes
+    // decide the SEND, never the row's INTENT — a row closing here on
+    // dead bytes while the doc holds B would strand the fleet on B with
+    // no reissue. The row must survive the settle, the refork restages
+    // A as a REAL op, and the auto-push reissues it without any manual
+    // Retry.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // A synced — the doc holds A
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B
+    const frames = h.updateFrames();
+    const bFrame = frames[frames.length - 1];
+    h.server.import(bFrame); // server ACCEPTED B... no echo follows
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // correction A, sent
+    // An unrelated update based on the A-only doc re-forks staging: the
+    // restaged A is an equal-value no-op, the fresh fork carries zero
+    // ops for the row (round-8's zero-op restage).
+    const peer = new LoroDoc();
+    peer.import(h.client.doc.export({ mode: "snapshot" })); // A-only base
+    peer.getMovableList("sessions_order").push("S9");
+    h.deliverPeer(peer.export({ mode: "update" }));
+    const framesBeforeReconnect = h.updateFrames().length;
+    h.socket.close(); // ...dies before the correction is accepted
+    vi.advanceTimersByTime(500); // gen 2
+    h.socket.openSocket();
+    // Silence on open: the zero-counter fork exports NOTHING (a frame
+    // here would carry no op for the row yet stamp an ackable watermark
+    // — round-8's zero-watermark rule).
+    const framesOpen = h.updateFrames().length;
+    expect(framesOpen).toBe(framesBeforeReconnect);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Catch-up delivers the server's accepted B. The row must NOT close
+    // on its dead-generation watermark while the doc moved off A.
+    h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...bFrame]).buffer });
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // The fresh fork now restages A against B — a REAL op, pushed
+    // automatically (no retryOpinions anywhere between open and here).
+    expect(h.updateFrames().length).toBeGreaterThan(framesOpen);
+    const after = h.updateFrames();
+    const correction = after[after.length - 1];
+    h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...correction]).buffer });
+    expect(h.pending()).toEqual([]);
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
   test("version-mismatch close is final: no reconnect follows the close", () => {
     const h = harness();
     h.client.start();
