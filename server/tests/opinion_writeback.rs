@@ -523,7 +523,13 @@ async fn race_folded_offlane_smuggle_severs_whole_frame() {
 /// already was: the probe pins the imported span (both ops), the root
 /// value at the holder's, and the live doc + fleet end byte-identical
 /// to the no-smuggle fold either way — INCLUDING the replica built
-/// from the base state without the holder write (round-11: inert must
+/// from the base state without the holder write (round-11: the op's
+/// zero effect is stated AGAINST THE MERGE TARGET — the value it
+/// writes is one the log already accepted, so its persisted record
+/// behaves exactly like a lane loser's; a later fold can still rank
+/// that recorded value, bounded by its Lamport, as a loser's can); the
+/// spaced third-write witness pins fold equality with the record-free
+/// history.
 /// hold in EVERY causal order, and there the smuggled op WINS its
 /// fold): its value is the holder's literal, so the deep value equals
 /// the live doc's either way.
@@ -542,7 +548,7 @@ async fn race_folded_offlane_smuggle_severs_whole_frame() {
 /// op-inspection surface, not a gate rework: the fold-erased, zero-
 /// state-effect op replays to nothing everywhere, forever.
 #[tokio::test]
-async fn same_value_offlane_smuggle_is_state_inert_and_merges_like_a_loser() {
+async fn same_value_offlane_smuggle_is_zero_effect_at_merge_and_merges_like_a_loser() {
     let dir = TempDir::new().unwrap();
     let (svc, store) = service(&dir).await;
     let mut rx = svc.subscribe_frames();
@@ -577,7 +583,7 @@ async fn same_value_offlane_smuggle_is_state_inert_and_merges_like_a_loser() {
     // Replica probe of the holder state: both ops import (span coverage
     // of every emitted op — op counts, not just absence of pending),
     // and the parents value is EXACTLY the holder value: the off-lane
-    // write is state-inert on the fold.
+    // write is zero-effect against the state it merges into.
     let probe = LoroDoc::new();
     probe
         .import(
@@ -629,7 +635,7 @@ async fn same_value_offlane_smuggle_is_state_inert_and_merges_like_a_loser() {
     assert!(!relayed.is_empty(), "the applied frame relays");
     // Fleet convergence: a replica that takes the catch-up fold and one
     // that takes the smuggle both end at the holder value — the op
-    // cannot outlive its inertness.
+    // cannot outlive its zero effect at merge time.
     let late = LoroDoc::new();
     late.import(
         &svc.doc()
@@ -643,7 +649,7 @@ async fn same_value_offlane_smuggle_is_state_inert_and_merges_like_a_loser() {
     );
     // The other causal order (round 11, thread 4827795717): a replica
     // holding the base WITHOUT the holder write — here the smuggled op
-    // WINS the fold (nothing concurrent), and inertness means its value
+    // WINS the fold (nothing concurrent), and zero effect means its value
     // equals the holder's content exactly, so the replica's deep values
     // match the live doc root-for-root. The staged client replica is
     // itself that base-only state (the staging fork carries the frame's
@@ -680,6 +686,108 @@ async fn same_value_offlane_smuggle_is_state_inert_and_merges_like_a_loser() {
         root_text(&base_only, "sessions", "01SESSIONTWINAAAAAAAAAAAAA").as_deref(),
         Some(session_body("Twin").as_str()),
         "the lane half lands in this order too",
+    );
+}
+
+/// Third-write fold comparison (round-12 verdicts): the contract
+/// acknowledges exactly one divergence window — a third write sealed
+/// inside the smuggled op's own millisecond (a same-ms tie the
+/// mandated-persisted lane loser carries identically). Spaced writes
+/// close that window, and then the WITH-record history must fold root
+/// for root to the record-free history's values.
+#[test]
+fn smuggled_record_folds_identically_to_record_free_history_with_spaced_third_write() {
+    use std::time::Duration;
+    let seed = "block-seed-000000000000aa";
+    let body = session_body("Twin");
+    // Shared base: the seed edge, `parents[seed] = base`, then the
+    // holder write lands (spacing every authored op by wall-clock so
+    // Lamport order is strict: base < holder < smuggle < third).
+    let base = LoroDoc::new();
+    base.set_peer_id(9).unwrap();
+    base.get_movable_list("sessions_order").push("x").unwrap();
+    base.get_map("parents").insert(seed, "base").unwrap();
+    base.commit();
+    std::thread::sleep(Duration::from_millis(3));
+    base.get_map("parents")
+        .insert(seed, "holder-value")
+        .unwrap();
+    base.commit();
+    let base_bytes = base.export(loro::ExportMode::Snapshot).unwrap();
+    // The smuggler: same-value off-lane write + the lane half.
+    let smuggler = LoroDoc::new();
+    smuggler.set_peer_id(1).unwrap();
+    smuggler.import(&base_bytes).unwrap();
+    smuggler
+        .get_map("sessions")
+        .insert("01TWINAAAABBBBCCCCDDDDEEEE", body.as_str())
+        .unwrap();
+    smuggler
+        .get_map("parents")
+        .insert(seed, "holder-value")
+        .unwrap();
+    smuggler.commit();
+    let smuggle_update = smuggler
+        .export(loro::ExportMode::updates(&Default::default()))
+        .unwrap();
+    // Record-free control: same base, lane half only (different peer,
+    // identical effect).
+    let control = LoroDoc::new();
+    control.set_peer_id(2).unwrap();
+    control.import(&base_bytes).unwrap();
+    control
+        .get_map("sessions")
+        .insert("01TWINAAAABBBBCCCCDDDDEEEE", body.as_str())
+        .unwrap();
+    control.commit();
+    let control_update = control
+        .export(loro::ExportMode::updates(&Default::default()))
+        .unwrap();
+    // The third write: authored strictly later (spaced), winning every
+    // fold in both worlds.
+    std::thread::sleep(Duration::from_millis(3));
+    let third = LoroDoc::new();
+    third.set_peer_id(3).unwrap();
+    third.import(&base_bytes).unwrap();
+    third.get_map("parents").insert(seed, "third").unwrap();
+    third.commit();
+    let third_update = third
+        .export(loro::ExportMode::updates(&Default::default()))
+        .unwrap();
+    let fold = |extra: &str| {
+        let doc = LoroDoc::new();
+        doc.import(&base_bytes).unwrap();
+        doc.import(if extra == "smuggle" {
+            &smuggle_update
+        } else {
+            &control_update
+        })
+        .unwrap();
+        doc.import(&third_update).unwrap();
+        assert_eq!(
+            root_text(&doc, "parents", seed).as_deref(),
+            Some("third"),
+            "the spaced third write must win the fold ({extra})",
+        );
+        assert_eq!(
+            root_text(&doc, "sessions", "01TWINAAAABBBBCCCCDDDDEEEE").as_deref(),
+            Some(body.as_str()),
+            "the lane half must land identically ({extra})",
+        );
+        match doc.get_deep_value() {
+            LoroValue::Map(m) => {
+                let mut names: Vec<String> = m.unwrap().into_keys().collect();
+                names.sort();
+                names
+            }
+            _ => panic!("deep value must be a root map"),
+        }
+    };
+    let with_roots = fold("smuggle");
+    let without_roots = fold("control");
+    assert_eq!(
+        with_roots, without_roots,
+        "with and without the smuggled record must leave identical root inventories",
     );
 }
 

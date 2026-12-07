@@ -40,7 +40,11 @@ export const OPINION_PENDING_TIMEOUT_MS = 10_000;
  * `ghostsSettled`; the common case is proven: a ghost that DOES land
  * flips the doc while the gated row is still pending, and the refork
  * restage is causally AFTER the late bytes — a re-write that always
- * wins (no LWW coin flip).
+ * wins (no LWW coin flip). When the window expires over a row whose
+ * only remaining proof was the presumption itself, the row surfaces
+ * **unsynced** (design D4) rather than closing silently — the late-
+ * landing residual is then a visible, retryable state, never a silent
+ * overwrite (round-12, thread 4828309073).
  */
 export const GHOST_GRACE_MS = 5_000;
 
@@ -644,7 +648,10 @@ export class SyncClient {
       // acks a send strictly LATER than every dead-generation ghost,
       // so a late-landing ghost loses the LWW fold by construction and
       // cannot strand content the acked write doesn't already hold.
-      const ghostGateHolds = this.ghostsSettled(key, (s) => (vv.get(s.peer) ?? 0) >= s.through);
+      const ghostVerdict = this.ghostOutcome(key, (s) =>
+        (vv.get(s.peer) ?? 0) >= s.through,
+      );
+      const ghostGateHolds = ghostVerdict.settled;
       if (
         write.activeAttempt !== undefined &&
         (bytesLanded || ((diedWithIntentHeld || attemptDead) && ghostGateHolds)) &&
@@ -656,7 +663,16 @@ export class SyncClient {
         // text-only row's attempt span physically cannot carry an
         // order push (no such op was authored), so the placement
         // obligation only gates rows that ever authored one.
-        this.pending.delete(key);
+        if (ghostVerdict.presumedLost && !bytesLanded) {
+          // Round-12 (thread 4828309073): the ghost retired on the
+          // quiet-window PRESUMPTION, not on delivery evidence — a
+          // late frame can still land and flip the doc. The row does
+          // not vanish; it surfaces unsynced (design D4), where
+          // Retry re-issues it causally after any late bytes.
+          write.state = "unsynced";
+        } else {
+          this.pending.delete(key);
+        }
         this.ghosts.delete(key);
       }
       // Already-synced no-ops settle without an ack or a socket: a
@@ -672,11 +688,17 @@ export class SyncClient {
       // generation that can never echo).
       else if (
         !skipNoOpSettle &&
-        this.ghostsSettled(key, (s) => (vv.get(s.peer) ?? 0) >= s.through) &&
+        ghostVerdict.settled &&
         (write.activeAttempt === undefined || this.markDecided(write.activeAttempt, vv)) &&
         this.syncedInDoc(write)
-      )
-        this.pending.delete(key);
+      ) {
+        // Same honesty rule as the close above: a no-op row whose ghost
+        // retired on the quiet-window presumption (its earlier bytes
+        // were PRESUMED lost, never proven) stays visible as unsynced
+        // rather than silently vanishing under a possible late flip.
+        if (ghostVerdict.presumedLost) write.state = "unsynced";
+        else this.pending.delete(key);
+      }
     }
     if (refork) {
       this.staging = this.doc.fork();
@@ -725,8 +747,26 @@ export class SyncClient {
     key: string,
     covered: (s: { peer: PeerID; through: number; gen: number }) => boolean,
   ): boolean {
+    return this.ghostOutcome(key, covered).settled;
+  }
+
+  /**
+   * Same proof as [`ghostsSettled`], plus whether settling rested on the
+   * quiet-window PRESUMPTION rather than delivery evidence
+   * (`presumedLost`). A row closing while `presumedLost` must not
+   * vanish silently (round-12, thread 4828309073): bytes presumed dead
+   * can still land past the window (a reader stalled that long is the
+   * documented residual), and a silent close would let the late frame
+   * overwrite the user's intent unannounced. Those rows surface in the
+   * design-D4 **unsynced** state instead — visible, retryable, and a
+   * retry re-issues causally AFTER any late bytes.
+   */
+  private ghostOutcome(
+    key: string,
+    covered: (s: { peer: PeerID; through: number; gen: number }) => boolean,
+  ): { settled: boolean; presumedLost: boolean } {
     const g = this.ghosts.get(key);
-    if (g === undefined || g.length === 0) return true;
+    if (g === undefined || g.length === 0) return { settled: true, presumedLost: false };
     // A ghost is inert only when its BYTES are decided: COVERED by the
     // doc (its frame echoed), or a DEAD GENERATION past this
     // generation's catch-up AND past its quiet window (an uncovered
@@ -747,9 +787,14 @@ export class SyncClient {
       )
     ) {
       this.ghosts.delete(key);
-      return true;
+      return {
+        settled: true,
+        // At least one record retired WITHOUT coverage evidence ⇒ the
+        // quiet-window presumption decided it.
+        presumedLost: g.some((s) => !covered(s)),
+      };
     }
-    return false;
+    return { settled: false, presumedLost: false };
   }
 
   /**

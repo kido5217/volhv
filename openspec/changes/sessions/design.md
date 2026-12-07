@@ -73,9 +73,13 @@ no relay, no close. Touched containers outside the allow-list (mixed
 included — the whole frame is the unit) ⇒ apply nothing, close
 (preserves today's sever semantics verbatim for content writes).
 **Zero-effect operations take the merge-loser posture (contract
-decision, review round 11):** a fully-applied operation with no
-observable effect — it changes no container value in any causal order
-(a same-value write), materializes nothing, removes nothing — is
+decision, review rounds 11–12):** a fully-applied operation with no
+observable effect — zero-effect AGAINST THE STATE IT MERGES INTO (a
+same-value write; NOT "no effect in any causal order": the recorded
+op can outrank a later concurrent write sealed inside its own
+millisecond, exactly as a persisted lane loser can — round-12
+verdict, and the third-write witness pins fold-equality for spaced
+third writes), materializes nothing, removes nothing — is
 indistinguishable from a merge loser at Loro 1.19.1's public surface:
 `ImportStatus` reports peer counter spans, never container targets
 (op-level targets are `pub(crate)` inside loro-internal), diff events
@@ -84,8 +88,10 @@ off-allow-list content still cannot see the op — the clear commits at a
 later Lamport and wins the fold, erasing the op from the probe's state
 too (measured, PR #21 round 11). Severing such an operation is not
 implementable at the surface the gate reads; tolerating it is safe:
-the operation carries no state delta, so its BLOB replays to nothing on
-every replica, present or future. The contract decision is recorded in
+the operation carries no state delta at merge time, its value is one
+the system already accepted, and its persisted record is behaviorally
+identical to a lane merge loser's — which the spec mandates persisting
+(#581: severing would pend the author's causal chain). The contract decision is recorded in
 the spec delta; the tested posture is the spec, not a deviation from it.
 All-clean-and-inside (the fork phase is the transport/container
 prefilter — no state-dependent checks) ⇒ take the commits guard (with

@@ -784,9 +784,13 @@ describe("review round-5 witnesses", () => {
     // the bytes are absent from the snapshot yet a half-closed buffer
     // could still have delivered them (round-10, thread 67356).
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
-    // Past the window, silence proves loss: the sweep tick settles it.
+    // Past the window, silence decides the PRESUMPTION — the sweep
+    // tick ends the gate, but a presumed-lost ghost never closes the
+    // row silently (round-12, thread 4828309073): the row surfaces
+    // unsynced — its own bytes were never server-acknowledged, even
+    // though the content converged via a peer.
     vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
-    expect(h.pending()).toEqual([]);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
   });
 
@@ -944,6 +948,56 @@ describe("review round-5 witnesses", () => {
     expect(h.server.getMap("sessions").get("S1")).toBe(sessionText("C"));
   });
 
+  test("a re-forked correction accepted un-echoed cannot let a matching offline rewrite close the row early", () => {
+    // Round-12 (thread 4828303583): the combined sequence the reviewer
+    // demanded, on the Line-826 fixture extended — the correction is
+    // accepted by the server WITHOUT its echo after a re-fork, the
+    // offline rewrite re-states the value the syncing document already
+    // holds (the content-matching case), and the reconnecting catch-up
+    // carries that same value. The row may only close after its own
+    // accepted correction's watermark proves landed — never on content
+    // alone.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // A synced — doc and server hold A
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B
+    const bFrame = h.updateFrames().slice(-1)[0]!;
+    h.server.import(bFrame); // server ACCEPTED B — no echo follows
+    // A re-fork from an unrelated update (the Line-826 shape): the
+    // restage replays on a fresh fork.
+    const peer = new LoroDoc();
+    peer.import(h.client.doc.export({ mode: "snapshot" })); // server-so-far base
+    peer.getMovableList("sessions_order").push("S9");
+    h.deliverPeer(peer.export({ mode: "update" })); // re-forks staging
+    // The correction A: staged, sent, ACCEPTED by the server, never
+    // echoed — its bytes are decided-in-content but unack'd-by-coverage.
+    h.client.stageOpinion("sessions", "S1", sessionText(null));
+    const corrFrame = h.updateFrames().slice(-1)[0]!;
+    h.server.import(corrFrame); // accepted, un-echoed
+    // The socket dies; offline, the user re-states the value the
+    // syncing document already holds (doc is still A — the echo never
+    // arrived): the content-matching rewrite.
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2 (offline)
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // matches doc
+    h.socket.openSocket();
+    // Catch-up: the server log holds A, B, and the correction A — the
+    // fold is A. Content matches the rewrite; the row must stay live
+    // until its own accepted bytes prove covered, then drain.
+    h.deliverPeer(h.server.export({ mode: "update" }));
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    // Server convergence: the fleet ends on the rewrite's value.
+    const verify = new LoroDoc();
+    verify.import(h.server.export({ mode: "snapshot" }));
+    expect(verify.getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
   test("a snapshot exported before a late admission holds the matching rewrite until the late commit lands", () => {
     // Round-11 (thread 4827767356) client half of the unread-frame
     // interleave: B sits unread in the old socket's kernel buffer while
@@ -983,6 +1037,46 @@ describe("review round-5 witnesses", () => {
     h.deliverPeer(bFrame);
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
     // The held row survives to reissue the correction against B.
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
+  test("quiet-window expiry surfaces the matching rewrite as unsynced, never a silent loss", () => {
+    // Round-12 (thread 4828309073): the residual the retention witness
+    // leaves — B landing AFTER the quiet window. Grace expiry must not
+    // silently discard the row (that would let B overwrite the user's
+    // intent unannounced); the row surfaces in the design-D4 unsynced
+    // state. B then lands, the row stays visibly unsynced, and Retry
+    // re-issues it causally after B — the fleet converges with user
+    // agency, never a silent overwrite.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // A synced
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B sent, unread
+    const bFrame = h.updateFrames().slice(-1)[0]!;
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // doc-matching rewrite, same gen
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2 (offline)
+    h.socket.openSocket();
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // pre-B state = A
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // The quiet window elapses and the sweep tick observes it: the row
+    // is retained in the unsynced state — visible, not discarded.
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // B lands late: the doc moves, the row STAYS unsynced — the user's
+    // intent is not silently overwritten.
+    h.server.import(bFrame);
+    h.deliverPeer(bFrame);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // Retry: a fresh op causally after B; drain converges the fleet on A.
+    h.client.retryOpinions();
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);

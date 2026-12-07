@@ -65,12 +65,18 @@ proceed to schema validation.
 
 #### Scenario: Zero-effect touch of a non-opinion container follows the merge-loser posture
 - **WHEN** a fully-applied frame's only effect outside the allow-list
-  is an operation that changes no container value in any causal order
-  (a write of the value the container already carries)
+  is an operation that is zero-effect against the state it merges into
+  (a write of the value that state already carries)
 - **THEN** the frame is indistinguishable from a merge loser at the
   public surface, proceeds to schema validation, and a schema-valid
-  frame is persisted and relayed — its off-allow-list operation having
-  no state effect on any replica, present or future
+  frame is persisted and relayed — taking exactly a lane merge loser's
+  posture: the recorded operation reproduces that already-accepted
+  value wherever the log replays against the concurrent accepted write,
+  and it holds no power over any later fold beyond its own Lamport
+  timestamp — the same bound a persisted loser (which this spec
+  mandates persisting) carries, with fold outcomes identical to the
+  record-free history whenever a third write is not sealed inside the
+  zero-effect operation's millisecond window
 
 ### Requirement: Entry schema validation rejects by shape only
 For gate-accepted updates, every created or modified entity entry SHALL
