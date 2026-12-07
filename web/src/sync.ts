@@ -435,8 +435,9 @@ export class SyncClient {
     // Evaluate immediately too: the response block can land on the sync
     // plane BEFORE this registration (a stalled 202 body racing a fast
     // committed turn), and `fetchBlockNow` — the other trigger — then
-    // never runs again for an already-cached block. Idempotent: the
-    // entry is consumed on match.
+    // never runs again for an already-cached block. Idempotent: a match
+    // is consumed once decided; an undecided match (response not yet
+    // placed) defers to the next doc update instead of being consumed.
     this.checkTipMoves();
   }
 
@@ -445,64 +446,67 @@ export class SyncClient {
     for (const [promptId, sessionId] of this.tipMoves) {
       for (const block of this.blocks.values()) {
         if (block.parent === promptId && block.kind === "response") {
-          this.tipMoves.delete(promptId);
-          this.authorTipMove(sessionId, block.id);
+          // A `false` verdict is a DEFERRAL (the response is not yet
+          // placed in the committed order): the registration survives
+          // and the next doc update re-evaluates it.
+          if (this.authorTipMove(sessionId, block.id)) this.tipMoves.delete(promptId);
           break;
         }
       }
     }
   }
 
-  private authorTipMove(sessionId: string, responseId: string): void {
+  /**
+   * Author one tip-move. Returns true when the registration is consumed
+   * (move staged, refusal decided, or the entry is gone); false defers
+   * the registration to the next trigger (see `checkTipMoves`).
+   *
+   * The backward-move arbiter is COMMIT ORDER, and the client's only
+   * commit-order witness is position in the committed `order` list:
+   * every placement push is made inside the server's commits guard at
+   * commit time, so a block's position IS its commit sequence. Ids
+   * (fresh ULID generator per store open) and `created` (wall-clock
+   * stamp) are clock-derived and can both sort backward across a clock
+   * rewind at restart — positions are document content and immune.
+   *
+   * `respIdx >= 0` with `tipIdx < 0` means the tip was never placed:
+   * every tip this lane authors is placed at authoring time (and
+   * placement ops sync in causal order), so an unplaced tip can only be
+   * externally authored — a split onto an imported/legacy id, or a
+   * manual edit. There is no commit to move backward to: any placed
+   * response is a legal move (generalizes the old ULID-shape rule, and
+   * retires the tip-body fetch that used to sit here — the arbiter no
+   * longer reads block content at all, so a failed block read can no
+   * longer re-trigger anything).
+   */
+  private authorTipMove(sessionId: string, responseId: string): boolean {
     const raw = this.staging.getMap("sessions").get(sessionId);
-    if (typeof raw !== "string") return; // entry gone (or never accepted)
+    if (typeof raw !== "string") return true; // entry gone (or never accepted)
     let entry: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(raw);
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return true;
       entry = parsed as Record<string, unknown>;
     } catch {
-      return;
+      return true;
     }
-    if (entry.tip === responseId) return;
-    // Never move a tip BACKWARD. Within one server process, ids are
-    // ULIDs and the turn slot serializes commits, so a later commit's id
-    // is lexicographically greater. That assumption dies across a
-    // restart with a backward clock: the store mints a fresh generator
-    // per open, so a NEWER response can carry a SMALLER id — and the
-    // mirror case, an OLD response re-read after the restart, carries a
-    // LARGER id. Neither id order is safe alone; the arbiter is commit
-    // time, the block's server-assigned `created` stamp, compared in
-    // BOTH directions (the id only breaks same-stamp ties). A tip
-    // outside ULID shape (a split onto an external/legacy id) accepts
-    // any real response.
-    if (typeof entry.tip === "string" && /^[0-9A-Za-z]{26}$/.test(entry.tip)) {
-      const tipBlock = this.blocks.get(entry.tip);
-      if (tipBlock === undefined) {
-        // No stamp to compare against yet: read the tip block, then
-        // re-run this authoring. The registration is already consumed,
-        // and the retry is self-limiting — the fetch either populates
-        // the cache (comparison runs) or fails (conservative skip: an
-        // unknown tip is never rewound on assumption).
-        void this.fetchBlock(entry.tip).then((b) => {
-          if (b !== null) this.authorTipMove(sessionId, responseId);
-        });
-        return;
-      }
-      const response = this.blocks.get(responseId);
-      if (response === undefined || tipBlock.created > response.created) return;
-      if (tipBlock.created === response.created && responseId <= entry.tip) {
-        // Same-millisecond commits: the id is the only tie-breaker left,
-        // and the id order says older.
-        return;
-      }
-      // created proves the response is the NEWER commit despite the
-      // smaller id (clock moved backward across a restart): allow.
+    if (entry.tip === responseId) return true;
+    const respIdx = this.order.indexOf(responseId);
+    if (respIdx < 0) {
+      // The response's body (an HTTP read) can beat its placement op on
+      // the WS plane; the push always arrives, so deferring terminates.
+      return false;
+    }
+    if (typeof entry.tip === "string" && entry.tip !== "") {
+      const tipIdx = this.order.indexOf(entry.tip);
+      // Both placed: position decides, nothing else is consulted.
+      if (tipIdx >= 0 && respIdx < tipIdx) return true; // older commit: refuse
     }
     // Rewrite from the rendered (staged) text: unknown extra fields ride
     // along verbatim and a concurrent local rename is preserved.
     entry.tip = responseId;
     this.stageOpinion("sessions", sessionId, JSON.stringify(entry));
+    return true;
   }
 
   /** Context preview (design D6): the server's assembler over a tip. */
@@ -562,6 +566,10 @@ export class SyncClient {
       case TAG_UPDATE:
         this.doc.import(body.slice());
         this.refreshOrder();
+        // Placement arrival is a tip-move trigger: a move deferred
+        // because its response had no committed-order position yet is
+        // re-evaluated here the moment the placement push lands.
+        this.checkTipMoves();
         // The relay echo lands through this same path: settle clears the
         // writes the doc now covers, re-forks staging from the doc, and
         // replays un-acked writes onto the fresh fork (D4).

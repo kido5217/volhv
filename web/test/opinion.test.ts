@@ -149,6 +149,20 @@ function harness(blocks: Record<string, Block> = {}): Harness {
 }
 
 const PROJECT_TEXT = '{"name":"proj","path":"/srv/work/proj"}';
+/**
+ * Place blocks on the trunk the way the server's commit does: push ids
+ * onto the `order` movable list IN COMMIT ORDER — a block's position
+ * there is its commit sequence, and it is the tip-move arbiter
+ * (clock-free by construction).
+ */
+function placeBlocks(h: Harness, ...ids: string[]): void {
+  const placer = new LoroDoc();
+  const ml = placer.getMovableList<string>("order");
+  for (const id of ids) ml.push(id);
+  placer.commit();
+  h.deliverPeer(placer.export({ mode: "update" }));
+}
+
 const SESSION_TEXT = '{"project":"P1","title":"chat","tip":null}';
 
 beforeEach(() => {
@@ -427,6 +441,10 @@ describe("tip-move authored on response commit (D5)", () => {
     peer.getMovableList("sessions_order").push("S9");
     peer.commit();
     h.deliverPeer(peer.export({ mode: "update" }));
+    // Only the PROMPT sits on the trunk: each test places the response
+    // at the moment its scenario calls for (placement arrival is itself
+    // a tip-move trigger now, so the fixture must not pre-place it).
+    placeBlocks(h, "P1");
     return h;
   }
 
@@ -435,7 +453,12 @@ describe("tip-move authored on response commit (D5)", () => {
     h.client.trackTipMove("P1", "S9");
     await h.client.fetchBlock("P1"); // a prompt alone moves nothing
     expect(h.client.pendingOpinions()).toEqual([]);
-    await h.client.fetchBlock("R1"); // the response child IS the trigger
+    // The response's COMMIT lands now: placement push on the WS plane,
+    // body read joining the orphan-repair fetch (refreshOrder fetches
+    // newly placed children whose bodies are unknown — the read that
+    // completes a tracked turn).
+    placeBlocks(h, "R1");
+    await h.client.fetchBlock("R1");
     const staged = h.client.pendingOpinions();
     expect(staged.length).toBe(1);
     expect(staged[0].key).toBe("sessions:S9");
@@ -452,6 +475,7 @@ describe("tip-move authored on response commit (D5)", () => {
     // the sync plane before `trackTipMove` runs; registration must
     // self-evaluate — fetchBlockNow will never fire for a cached id.
     const h = await docWithSession();
+    placeBlocks(h, "R1"); // committed and placed before this client registers
     await h.client.fetchBlock("R1");
     h.client.trackTipMove("P1", "S9");
     const staged = h.client.pendingOpinions();
@@ -569,53 +593,103 @@ describe("review round-5 witnesses", () => {
     h.socket.openSocket();
     h.client.stageOpinion("sessions", "S0", sessionText(null), { create: true });
     h.echo();
-    // The LATER turn is authored and lands first: tip -> RESPONSE_LATE.
+    // Trunk placement reflects TRUE commit order (EARLY committed first)
+    // regardless of the arrival scramble the reads perform below.
+    placeBlocks(h, RESPONSE_EARLY, RESPONSE_LATE);
+    // The LATER turn is authored and lands first: tip -> RESPONSE_LATE
+    // (position 1).
     h.client.blocks.set(RESPONSE_LATE, responseBlock(RESPONSE_LATE, "P2", 200));
     h.client.trackTipMove("P2", "S0");
     expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(RESPONSE_LATE));
     h.echo();
-    // A slow read delivers the EARLIER turn's response (smaller id AND
-    // an older `created` — both caches populated, so the comparison
-    // runs on stamps, not on the conservative skip of an unknown tip).
+    // A slow read delivers the EARLIER turn's response: its position (0)
+    // precedes the tip's (1), so the committed-order arbiter refuses —
+    // ids and stamps are never consulted.
     h.client.blocks.set(RESPONSE_EARLY, responseBlock(RESPONSE_EARLY, "P1", 100));
     h.client.trackTipMove("P1", "S0");
     expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(RESPONSE_LATE));
     expect(h.pending()).toEqual([]);
   });
 
-  test("a post-restart clock rewind moves the tip by created, not id order", () => {
-    // The store mints a fresh ULID generator per open: after a restart
-    // with a backward clock the NEWER commit can carry the SMALLER id.
+  test("a post-restart clock rewind moves the tip by committed order, not id or created", () => {
+    // The store mints a fresh ULID generator per open AND stamps
+    // `created` from a wall clock (SystemTime): across a restart with a
+    // backward clock the NEWER commit can carry BOTH the smaller id AND
+    // the smaller stamp — every clock-derived arbiter sorts it the wrong
+    // way. Position in the committed order is document content: it
+    // cannot rewind, and it moves the tip.
     const SMALL_NEWER = "01AAAAAAAAAAAAAAAAAAAAAAAA"; // < RESPONSE_LATE
     const h = harness();
     h.client.start();
     h.socket.openSocket();
     h.client.stageOpinion("sessions", "S0", sessionText(null), { create: true });
     h.echo();
+    placeBlocks(h, RESPONSE_LATE, SMALL_NEWER); // SMALL_NEWER committed LATER
     h.client.blocks.set(RESPONSE_LATE, responseBlock(RESPONSE_LATE, "P2", 100));
-    h.client.trackTipMove("P2", "S0"); // tip -> RESPONSE_LATE (created 100)
-    h.client.blocks.set(SMALL_NEWER, responseBlock(SMALL_NEWER, "P1", 200));
-    h.client.trackTipMove("P1", "S0"); // id smaller, created NEWER -> moves
+    h.client.trackTipMove("P2", "S0"); // tip -> RESPONSE_LATE (position 0)
+    h.client.blocks.set(SMALL_NEWER, responseBlock(SMALL_NEWER, "P1", 50));
+    h.client.trackTipMove("P1", "S0"); // smaller id AND stamp, later position -> moves
     expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(SMALL_NEWER));
   });
 
   test("a re-read old response with a larger id cannot rewind the tip", () => {
-    // Mirror case: the restart minted larger ids; an OLD block re-read
-    // after it carries a LARGER id than the current tip. The created
-    // stamp — checked in both directions — is what refuses it.
+    // Mirror case: the restart minted larger ids AND larger stamps; an
+    // OLD block re-read after them out-sorts the current tip on BOTH
+    // clock-derived orders. Its committed position (0) still precedes
+    // the tip's (1): refused.
     const BIG_OLDER = "01ZZZZZZZZZZZZZZZZZZZZZZZZ"; // > RESPONSE_EARLY
     const h = harness();
     h.client.start();
     h.socket.openSocket();
     h.client.stageOpinion("sessions", "S0", sessionText(null), { create: true });
     h.echo();
+    placeBlocks(h, BIG_OLDER, RESPONSE_EARLY); // BIG_OLDER committed FIRST
     h.client.blocks.set(RESPONSE_EARLY, responseBlock(RESPONSE_EARLY, "P1", 200));
-    h.client.trackTipMove("P1", "S0"); // tip -> RESPONSE_EARLY (created 200)
+    h.client.trackTipMove("P1", "S0"); // tip -> RESPONSE_EARLY (position 1)
     h.echo(); // the VALID move commits
-    h.client.blocks.set(BIG_OLDER, responseBlock(BIG_OLDER, "P2", 100));
-    h.client.trackTipMove("P2", "S0"); // id larger, created OLDER -> refused
+    h.client.blocks.set(BIG_OLDER, responseBlock(BIG_OLDER, "P2", 300));
+    h.client.trackTipMove("P2", "S0"); // larger id AND stamp, earlier position -> refused
     expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(RESPONSE_EARLY));
     expect(h.pending()).toEqual([]);
+  });
+
+  test("a move whose response is not yet placed defers and lands when placement does", () => {
+    // The HTTP body read can beat the WS placement push. The
+    // registration must SURVIVE the undecided evaluation (the response
+    // has no position yet) and fire when the update carrying the push
+    // arrives — not be consumed by the first look.
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S0", sessionText(null), { create: true });
+    h.echo();
+    h.client.blocks.set(RESPONSE_LATE, responseBlock(RESPONSE_LATE, "P2", 7));
+    h.client.trackTipMove("P2", "S0"); // body known, position unknown: defer
+    expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(null));
+    expect(h.pending()).toEqual([]);
+    placeBlocks(h, RESPONSE_LATE); // the placement push lands
+    expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(RESPONSE_LATE));
+    expect(h.pending().length).toBe(1);
+  });
+
+  test("an unplaced tip takes the move with no block fetch at all", () => {
+    // External/split tip (an imported or legacy id the server's trunk
+    // never placed): nothing to move backward to, so any placed
+    // response is legal. The old arbiter FETCHED the tip body here and
+    // re-triggered authoring on every resolve (fetchBlock resolves
+    // `void`, so the null-check was always true); the position arbiter
+    // reads no block content — and the fake fetch, which 404s every
+    // id, is never consulted.
+    const EXTERNAL_TIP = "01EXTERNALTIPAAAAAAAAAAAAA"; // 26 chars
+    const h = harness(); // no blocks served: any /blocks/:id read 404s
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S0", sessionText(EXTERNAL_TIP), { create: true });
+    h.echo();
+    placeBlocks(h, RESPONSE_EARLY);
+    h.client.blocks.set(RESPONSE_EARLY, responseBlock(RESPONSE_EARLY, "P1", 0));
+    h.client.trackTipMove("P1", "S0");
+    expect(h.client.renderView().getMap("sessions").get("S0")).toBe(sessionText(RESPONSE_EARLY));
   });
 
   test("retryOpinions on an empty restage cannot ack with a zero watermark", () => {

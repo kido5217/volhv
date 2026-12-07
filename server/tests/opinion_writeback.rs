@@ -283,15 +283,16 @@ async fn same_name_wrong_kind_twin_severs() {
 }
 
 /// Round-2 attack on the container gate: a peer op targets an off-lane
-/// root whose change the container-DIFF channel may suppress — Loro's
-/// diff is delta-composed, and a set+delete of the same key inside one
-/// imported batch can fold to nothing. If the gate listened to the diff
-/// channel alone, the frame would sail through: no diff, no touch
-/// recorded, the off-lane op persisting into the append-only log (and
-/// the lane half relaying as if the frame were pure). The gate instead
-/// diffs the ROOT DEEP VALUE before/after the speculative import — the
-/// net-zero pair still materializes the `viewport` root, and a root
-/// outside the four lane names is a container violation: SEVER.
+/// root while leaving the root's final VALUE unchanged — a set+delete
+/// of the same key. A gate comparing root values alone would sail
+/// through: the root ends exactly as it began. The gate also enumerates
+/// the root INVENTORY before/after the speculative import: the net-zero
+/// pair materializes the `viewport` root — an inventory change no value
+/// comparison sees — and a root outside the four lane names is a
+/// container violation: SEVER. (Observed, and relied on by the sibling
+/// test below: the map INSERTION event fires even when a later op in
+/// the same batch deletes the key — deletions are the suppressed
+/// diffs — so the touch channel reports `viewport` here too.)
 #[tokio::test]
 async fn net_zero_off_lane_ops_still_sever() {
     let dir = TempDir::new().unwrap();
@@ -305,24 +306,29 @@ async fn net_zero_off_lane_ops_still_sever() {
                 session_body("Smuggle").as_str(),
             )
             .unwrap();
-        // Delta-suppressible off-lane change: set then delete the same
-        // key, so the root's VALUE ends unchanged while its ops are real
-        // and imported — the composed diff for the value is empty. The
-        // root materialization is what the deep-value inventory sees.
+        // Off-lane change whose VALUE nets to zero: set then delete the
+        // same key. The root's final value is exactly its starting
+        // value — what the inventory additionally sees is that the root
+        // now EXISTS at all (its materialization rode the import).
         let vp = doc.get_map("viewport");
         vp.insert("cursor", 1).unwrap();
         vp.delete("cursor").unwrap();
-        // Proof the off-lane ops are IN this exported frame: the root
-        // stays materialized in the source replica after the net-zero
-        // pair, so its creation op is among the exported changes — and
-        // the gate's reason naming `viewport` is the mirror witness that
-        // the speculative fork IMPORTED it (an unimported root cannot
-        // materialize there).
-        assert!(
-            doc.try_get_map("viewport").is_some(),
-            "net-zero pair must leave the viewport root materialized"
-        );
     });
+    // Byte-level proof the off-lane ops are IN the exported frame —
+    // import-only, no accessor: `try_get_map` on a doc can materialize
+    // an absent root, so it proves nothing about the bytes. A PRISTINE
+    // doc importing the frame registers `viewport` from ops alone; a
+    // root with no ops in the frame cannot appear in its deep value.
+    let probe = LoroDoc::new();
+    probe.import(&frame).unwrap();
+    let probe_roots: Vec<String> = match probe.get_deep_value() {
+        LoroValue::Map(m) => m.unwrap().into_keys().collect(),
+        _ => Vec::new(),
+    };
+    assert!(
+        probe_roots.iter().any(|r| r == "viewport"),
+        "the frame bytes must carry the viewport ops: {probe_roots:?}"
+    );
     let v = svc.apply_opinion_frame(&frame).await;
     assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
     assert!(reason(&v).contains("viewport"), "{}", reason(&v));
@@ -331,6 +337,94 @@ async fn net_zero_off_lane_ops_still_sever() {
     assert_eq!(update_rows(&store).await, 0);
     assert!(drain_updates(&mut rx).is_empty());
     assert!(deep_entry(&svc.doc(), "sessions", "01SESSIONSMUGGLEAAAAAAAAA").is_none());
+}
+
+/// Round-3 follow-up on the same finding: the SERVER itself creates
+/// off-lane roots — `place_block` pushes every block id onto `order`
+/// and, for parented blocks, inserts the parent edge into `parents`
+/// (app.rs) — so an off-lane root CAN pre-exist, and a net-zero change
+/// to it adds nothing to the materialization inventory the test above
+/// leans on. The pre-existing-root case must be exercised separately,
+/// and this test does exactly that: a mixed frame (legal session entry +
+/// net-zero pair on the EXISTING `parents` root) SEVERS — the observer
+/// reports `parents` — with nothing persisted and nothing relayed.
+///
+/// Why the channels together are complete, per op class (the pinned
+/// facade suppresses exactly one container event: DELETION — while any
+/// net-zero batch necessarily carries at least one insertion/update op
+/// whose event is NOT suppressed, which is what fires the touch here):
+/// * insert or update op on a root → the root diff event reports the
+///   identity → off-lane sever (this test: the folded pair still
+///   touches, even though the root's final value is unchanged);
+/// * deletion-only batch → the value provably moves → the deep-value
+///   delta reports the name (see `removing_a_live_entry...` and the
+///   mixed-frame whole-doc byte-stability witness);
+/// * materialized-but-valueless root ops → inventory delta (the
+///   `viewport` case above);
+/// * equal-value re-set → Loro records NO op (true no-op), so there is
+///   nothing in the bytes to observe — the inert-resend path.
+#[tokio::test]
+async fn net_zero_on_existing_offlane_root_severs() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    // Seed the server's own placement roots exactly as place_block
+    // writes them for committed blocks: trunk push + parent edge.
+    {
+        let doc = svc.doc();
+        doc.get_movable_list("order")
+            .push("block-seed-000000000000aa")
+            .unwrap();
+        doc.get_map("parents")
+            .insert("block-seed-000000000000aa", "root-seed-000000000000a")
+            .unwrap();
+    }
+    let parents_before = deep_root(&svc.doc(), "parents");
+    let order_before = deep_root(&svc.doc(), "order");
+    let rep = Rep::new();
+    let frame = rep.stage(|doc| {
+        doc.get_map("sessions")
+            .insert("01SESSIONEXISTINGAAAAAAAA", session_body("Exists").as_str())
+            .unwrap();
+        // Net-zero pair on the PRE-EXISTING off-lane root: no diff, no
+        // value delta, no inventory change — the gate's channels agree
+        // the root did not change, because its final value did not.
+        let pa = doc.get_map("parents");
+        pa.insert("smuggled", "value").unwrap();
+        pa.delete("smuggled").unwrap();
+    });
+    // Byte proof the pair really rides the frame (same import-only
+    // witness as the new-root case; the seed rows are absent here, so
+    // the pristine import shows the net-zero effect on the map value).
+    let probe = LoroDoc::new();
+    probe.import(&frame).unwrap();
+    let parents_val = match probe.get_deep_value() {
+        LoroValue::Map(m) => m
+            .unwrap()
+            .into_iter()
+            .find(|(k, _)| k == "parents")
+            .map(|(_, v)| v),
+        _ => None,
+    };
+    let folded = match &parents_val {
+        Some(LoroValue::Map(m)) => m.clone().unwrap().into_iter().all(|(k, _)| k != "smuggled"),
+        _ => false,
+    };
+    assert!(
+        folded,
+        "frame must carry both net-zero ops on parents (root present, key folded): {parents_val:?}",
+    );
+    let v = svc.apply_opinion_frame(&frame).await;
+    assert!(matches!(v, OpinionVerdict::Sever(_)), "got {v:?}");
+    assert!(reason(&v).contains("parents"), "{}", reason(&v));
+    // Whole-frame sever (D2): nothing persisted, nothing relayed, and
+    // the placement roots stay byte-equal to the seed — the smuggled
+    // key exists nowhere, the lane half landed nowhere.
+    assert_eq!(deep_root(&svc.doc(), "parents"), parents_before);
+    assert_eq!(deep_root(&svc.doc(), "order"), order_before);
+    assert_eq!(update_rows(&store).await, 0);
+    assert!(drain_updates(&mut rx).is_empty(), "nothing relayed");
+    assert!(deep_entry(&svc.doc(), "sessions", "01SESSIONEXISTINGAAAAAAAA").is_none());
 }
 
 /// Entries die only by tombstone (D5): a frame that REMOVES a live map
