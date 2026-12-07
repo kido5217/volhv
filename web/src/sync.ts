@@ -61,6 +61,40 @@ export interface PendingOpinion {
    */
   stagedPeer?: PeerID;
   stagedThrough?: number;
+  /**
+   * The staging-peer counter right BEFORE this row's own ops were last
+   * applied. `stagedThrough > stagedFrom` proves the row CONTRIBUTED an
+   * op to the fork — the stamp pass only acks contributions, so a
+   * no-op restage that merely inherits an earlier row's counter is
+   * never cleared by that row's echo.
+   */
+  stagedFrom?: number;
+  /**
+   * The ORDER PUSH op's position (fork peer + counter; the push is the
+   * row's last applied op where it was authored). The stamp pass
+   * attaches it to a frame only when THAT frame really carries the push
+   * (same fork, counter inside the span); from then on it is the push's
+   * OWN in-flight evidence — preserved across entry-only send
+   * replacements and text rewrites — until the doc covers it. While
+   * uncovered and decidable-incoming, the push stays gated: it can
+   * still land.
+   */
+  pushOp?: { peer: PeerID; through: number };
+  pushThrough?: { peer: PeerID; through: number; gen: number };
+  /**
+   * The row's latest un-acked send ATTEMPT on a staging fork. A frame
+   * exported from a fork carries EVERY op the fork holds above the
+   * doc's floor — attribution decides who gets ACKED, but every send
+   * while this row was un-acked delivered (or attempted) its bytes too.
+   * A content-only settle must wait for this span to be covered: the
+   * doc may match the row while the SERVER still does not (the server
+   * holds a superseded value whose bytes echoed instead).
+   */
+  activeAttempt?: { peer: PeerID; through: number; gen: number };
+  /** Fork-local counter of `activeAttempt`'s last span end. */
+  attemptCounter?: number;
+  /** The staging fork `stagedPeer`/`stagedFrom`/`stagedThrough` refer to. */
+  stagedFork?: unknown;
 }
 
 /** Shape of GET /debug/context?parent=<id> (design D6). */
@@ -179,7 +213,10 @@ export class SyncClient {
    * was carried from (A synced → B sent, socket dies → rewrite back to
    * A: A equals the doc, but the server may hold B).
    */
-  private ghosts = new Map<string, Array<{ peer: PeerID; through: number; gen: number }>>();
+  private ghosts = new Map<
+    string,
+    Array<{ peer: PeerID; through: number; gen: number; text: string; orderInsert: boolean }>
+  >();
   /**
    * Connection generation, bumped on every `start()`. Send marks stamp
    * it; ghosts older than the live generation are decided (see
@@ -244,7 +281,16 @@ export class SyncClient {
       // this rewrite settles against the doc. Carry them as a ghost until
       // the doc proves coverage.
       const g = this.ghosts.get(key) ?? [];
-      this.ghosts.set(key, g.concat(prev.sent));
+      // Ghosts carry the SUPERSEDED obligation, not just the mark: an
+      // echo that lands the rewriting row's own text/order makes the
+      // ghost moot regardless of its watermark (LWW — the ghost's ops
+      // are causally earlier than the rewrite that replaced them).
+      this.ghosts.set(
+        key,
+        g.concat(
+          prev.sent.map((r) => ({ ...r, text: prev.text, orderInsert: prev.orderInsert })),
+        ),
+      );
     }
     const write: PendingOpinion = {
       key,
@@ -310,10 +356,16 @@ export class SyncClient {
   }
 
   private applyStaged(write: PendingOpinion): void {
+    // Floor BEFORE any mutation of this call: the contribution proof
+    // compares the fork's own-peer counter around THIS row's ops.
+    const peer0 = this.staging.peerIdStr;
+    const floor =
+      this.staging.frontiersToVV(this.staging.frontiers()).get(peer0) ?? 0;
     // A set of the value the fork already holds records no op (Loro
     // no-ops equal sets), so re-staging after a re-fork stays byte-cheap
     // for entries whose text did not change.
     this.staging.getMap(write.kind).set(write.id, write.text);
+    let pushed = false;
     if (write.orderInsert && !this.sendInFlight(write)) {
       // A create's order push is SKIPPED while its first send is still
       // decidable-incoming: a re-fork replay (triggered by an unrelated
@@ -325,27 +377,32 @@ export class SyncClient {
       const list = this.staging.getMovableList<string>(
         write.kind === "projects" ? "projects_order" : "sessions_order",
       );
-      if (!list.toArray().map(String).includes(write.id)) list.push(write.id);
+      pushed = !list.toArray().map(String).includes(write.id);
+      if (pushed) list.push(write.id);
     }
     // Remember WHERE this row sits on the current fork: the counter
-    // right after its own ops. sendStaged uses it to stamp ONLY rows the
-    // exported frame actually carries.
-    const peer = this.staging.peerIdStr;
+    // right after its own ops, over the floor captured above.
+    // sendStaged stamps ONLY rows the exported frame actually carries.
+    const peer = peer0;
+    write.stagedFork = this.staging;
     write.stagedPeer = peer;
-    write.stagedThrough =
-      this.staging.frontiersToVV(this.staging.frontiers()).get(peer) ?? 0;
+    write.stagedFrom = floor;
+    const after = this.staging.frontiersToVV(this.staging.frontiers());
+    write.stagedThrough = after.get(peer) ?? 0;
+    if (pushed) write.pushOp = { peer, through: write.stagedThrough };
   }
 
   /** Could one of this row's sends still echo? Current generation, or a
    * previous one whose catch-up has not imported yet. */
   private sendInFlight(write: PendingOpinion): boolean {
-    if (write.sent.length === 0) return false;
     const vv = this.doc.frontiersToVV(this.doc.frontiers());
-    return write.sent.some(
-      (s) =>
-        (vv.get(s.peer) ?? 0) < s.through &&
-        (s.gen === this.connGen || this.catchupPending),
-    );
+    const live = (s: { peer: PeerID; through: number; gen: number }) =>
+      (vv.get(s.peer) ?? 0) < s.through && (s.gen === this.connGen || this.catchupPending);
+    // The order push carries its OWN in-flight evidence: it survives
+    // entry-only send replacements and text rewrites, so a create whose
+    // placement frame can still land is never re-pushed even while the
+    // row's entry records have moved on (ghosted or restamped).
+    return (write.pushThrough !== undefined && live(write.pushThrough)) || write.sent.some(live);
   }
 
   private restageAll(): void {
@@ -386,8 +443,73 @@ export class SyncClient {
     const docPeerFloor = from.get(peer) ?? 0;
     for (const write of this.pending.values()) {
       const t = write.stagedThrough ?? 0;
-      if (write.stagedPeer === peer && t > docPeerFloor && t <= through) {
+      // CONTRIBUTION proof: the row's counter must advance across its
+      // own ops AND sit inside the frame's span. A no-op restage
+      // inherits the fork's counter unchanged (`t === stagedFrom`) —
+      // stamping it would ack the row off another row's echo, the
+      // exact hole when a ghost-gated row restages after an unrelated
+      // row's op. (Ghost marks inside the span are NOT a guard: a
+      // same-fork export physically carries those bytes — covering
+      // them by this frame is honest delivery, not inheritance.)
+      if (write.stagedPeer !== peer || t <= docPeerFloor || t > through) continue;
+      // Same-fork test is BY FORK IDENTITY: re-forks assign fresh
+      // random peers, so peer equality alone cannot prove the row's
+      // staged counters refer to THIS frame's fork.
+      const sameFork = write.stagedFork === this.staging;
+      const inherited =
+        write.attemptCounter !== undefined &&
+        write.stagedFork !== this.staging &&
+        write.activeAttempt !== undefined &&
+        !this.markDecided(write.activeAttempt, this.doc.frontiersToVV(this.doc.frontiers()));
+      if (t > (write.stagedFrom ?? 0) && (t > (write.attemptCounter ?? 0) || inherited)) {
+        // The row contributed an op to this frame: stamp its own
+        // evidence. After a re-fork, an uncovered attempt MIGRATES with
+        // the restaged ops — the fresh ops ARE the owed bytes again.
         write.sent = [{ peer, through: t, gen: this.connGen }];
+        write.attemptCounter = sameFork ? Math.max(t, write.attemptCounter ?? 0) : t;
+        write.activeAttempt = { peer, through: t, gen: this.connGen };
+      } else if (
+        sameFork &&
+        write.attemptCounter !== undefined &&
+        write.activeAttempt !== undefined &&
+        write.activeAttempt.gen === this.connGen &&
+        !this.docCovered(write.activeAttempt)
+      ) {
+        // Attempt-span bookkeeping (same fork only): a later export
+        // from THIS fork is a strict superset — it carries the owed
+        // bytes again — so while uncovered, the attempt advances with
+        // the frame.
+        write.attemptCounter = through;
+        write.activeAttempt = { peer, through, gen: this.connGen };
+      }
+      // Attempt-span bookkeeping (attribution-independent): while the
+      // row's last attempt is uncovered ON THE SAME FORK, this send's
+      // span is a strict superset of it — every later same-fork export
+      // carries the row's bytes too, so the attempt advances with the
+      // frame. A covered or foreign-fork attempt is not extended: an
+      // inherited no-op restage after the coverage must not resurrect
+      // a delivered obligation onto an unrelated frame.
+      if (write.activeAttempt?.peer === peer && !this.docCovered(write.activeAttempt)) {
+        write.activeAttempt = { peer, through, gen: this.connGen };
+      }
+      // The push's own watermark attaches only when THIS fork's push op
+      // rides this frame (same fork peer, counter inside the span). An
+      // old fork's push position never rides a new frame by number —
+      // it keeps its own evidence until covered or proven dead.
+      const po = write.pushOp;
+      if (
+        po !== undefined &&
+        po.peer === peer &&
+        po.through > docPeerFloor &&
+        po.through <= through
+      ) {
+        const keepOld =
+          write.pushThrough !== undefined &&
+          (write.pushThrough.gen === this.connGen || this.catchupPending);
+        const fresh =
+          write.pushThrough?.peer === peer && write.pushThrough.through === po.through;
+        if (fresh || !keepOld)
+          write.pushThrough = { peer, through: po.through, gen: this.connGen };
       }
     }
     const frame = new Uint8Array(1 + update.length);
@@ -412,10 +534,23 @@ export class SyncClient {
       // frame would silently drop the placement obligation. The row
       // stays pending; the next restage (no send in flight) re-issues
       // the push as a real op and the correction acks normally.
+      const attemptDead =
+        write.activeAttempt !== undefined &&
+        write.activeAttempt.gen === this.connGen &&
+        !this.catchupPending &&
+        this.doc.getMap(write.kind).get(write.id) === write.text &&
+        !this.sendInFlight(write);
       if (
-        write.sent.some((s) => (vv.get(s.peer) ?? 0) >= s.through) &&
+        write.activeAttempt !== undefined &&
+        (this.markDecided(write.activeAttempt, vv) || attemptDead) &&
         this.orderPlacedInDoc(write)
       ) {
+        // The row's last send attempt is DECIDED — its span (which
+        // carried the row's owed bytes) either reached the doc or died
+        // with a socket whose replacement already caught up. A
+        // text-only row's attempt span physically cannot carry an
+        // order push (no such op was authored), so the placement
+        // obligation only gates rows that ever authored one.
         this.pending.delete(key);
         this.ghosts.delete(key);
       }
@@ -432,6 +567,7 @@ export class SyncClient {
       // generation that can never echo).
       else if (
         this.ghostsSettled(key, (s) => (vv.get(s.peer) ?? 0) >= s.through) &&
+        (write.activeAttempt === undefined || this.markDecided(write.activeAttempt, vv)) &&
         this.syncedInDoc(write)
       )
         this.pending.delete(key);
@@ -482,11 +618,41 @@ export class SyncClient {
   ): boolean {
     const g = this.ghosts.get(key);
     if (g === undefined || g.length === 0) return true;
+    // A ghost is inert only when its BYTES are decided: COVERED by the
+    // doc (its frame echoed), or a DEAD GENERATION past this
+    // generation's catch-up (the join snapshot delivered everything
+    // the server accepted; an uncovered old mark died with the
+    // socket). No content-based proof: concluding "synced" from a
+    // frame the server has not acked risks leaving the SERVER on a
+    // superseded value — delivery evidence the server actually saw is
+    // the only thing the client may trust.
     if (g.every((s) => covered(s) || (s.gen < this.connGen && !this.catchupPending))) {
       this.ghosts.delete(key);
       return true;
     }
     return false;
+  }
+
+  private docCovered(s: { peer: PeerID; through: number }): boolean {
+    const vv = this.doc.frontiersToVV(this.doc.frontiers());
+    return (vv.get(s.peer) ?? 0) >= s.through;
+  }
+
+  /**
+   * Is a send mark no longer owed? COVERED (the server took those bytes
+   * and the echo reached the doc) or a DEAD GENERATION past this
+   * generation's catch-up — the join snapshot delivers everything the
+   * server ever accepted, so an uncovered mark from a dead connection
+   * means those bytes died with its socket and can never echo.
+   */
+  private markDecided(
+    s: { peer: PeerID; through: number; gen: number },
+    vv: { get(peer: PeerID): number | undefined },
+  ): boolean {
+    return (
+      (vv.get(s.peer) ?? 0) >= s.through ||
+      (s.gen < this.connGen && !this.catchupPending)
+    );
   }
 
   /** For a create row: does the SYNCING DOC's order list place the id? */
@@ -686,13 +852,16 @@ export class SyncClient {
 
   private onFrame(data: ArrayBuffer): void {
     const { tag, body } = decodeFrame(data);
-    // The first frame of this generation means the server's join
-    // response has begun: everything it ever accepted is now arriving
-    // (or arrived) — previous generations' watermarks become decided.
-    this.catchupPending = false;
     switch (tag) {
       case TAG_UPDATE:
         this.doc.import(body.slice());
+        // The catch-up UPDATE import — not merely the first frame of
+        // the generation — is what decides previous generations'
+        // watermarks: the server may lead the join with an EPHEMERAL
+        // snapshot (sync.rs sends it first), and a watermark is only
+        // proven undeliverable once the doc holds everything the
+        // server ever accepted.
+        this.catchupPending = false;
         this.refreshOrder();
         // Rebase BEFORE deciding tip moves: a catch-up frame can place
         // the response AND carry a newer session tip in one import, and

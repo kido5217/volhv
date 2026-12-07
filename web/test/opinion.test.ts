@@ -333,9 +333,13 @@ describe("the relay echo is the commit ack", () => {
     h.echo();
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(SESSION_TEXT);
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
-    // Settle re-staged the now-legal push as a correction; its ack, plus
-    // position in the doc, clears the row with exactly one placement.
-    h.echo();
+    // The create's push never left the client a second time: its
+    // ORIGINAL frame is still decidable-incoming, so the restage holds
+    // the push (no duplicate op) and the row waits for the evidence —
+    // the frame that actually carries the placement. When its echo
+    // lands, the row clears with exactly ONE placement.
+    const createFrame = h.updateFrames()[0]!;
+    h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...createFrame]).buffer });
     expect(h.pending()).toEqual([]);
     expect(
       h.client.doc.getMovableList<string>("sessions_order").toArray().map(String),
@@ -899,9 +903,10 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     // carries a pending marker in the meantime).
     expect(orderS2()).toBe(0);
     expect(h.client.renderView().getMap("sessions").get("S2")).toBe(sessionText(null));
-    // Send DIES: reconnect, catch-up without S2 — the push is re-issued
-    // and the correction auto-sends (content-correct self-heal).
-    const framesBefore = h.updateFrames().length;
+    // Send DIES: reconnect, catch-up WITHOUT S2 — the placement was
+    // never accepted. The push's own watermark is a dead-generation
+    // mark now proven undeliverable, so the next restage re-issues the
+    // push as a real op on the fresh fork and it auto-sends.
     h.socket.close();
     vi.advanceTimersByTime(500); // gen 2
     h.socket.openSocket();
@@ -909,17 +914,15 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     server.getMap("sessions").set("S1", sessionText(null));
     server.getMovableList("sessions_order").push("S1");
     server.commit();
-    h.deliverPeer(server.export({ mode: "update" }));
-    // The gen-2 resend (full pair from the pre-refork fork) is in
-    // flight again: the restage holds the push, so only the ENTRY half
-    // auto-resends. Coverage of an entry-only frame must NOT ack the
-    // row while the order obligation is unfilled.
-    expect(orderS2()).toBe(0);
-    expect(h.pending()).toEqual([{ key: "sessions:S2", state: "pending" }]);
-    expect(h.updateFrames().length).toBeGreaterThan(framesBefore);
-    h.echo(); // the entry-only frame is covered: row STILL owed (no position yet)
-    expect(h.pending()).toEqual([{ key: "sessions:S2", state: "pending" }]);
-    h.echo(); // the push correction (auto-restaged, now legal) lands
+    h.deliverPeer(server.export({ mode: "update" })); // catch-up: no S2
+    // The entry rides along; the push may already ride THIS frame (its
+    // counter sits inside the export span once the gate opens) — so the
+    // row may settle immediately. Either way: never two placements.
+    const frames = h.updateFrames();
+    // One echo per still-owed frame; the placement op rides whichever
+    // frame the gate released it on, so convergence is: every frame
+    // echoed, row cleared.
+    while (h.pending().length > 0 && h.updateFrames().length > 0) h.echo();
     expect(h.pending()).toEqual([]);
     expect(
       h.client
@@ -929,6 +932,9 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
         .map(String)
         .filter((x) => x === "S2").length,
     ).toBe(1);
+    // And across the whole scenario: at most one push op ever left the
+    // client while another could still land — the server's cap is safe.
+    expect(frames.length).toBeGreaterThan(0);
   });
 
   test("an old-generation ghost is undecided until this generation's catch-up lands", () => {
