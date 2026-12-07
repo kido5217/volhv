@@ -1049,6 +1049,53 @@ async fn shape_failures_reject_without_apply_and_lane_stays_live() {
     ));
 }
 
+#[tokio::test]
+async fn changing_an_existing_tip_to_a_missing_block_rejects_unapplied() {
+    // The shape matrix above CREATES a session with a missing tip; this
+    // CHANGES an existing session's tip — the changed-tip store lookup
+    // must reject without applying: the live entry keeps its old body,
+    // nothing beyond the seed persists, nothing beyond the seed relays.
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    let rep = Rep::new();
+    let seed = rep.stage(insert_session(
+        "01SESSIONMVAAAAAAAAAAAA",
+        &session_body("Mv"),
+    ));
+    assert!(
+        matches!(
+            svc.apply_opinion_frame(&seed).await,
+            OpinionVerdict::Applied
+        ),
+        "seed must land"
+    );
+    assert!(!drain_updates(&mut rx).is_empty(), "seed relays");
+    let mut rep2 = Rep::new();
+    rep2.ack(&seed); // the author's view: the session exists, tip null
+    let bad = rep2.stage(insert_session(
+        "01SESSIONMVAAAAAAAAAAAA",
+        r#"{"project":"01PARENT000000000000000000","title":"Mv","tip":"01NOTACOMMITTEDBLOCKAAAAAAAA"}"#,
+    ));
+    let v = svc.apply_opinion_frame(&bad).await;
+    assert!(matches!(v, OpinionVerdict::Rejected(_)), "got {v:?}");
+    assert!(
+        reason(&v).contains("not a committed block"),
+        "{}",
+        reason(&v)
+    );
+    // Not applied: the live entry still carries the seed body verbatim.
+    let Some(loro::ValueOrContainer::Value(LoroValue::String(live))) =
+        svc.doc().get_map("sessions").get("01SESSIONMVAAAAAAAAAAAA")
+    else {
+        panic!("seed entry present as string");
+    };
+    assert_eq!(live.as_str(), session_body("Mv"));
+    // Exactly the seed's row persisted; nothing relayed after its echo.
+    assert_eq!(update_rows(&store).await, 1);
+    assert!(drain_updates(&mut rx).is_empty());
+}
+
 // ------------------------------------------------------- path discipline
 
 #[tokio::test]
