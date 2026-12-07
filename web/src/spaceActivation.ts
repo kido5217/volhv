@@ -11,19 +11,26 @@
  * (activation on keyup, Enter untouched); only a mid-press replacement
  * changes outcome, and it changes to "activation lands".
  *
- * Abandonment is the hard half, because a repaint moves focus too:
- * - `focusout` ARMS a cancel rather than cancelling — `replaceChildren`
- *   detaches the focused node (focusout) BEFORE `renderTree` restores
- *   focus (focusin). An already-restored focus (identity re-checked at
- *   focusout time) skips the arming, so the guard holds on engines that
- *   order the two events the other way.
- * - `focusin` DISARMS only when the same identity regains focus: focus
- *   returning to a DIFFERENT control abandons the press.
- * - Any `pointerdown` abandons outright: a press interrupted by the
- *   mouse must never fire on release (the click itself already acted),
- *   covering "leave the tree, click back onto the same button, release".
- * - keyup still requires the identity to hold focus (final guard) and any
- *   non-Space keydown on the tree abandons (Tab et al.).
+ * Abandonment is the hard half, because a repaint moves focus too. The
+ * discriminator between a repaint and a programmatic focus excursion is
+ * the NODE OBJECT: `renderTree` never reuses nodes — focus returning to a
+ * DIFFERENT element carrying the SAME identity can only be the repaint's
+ * restored replacement; the same node object regaining focus means code
+ * (or the user) left and came back, which abandons the press.
+ * - `focusout` ARMS a cancel; `replaceChildren` detaches the focused node
+ *   (focusout) BEFORE `renderTree` restores focus (focusin). An
+ *   already-restored focus (identity re-checked at focusout time) skips
+ *   arming, so the guard holds on engines that order the two events back
+ *   to front.
+ * - `focusin` DISARMS only for a different node with the same identity
+ *   (the replacement, adopted as the new pressed node); the same object
+ *   or any other control abandons.
+ * - Any window `pointerdown` abandons: a release after a mouse round-trip
+ *   must not double-fire behind the click that already acted.
+ * - Any window `keydown` outside the tree abandons: focus parked on an
+ *   input while Space is held means the user is typing elsewhere, and the
+ *   tree's container listener cannot see those keys.
+ * - keyup still requires the identity to hold focus (final guard).
  */
 
 type ClickTarget = { click(): void };
@@ -33,10 +40,11 @@ type HostEventKind = "keydown" | "keyup" | "focusout" | "focusin";
 type PressHost = {
   addEventListener(type: HostEventKind, cb: (ev: unknown) => void): void;
   querySelector(sel: string): ClickTarget | null;
+  contains(node: unknown): boolean;
 };
 
-type PointerAbortSource = {
-  addEventListener(type: "pointerdown", cb: () => void): void;
+type AbortSource = {
+  addEventListener(type: "pointerdown" | "keydown", cb: (ev: unknown) => void): void;
 };
 
 type KeyEventLike = {
@@ -48,9 +56,14 @@ type KeyEventLike = {
 /** The focused element, for the repaint-ordering and keyup focus checks. */
 type FocusedReader = () => unknown;
 
-/** The BUTTON carrying the element's `data-focus-key` identity, or null
- * when it is not one of our row controls. */
-function identityOf(target: unknown): string | null {
+interface Control {
+  key: string;
+  el: unknown;
+}
+
+/** The BUTTON carrying a `data-focus-key` identity for this element (or
+ * its nearest such ancestor), or null when it is not one of our controls. */
+function controlOf(target: unknown): Control | null {
   if (typeof target !== "object" || target === null) return null;
   const el = target as { closest?(sel: string): unknown };
   if (typeof el.closest !== "function") return null;
@@ -58,28 +71,31 @@ function identityOf(target: unknown): string | null {
     | { dataset?: Record<string, string | undefined>; tagName?: string }
     | null;
   if (!control || control.tagName !== "BUTTON") return null;
-  return control.dataset?.focusKey ?? null;
+  const key = control.dataset?.focusKey;
+  return key === undefined ? null : { key, el: control };
 }
 
 /**
  * Wire Space-press re-pairing on a container hosting rebuilt rows. The
  * container marks focusable controls with `data-focus-key` identities
  * stable across repaints (see `wireRow`); `focused` reports the document's
- * currently focused element; `pointerAbort` (window) cancels presses
- * interrupted by any pointer interaction.
+ * currently focused element; `aborts` (the window) delivers pointer and
+ * key events from anywhere in the page.
  */
 export function wireSpaceActivation(
   host: PressHost,
   focused: FocusedReader,
-  pointerAbort: PointerAbortSource,
+  aborts: AbortSource,
 ): void {
   let pressedKey: string | null = null;
-  // Focus left and has not come back to the same identity: abandoned,
-  // unless the exit was the repaint's own detach-restore.
+  let pressedNode: unknown = null;
+  // Focus left and has not come back on a replacement of the same
+  // identity: abandoned, unless the exit was the repaint's detach-restore.
   let cancelArmed = false;
 
   const abandon = () => {
     pressedKey = null;
+    pressedNode = null;
     cancelArmed = false;
   };
 
@@ -90,34 +106,49 @@ export function wireSpaceActivation(
       abandon();
       return;
     }
-    const key = identityOf(ev.target);
-    if (key === null) return;
+    const control = controlOf(ev.target);
+    if (control === null) return;
     // Stop the browser's own keyup activation on the (possibly stale)
     // keydown node; we deliver the click ourselves on keyup.
     ev.preventDefault();
+    pressedKey = control.key;
+    pressedNode = control.el;
     cancelArmed = false;
-    pressedKey = key;
   });
 
   host.addEventListener("focusout", () => {
     if (pressedKey === null) return;
-    // Repaint ordering guard: if focus already sits on the same identity
-    // (a focusin beat this focusout), the excursion is over — no arm.
-    if (focused() !== null && identityOf(focused()) === pressedKey) return;
+    // Repaint ordering guard: if focus already sits on the pressed
+    // identity (a focusin beat this focusout), the excursion is over —
+    // no arm; the focusin already judged or adopted the node.
+    const f = focused();
+    if (f !== null && controlOf(f)?.key === pressedKey) return;
     cancelArmed = true;
   });
 
   host.addEventListener("focusin", (raw) => {
     if (pressedKey === null) return;
-    const key = identityOf((raw as { target: unknown }).target);
-    if (key === pressedKey && cancelArmed) {
-      cancelArmed = false; // the repaint's restored node: press survives
+    const control = controlOf((raw as { target: unknown }).target);
+    if (control !== null && control.key === pressedKey && control.el !== pressedNode) {
+      // A DIFFERENT node with the same identity: only renderTree's
+      // replacement can present that. The press survives; the
+      // replacement becomes the pressed node.
+      cancelArmed = false;
+      pressedNode = control.el;
       return;
     }
-    if (key !== pressedKey) abandon(); // focus landed on a different control
+    // Same object back (a focus round-trip with no rebuild), a different
+    // control, or a non-control: abandoned.
+    abandon();
   });
 
-  pointerAbort.addEventListener("pointerdown", () => abandon());
+  aborts.addEventListener("pointerdown", () => abandon());
+
+  aborts.addEventListener("keydown", (raw) => {
+    if (pressedKey === null) return;
+    const target = (raw as { target: unknown }).target;
+    if (!host.contains(target)) abandon(); // typing outside the tree
+  });
 
   host.addEventListener("keyup", (raw) => {
     const ev = raw as KeyEventLike;
@@ -128,8 +159,7 @@ export function wireSpaceActivation(
     if (key === null || armed) return;
     // The node currently holding this identity — the rebuild's replacement
     // if there was one, the original otherwise. It activates only while it
-    // still holds focus: an identity that lost focus without arming (or
-    // never regained it) must not fire.
+    // still holds focus.
     const next = host.querySelector(`[data-focus-key="${cssEscape(key)}"]`);
     if (next !== null && focused() === next) next.click();
   });
