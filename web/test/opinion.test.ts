@@ -949,16 +949,22 @@ describe("review round-5 witnesses", () => {
     expect(h.server.getMap("sessions").get("S1")).toBe(sessionText("C"));
   });
 
-  test("a correction accepted un-echoed across a re-fork cannot strand a distinct offline write", () => {
-    // Round-13 (thread 4828303583, reworked after the round-12 verdict:
-    // the earlier fixture shared one value across every leg, so an
-    // early close still passed the final assertions). Same demanded
-    // sequence — B accepted un-echoed, a re-fork, an accepted un-echoed
-    // correction — but the offline write now carries content the
-    // SERVER NEVER HELD: an early close strands it, and the fleet ends
-    // on the correction instead of the write. The row is asserted
-    // pending immediately after staging AND after catch-up moved the
-    // doc, so no leg can clear it silently.
+  test("accepted un-echoed correction across a re-fork: matching rewrite holds, later write converges", () => {
+    // Round-14 (thread 4828303583 second verdict): the demanded
+    // sequence end to end — B accepted un-echoed, a re-fork, a
+    // correction accepted un-echoed, then an OFFLINE rewrite back to
+    // B, the user's latest visible text. The rewrite must STAY
+    // pending through catch-up — the server's snapshot lands the
+    // accepted CORRECTION over the doc's B, so the rewrite's content
+    // is MISSING from the doc and its bytes must reissue — and the
+    // fleet must converge on B after catch-up. Toggle probe (rule
+    // #589): the assertion is mechanism-sensitive — with the rewrite
+    // leg omitted (the row's intent then equals the correction the
+    // server holds) the row closes at catch-up exactly as the
+    // demanded-shape reasoning predicts, and the convergence leg
+    // fails. A final distinct write keeps the convergence assertion
+    // non-vacuous for any early close anywhere in the sequence
+    // (round-13's vacuity lesson applied to the bot's own shape).
     const h = harness();
     h.client.start(); // gen 1
     h.socket.openSocket();
@@ -966,34 +972,57 @@ describe("review round-5 witnesses", () => {
     h.echo(); // A synced — doc and server hold A
     h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B
     h.server.import(h.updateFrames().slice(-1)[0]!); // server ACCEPTED B — no echo
-    // A re-fork from an unrelated update (the Line-826 shape): the
-    // restage replays on a fresh fork against a doc the row's content
-    // matches — the round-12 close pressure, asserted live here.
+    // A re-fork from an unrelated update (the Line-826 shape).
     const peer = new LoroDoc();
     peer.import(h.client.doc.export({ mode: "snapshot" })); // server-so-far base
     peer.getMovableList("sessions_order").push("S9");
     h.deliverPeer(peer.export({ mode: "update" })); // re-forks staging
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // The correction: staged on the re-forked lane and ACCEPTED by
+    // the server, echo withheld — the author's doc keeps B
+    // (apply-on-ack), the server moves to the correction.
+    h.client.stageOpinion("sessions", "S1", sessionText(CORRECTED));
+    h.server.import(h.updateFrames().slice(-1)[0]!); // accepted — no echo
     h.socket.close();
     vi.advanceTimersByTime(500); // gen 2 (offline)
-    // The offline write: a value neither the server nor the doc holds.
-    h.client.stageOpinion("sessions", "S1", sessionText(CORRECTED));
+    // The user's latest visible text is B again: an OFFLINE rewrite,
+    // invisible to the server until the reconnect ships it.
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE));
+    // The rewrite SUPERSEDES the un-echoed correction as the lane's
+    // owed obligation (the user's latest visible text is B): the
+    // dead-generation correction send becomes a ghost on this key,
+    // and the rewrite's own bytes can only ship on reconnect. What
+    // must not happen is a silent close before that.
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     h.socket.openSocket();
-    // Catch-up delivers A + B — the fold moves the doc to B, OFF the
-    // write's content; the row must survive and reissue after.
+    // Catch-up: the server's log folds the doc onto the accepted
+    // CORRECTION — the doc now holds content the row does NOT, so
+    // the content-matching close cannot fire, and the row's dead
+    // correction ghost holds it through the quiet window regardless.
+    // Either way the row survives catch-up with its B intent intact.
     h.deliverPeer(h.server.export({ mode: "update" }));
-    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+    // A silent close here strands the fleet on the correction,
+    // contradicting the user's last write.
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Drain owed echoes: the held rewrite reissues through the live
+    // lane and the fleet converges on the user's latest text.
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
-    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(CORRECTED));
-    // Server convergence through a fresh replica: the fleet ends on the
-    // offline write — an early close would have ended it on B.
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
     const verify = new LoroDoc();
     verify.import(h.server.export({ mode: "snapshot" }));
-    expect(verify.getMap("sessions").get("S1")).toBe(sessionText(CORRECTED));
+    expect(verify.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+    // Final distinct write: content the server never held, so the
+    // convergence assertion below cannot pass under an early close
+    // anywhere in the sequence above.
+    h.client.stageOpinion("sessions", "S1", sessionText("final-distinct"));
+    guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    const verify2 = new LoroDoc();
+    verify2.import(h.server.export({ mode: "snapshot" }));
+    expect(verify2.getMap("sessions").get("S1")).toBe(sessionText("final-distinct"));
   });
 
   test("a snapshot exported before a late admission holds the matching rewrite until the late commit lands", () => {

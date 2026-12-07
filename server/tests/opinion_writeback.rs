@@ -695,53 +695,60 @@ async fn same_value_offlane_smuggle_is_zero_effect_at_merge_and_merges_like_a_lo
 /// causal depth and peer id — NOT wall-clock milliseconds, so this
 /// test controls the logical order structurally instead of sleeping.
 /// The smuggled op is authored CONCURRENTLY on the pre-holder base
-/// (round-12's fixture forked from a holder-containing snapshot, and
-/// Loro skips an equal-value insert — no op existed to compare);
-/// peer 1 < peer 9 makes it lose the (lamport 2) tie to the holder
-/// exactly like a lane merge loser. The third write is authored
-/// CAUSAL-AFTER the holder state, so its lamport 3 outranks both
-/// records deterministically — the WITH/WITHOUT histories then fold
-/// root for root identical. The only divergence the contract
+/// (round-12's fixture forked from a holder-containing snapshot, so
+/// its fold was causal-after, not concurrent); staged first, it sits
+/// at (lamport 2, peer 1) and loses the tie to the holder's
+/// (lamport 2, peer 9) exactly like a lane merge loser. The third
+/// write is authored CAUSAL-AFTER the holder state, so its lamport 3
+/// strictly outranks the smuggled op — the WITH/WITHOUT histories
+/// then fold root for root identical. The only divergence the contract
 /// acknowledges is a same-lamport concurrent write ranked below the
 /// record — the bound every mandated-persisted lane loser carries.
 #[test]
 fn smuggled_record_folds_identically_to_record_free_history_under_controlled_order() {
     let seed = "block-seed-000000000000aa";
     let body = session_body("Twin");
-    // Shared base (peer 9, lamport 1): seed edge + parents[seed]=base.
+    // Shared base (peer 9): the two ops sit at lamport 0 and 1;
+    // the holder write continues at lamport 2.
     let base = LoroDoc::new();
     base.set_peer_id(9).unwrap();
     base.get_movable_list("sessions_order").push("x").unwrap();
     base.get_map("parents").insert(seed, "base").unwrap();
     base.commit();
     let pre_bytes = base.export(loro::ExportMode::Snapshot).unwrap();
-    // The holder write continues peer 9: (lamport 2, peer 9).
+    // The holder write continues peer 9: (lamport 2, peer 9) — the
+    // base's lamport frontier is 1.
     base.get_map("parents")
         .insert(seed, "holder-value")
         .unwrap();
     base.commit();
     let holder_bytes = base.export(loro::ExportMode::Snapshot).unwrap();
-    // The smuggler: forks the PRE-holder base (round-13: the op must
-    // actually be RECORDED — forking the holder state made the
-    // same-value insert a no-op with no op at all). Concurrent to the
-    // holder; its ops are lamport 2 with peer 1 < 9.
+    // The smuggler: forks the PRE-holder base, so its fold against
+    // the holder is CONCURRENT (round-12's holder-state fork made it
+    // causal-after — the frame embedded the holder op). Staging
+    // ORDER pins the Lamport ranks — Loro increments Lamport per op,
+    // so the parents insert goes FIRST to sit at (lamport 2, peer 1)
+    // and lose to the holder's (lamport 2, peer 9) by peer id; the
+    // lane entry follows at (lamport 3, peer 1). Counter order
+    // matches: parents = counter 0, entry = counter 1.
     let smuggler = LoroDoc::new();
     smuggler.set_peer_id(1).unwrap();
     smuggler.import(&pre_bytes).unwrap();
     smuggler
-        .get_map("sessions")
-        .insert("01TWINAAAABBBBCCCCDDDDEEEE", body.as_str())
-        .unwrap();
-    smuggler
         .get_map("parents")
         .insert(seed, "holder-value")
+        .unwrap();
+    smuggler
+        .get_map("sessions")
+        .insert("01TWINAAAABBBBCCCCDDDDEEEE", body.as_str())
         .unwrap();
     smuggler.commit();
     let smuggle_update = smuggler
         .export(loro::ExportMode::updates(&Default::default()))
         .unwrap();
     // Record-free control: holder state, lane half only (different
-    // peer, no off-lane op).
+    // peer, no off-lane op) — the fold differences isolate the
+    // smuggled parents op alone.
     let control = LoroDoc::new();
     control.set_peer_id(2).unwrap();
     control.import(&holder_bytes).unwrap();
@@ -754,8 +761,11 @@ fn smuggled_record_folds_identically_to_record_free_history_under_controlled_ord
         .export(loro::ExportMode::updates(&Default::default()))
         .unwrap();
     // The third write: authored on the holder state — causal depth
-    // puts it at lamport 3, strictly above both concurrent records
-    // with NO wall-clock reliance.
+    // puts it at lamport 3, strictly above the smuggled op
+    // (lamport 2) with NO wall-clock reliance (the lane entry shares
+    // lamport 3 and loses to it by peer id; it folds identically in
+    // both arms — same op, same value — so the comparison is
+    // unaffected).
     let third = LoroDoc::new();
     third.set_peer_id(3).unwrap();
     third.import(&holder_bytes).unwrap();
@@ -781,15 +791,12 @@ fn smuggled_record_folds_identically_to_record_free_history_under_controlled_ord
             // (counter 1) — land inside the success span, nothing
             // pends.
             assert!(status.pending.is_none(), "smuggle must import: {status:?}");
-            // And the COMPARED op must be CONCURRENT with the holder
-            // write, not causal-after it: a fork of the PRE-holder
-            // base advances only peer 1's watermark, so the frame
-            // carries no peer-9 op at all — the holder operation is
-            // not re-stated or embedded. (Round-12's holder-state
-            // fork shipped the holder op inside the frame: its fold
-            // was causal-after, a different shape than the contract
-            // describes. Toggle-verified: that fixture lands counter
-            // 1 for peer 9 here and fails.)
+            // The COMPARED op is CONCURRENT with the holder write,
+            // not causal-after it: the fork of the PRE-holder base
+            // advances only peer 1's watermark, so the frame carries
+            // no peer-9 op at all. (Round-12's holder-state fork
+            // shipped the holder op inside the frame — causal-after,
+            // a different fold shape than the contract describes.)
             // The frame's dependencies stop at the BASE: importing
             // it onto base-only state leaves nothing pending AND the
             // smuggled op WINS that fold (its value must BE the
@@ -812,18 +819,17 @@ fn smuggled_record_folds_identically_to_record_free_history_under_controlled_ord
                 Some("holder-value"),
                 "on base-only state the smuggled op WINS its fold",
             );
-            assert_eq!(
-                root_text(&concurrent, "parents", seed).as_deref(),
-                Some("holder-value"),
-                "on base-only state the smuggled op WINS its fold",
-            );
             let span = status
                 .success
                 .get(&smuggler.peer_id())
                 .unwrap_or_else(|| panic!("peer-1 ops missing from success: {status:?}"));
-            assert!(
-                span.0 <= 0 && 1 <= span.1,
-                "parents insert (counter 1) outside imported span {span:?}",
+            // VersionRange ends are EXCLUSIVE — measured: two smuggler
+            // ops report (0,2). Exact equality, not a loose bound: a
+            // dropped op would shrink the span.
+            assert_eq!(
+                (span.0, span.1),
+                (0, 2),
+                "both smuggler ops (parents insert 0 + lane entry 1) must be imported",
             );
         }
         doc.import(&third_update).unwrap();
