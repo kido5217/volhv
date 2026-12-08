@@ -1239,6 +1239,92 @@ describe("review round-5 witnesses", () => {
     expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
   });
 
+  test("an offline rewrite with NO send attempt survives grace sweeps and converges", () => {
+    // Round-18 (thread 4842535897): the demanded ROWLESS case. The
+    // rewrite is authored OFFLINE after the dead send, and staging it
+    // onto a doc that already holds that exact value records NO op
+    // (equal-value sets are skipped, Loro facade), so the row can
+    // NEVER earn an `activeAttempt`. The sibling witness above stages
+    // its rewrite while the socket is OPEN — its row always has an
+    // attempt for the close path to decide. Here the close path can
+    // only judge the RETAINED presumption: no attempt, no delivery.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // A synced
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B sent, unread
+    const bFrame = h.updateFrames().slice(-1)[0]!;
+    h.socket.close();
+    // The rewrite is authored OFFLINE, matching the pre-B state the
+    // server still holds. The re-fork trigger is the bot's own: a
+    // live update settles with `refork`, staging restarts from the
+    // doc (which holds A), and the equal-value rewrite restages as a
+    // NO-OP — the row can never earn an `activeAttempt`.
+    h.client.stageOpinion("sessions", "S1", sessionText(null));
+    vi.advanceTimersByTime(500); // gen 2 (offline)
+    const peerUnrelated = new LoroDoc();
+    peerUnrelated.import(h.client.doc.export({ mode: "snapshot" }));
+    peerUnrelated.getMovableList("sessions_order").push("S9");
+    h.deliverPeer(peerUnrelated.export({ mode: "update" })); // refork
+    h.socket.openSocket();
+    const framesCatchup = h.updateFrames().length;
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // pre-B state = A
+    // Rowless: the row carries no activeAttempt. Its state is the
+    // honest one for an un-sent offline intent — `pending` with
+    // nothing in flight (the timeout sweep will surface it as
+    // unsynced), and the matching catch-up ships nothing: a zero-op
+    // restage is silence, so there is no bogus in-flight claim.
+    const dump = JSON.parse(JSON.stringify(h.client.debugDump())) as {
+      pending: Array<{ k: string; state: string; at?: unknown }>;
+    };
+    const row = dump.pending.find((r) => r.k === "sessions:S1")!;
+    expect(row.at).toBeUndefined(); // the reported shape: NO attempt
+    expect(h.updateFrames().length).toBe(framesCatchup); // matching: silence
+    // The grace-expiry sweep runs over the retired-without-coverage
+    // ghost: the sweep SKIPS no-op settlement, so pre-fix it recorded
+    // nothing and deleted nothing — the hole stays latent until the
+    // demanded next step.
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
+    expect(h.pending().length).toBe(1); // sweep skipped it: still there
+    // The demanded step 4: ANOTHER document update arrives BEFORE the
+    // timeout. This settle does NOT skip no-op settlement: the row is
+    // rowless (no attempt to decide) and its content matches the doc,
+    // so pre-fix the sweep's unrecorded presumption let this settle
+    // DELETE the matching row — the late B then landed over a rowless
+    // lane (toggle probe, rule #589: with the retire recording
+    // nothing, the row is gone: `expected [] to have 1 element`).
+    // With the unresolved-send uncertainty retained, the row instead
+    // surfaces in the visible unsynced state and ships nothing.
+    const peer2 = new LoroDoc();
+    peer2.import(h.client.doc.export({ mode: "snapshot" }));
+    peer2.getMovableList("sessions_order").push("S10");
+    const framesPreB = h.updateFrames().length;
+    h.deliverPeer(peer2.export({ mode: "update" }));
+    expect(h.pending().length, "row survives the pre-timeout settle").toBe(1);
+    expect(h.updateFrames().length).toBe(framesPreB); // ships nothing
+    // The timeout sweep surfaces (or holds) the visible unsynced
+    // state; one more full sweep still protects the row.
+    vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS + 1_100);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    vi.advanceTimersByTime(1_100); // another sweep: still protected
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // B lands late: the doc moves onto content the row does NOT hold;
+    // the refork tail restages the user's A as a REAL causal-after op
+    // over B, and the drain converges the fleet on the author's intent
+    // (A) — never a silent overwrite by the late bytes.
+    h.server.import(bFrame);
+    const framesB = h.updateFrames().length;
+    h.deliverPeer(bFrame);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.updateFrames().length).toBeGreaterThan(framesB); // real bytes
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
   test("Retry before the late bytes land keeps the row visible and still converges", () => {
     // Round-15 (thread 4831481147): grace expiry retired the ghost and
     // surfaced the row unsynced; the late B has NOT arrived yet. Retry
