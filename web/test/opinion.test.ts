@@ -1010,11 +1010,16 @@ describe("review round-5 witnesses", () => {
     // zero-op no-op — nothing ships, no watermark is stamped.
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     // Catch-up: the snapshot holds B only — it MATCHES the row's
-    // content exactly, so the dead correction send's uncovered ghost is
-    // the ONLY thing between the row and a content-matching close on
-    // dead bytes (the demanded matching-document condition; toggle
-    // probe, rule #589: gate off ⇒ the row is deleted here and every
-    // leg below strands on the correction).
+    // content exactly, so the dead correction send's uncovered ghost
+    // is what keeps the row owed through the quiet window (the
+    // demanded matching-document condition). Measured this session
+    // (rule #589): forcing the ghost gate open does NOT delete the row
+    // here — the close arm is itself off under a dead-generation
+    // attempt (that close would strand content the send never carried,
+    // sync.ts:688-691), so the row survives via the attempt-live path.
+    // The silent-deletion the fix prevents is reproduced instead by
+    // the reopen-hold and re-push toggles in the reconnect witness
+    // below, which this row takes after the window presumes.
     h.deliverPeer(h.server.export({ mode: "update" }));
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     // The late commit lands as a LIVE update after the snapshot (the
