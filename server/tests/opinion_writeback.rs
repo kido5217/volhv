@@ -468,7 +468,7 @@ async fn race_folded_offlane_smuggle_severs_whole_frame() {
             .get(&id.peer)
             .unwrap_or_else(|| panic!("emitted op {id:?} not in success: {status:?}"));
         assert!(
-            span.0 <= id.counter && id.counter <= span.1,
+            span.0 <= id.counter && id.counter < span.1,
             "emitted op {id:?} outside imported span {span:?}",
         );
     }
@@ -601,7 +601,7 @@ async fn same_value_offlane_smuggle_is_zero_effect_at_merge_and_merges_like_a_lo
             .get(&id.peer)
             .unwrap_or_else(|| panic!("emitted op {id:?} not in success: {status:?}"));
         assert!(
-            span.0 <= id.counter && id.counter <= span.1,
+            span.0 <= id.counter && id.counter < span.1,
             "emitted op {id:?} outside imported span {span:?}",
         );
     }
@@ -950,7 +950,7 @@ async fn net_zero_on_existing_offlane_root_severs() {
             .get(&id.peer)
             .unwrap_or_else(|| panic!("emitted op {id:?} not in success: {status:?}"));
         assert!(
-            span.0 <= id.counter && id.counter <= span.1,
+            span.0 <= id.counter && id.counter < span.1,
             "emitted op {id:?} outside imported span {span:?}",
         );
     }
