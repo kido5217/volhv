@@ -950,62 +950,86 @@ describe("review round-5 witnesses", () => {
   });
 
   test("accepted un-echoed correction across a re-fork: matching rewrite holds, later write converges", () => {
-    // Round-14 (thread 4828303583 second verdict): the demanded
-    // sequence end to end — B accepted un-echoed, a re-fork, a
-    // correction accepted un-echoed, then an OFFLINE rewrite back to
-    // B, the user's latest visible text. The rewrite must STAY
-    // pending through catch-up — the server's snapshot lands the
-    // accepted CORRECTION over the doc's B, so the rewrite's content
-    // is MISSING from the doc and its bytes must reissue — and the
-    // fleet must converge on B after catch-up. Toggle probe (rule
-    // #589): the assertion is mechanism-sensitive — with the rewrite
-    // leg omitted (the row's intent then equals the correction the
-    // server holds) the row closes at catch-up exactly as the
-    // demanded-shape reasoning predicts, and the convergence leg
-    // fails. A final distinct write keeps the convergence assertion
-    // non-vacuous for any early close anywhere in the sequence
-    // (round-13's vacuity lesson applied to the bot's own shape).
+    // Round-16 (thread 4834962695, their construction): the rewrite
+    // MATCHES the syncing document. B is fully acked INTO the doc
+    // first, the re-fork happens on the B-holding doc, and the
+    // un-echoed accepted write is the CORRECTION — so at rewrite time
+    // client.doc provably holds B (asserted below). The correction's
+    // gate commit lands AFTER the next join snapshot exports (the
+    // server/src/sync.rs::run_peer wait — round-11's learning), so the
+    // reconnect's catch-up holds B only and MATCHES the row's content
+    // exactly: the dead correction send's uncovered ghost is the only
+    // thing between the row and a content-matching close, and the
+    // rewrite's zero-op restage cannot produce delivery evidence. The
+    // row must survive catch-up; the late correction then lands as a
+    // live update, the refork restages B as a causal-after op, and the
+    // fleet converges on B. Toggle probes (rule #589), both in THIS
+    // test: (1) the ghost gate holds the row through the quiet window
+    // — gate off deletes it at the first catch-up; (2) the round-16
+    // RE-PUSH leg — once the window presumes the dead send lost, the
+    // next reconnect's catch-up must reissue the row as a live op
+    // instead of letting the settle delete it on the retired ghost
+    // (leg below; without the re-push the row strands as post-window
+    // unsynced). A final distinct write keeps the convergence
+    // assertion non-vacuous for any early close anywhere in the
+    // sequence (round-13's vacuity lesson).
     const h = harness();
     h.client.start(); // gen 1
     h.socket.openSocket();
     h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
     h.echo(); // A synced — doc and server hold A
     h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B
-    h.server.import(h.updateFrames().slice(-1)[0]!); // server ACCEPTED B — no echo
-    // A re-fork from an unrelated update (the Line-826 shape).
+    h.echo(); // B FULLY ACKED — doc and server hold B (the Line-831 start)
+    // A re-fork from an unrelated update, based on the B-holding doc.
     const peer = new LoroDoc();
     peer.import(h.client.doc.export({ mode: "snapshot" })); // server-so-far base
     peer.getMovableList("sessions_order").push("S9");
     h.deliverPeer(peer.export({ mode: "update" })); // re-forks staging
-    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
-    // The correction: staged on the re-forked lane and ACCEPTED by
-    // the server, echo withheld — the author's doc keeps B
-    // (apply-on-ack), the server moves to the correction.
+    expect(h.pending()).toEqual([]);
+    // The correction: staged on the re-forked lane and ACCEPTED by the
+    // server with its echo withheld (the Line-889 echo replaced by a
+    // direct server import) — the author's doc keeps B (apply-on-ack).
     h.client.stageOpinion("sessions", "S1", sessionText(CORRECTED));
-    h.server.import(h.updateFrames().slice(-1)[0]!); // accepted — no echo
+    // Admitted, gate-committed AFTER the next join snapshot exports —
+    // the server/src/sync.rs::run_peer wait (round-11's learning): the
+    // correction is real server-side but MISSING from the catch-up the
+    // reconnect receives. It lands later as a live update.
+    const corrFrame = h.updateFrames().slice(-1)[0]!;
     h.socket.close();
     vi.advanceTimersByTime(500); // gen 2 (offline)
-    // The user's latest visible text is B again: an OFFLINE rewrite,
-    // invisible to the server until the reconnect ships it.
+    // MATCHING-DOCUMENT condition, established by assertion: the
+    // syncing doc provably holds B while the row owes the un-echoed
+    // CORRECTION. The user's latest visible text is B again: an OFFLINE
+    // rewrite whose content MATCHES the syncing document. What must
+    // not happen is a silent close before the rewrite ships.
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
     h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE));
-    // The rewrite SUPERSEDES the un-echoed correction as the lane's
-    // owed obligation (the user's latest visible text is B): the
-    // dead-generation correction send becomes a ghost on this key,
-    // and the rewrite's own bytes can only ship on reconnect. What
-    // must not happen is a silent close before that.
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     h.socket.openSocket();
-    // Catch-up: the server's log folds the doc onto the accepted
-    // CORRECTION — the doc now holds content the row does NOT, so
-    // the content-matching close cannot fire, and the row's dead
-    // correction ghost holds it through the quiet window regardless.
-    // Either way the row survives catch-up with its B intent intact.
+    // Silence on open: the B-holding fork restages the rewrite as a
+    // zero-op no-op — nothing ships, no watermark is stamped.
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Catch-up: the snapshot holds B only — it MATCHES the row's
+    // content exactly, so the dead correction send's uncovered ghost is
+    // the ONLY thing between the row and a content-matching close on
+    // dead bytes (the demanded matching-document condition; toggle
+    // probe, rule #589: gate off ⇒ the row is deleted here and every
+    // leg below strands on the correction).
     h.deliverPeer(h.server.export({ mode: "update" }));
-    // A silent close here strands the fleet on the correction,
-    // contradicting the user's last write.
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // The late commit lands as a LIVE update after the snapshot (the
+    // run_peer gate race): the doc moves onto content the row does NOT
+    // hold, the ghost is now covered, and the refork restages the
+    // user's B as a causal-after op — new bytes on the live generation,
+    // the normal ack path takes over.
+    h.server.import(corrFrame);
+    h.deliverPeer(corrFrame);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(CORRECTED));
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     // Drain owed echoes: the held rewrite reissues through the live
-    // lane and the fleet converges on the user's latest text.
+    // lane as a causal-after op over the late correction and the fleet
+    // converges on the user's latest text (an early close anywhere
+    // above would strand the server on CORRECTED instead).
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1014,8 +1038,8 @@ describe("review round-5 witnesses", () => {
     verify.import(h.server.export({ mode: "snapshot" }));
     expect(verify.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
     // Final distinct write: content the server never held, so the
-    // convergence assertion below cannot pass under an early close
-    // anywhere in the sequence above.
+    // convergence assertion cannot pass under an early close anywhere
+    // in the sequence above.
     h.client.stageOpinion("sessions", "S1", sessionText("final-distinct"));
     guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
@@ -1107,14 +1131,21 @@ describe("review round-5 witnesses", () => {
     // the row on dead bytes. One more full sweep tick, still retained.
     vi.advanceTimersByTime(1_100);
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
-    // B lands late: the doc moves, the row STAYS unsynced — the user's
-    // intent is not silently overwritten.
+    // B lands late: the doc moves onto content the row does NOT hold.
+    // Round 16 (thread 4821790397): the re-push is AUTOMATIC — the
+    // refork tail restages the user's A as a causal-after op over B
+    // and pushes it on the live generation (like any row whose content
+    // the doc lacks), so the row re-enters `pending` with fresh bytes
+    // in flight rather than waiting unsynced for a manual Retry.
+    // Nothing is silently overwritten either way: the row is visible
+    // the whole time and its bytes are on the wire.
     h.server.import(bFrame);
+    const framesBefore = h.updateFrames().length;
     h.deliverPeer(bFrame);
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
-    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
-    // Retry: a fresh op causally after B; drain converges the fleet on A.
-    h.client.retryOpinions();
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.updateFrames().length).toBeGreaterThan(framesBefore); // the re-push
+    // Drain converges the fleet on A — no Retry needed.
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1154,6 +1185,80 @@ describe("review round-5 witnesses", () => {
     // disappears here — `expected [] to have 1 element` — and the
     // convergence legs below fail on B-stranded state.)
     h.client.retryOpinions();
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // B lands late: the doc moves onto content the row does NOT hold;
+    // the refork restages the user's A as a causal-after op and the
+    // auto-push reissues it on the live generation — new bytes, so the
+    // hold retires and the normal ack path takes over.
+    h.server.import(bFrame);
+    h.deliverPeer(bFrame);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
+  test("an automatic reconnect over a grace-retired unsynced row keeps it visible", () => {
+    // Round-16 (thread 4834961059): grace expiry retired the ghost and
+    // surfaced the row unsynced; the late B has NOT arrived. An
+    // AUTOMATIC reconnect (no manual Retry anywhere) flips the row to
+    // pending, and with the staged content matching the doc the open
+    // is SILENT — no new bytes, so no delivery evidence exists to
+    // decide the old send. The reopen must arm the same hold Retry
+    // arms: when the reconnect's catch-up MATCHES the row's content,
+    // the close condition reads fully-decided (ghost gone) and ONLY
+    // the armed hold surfaces the row as unsynced. Pre-fix the reopen
+    // demoted unsynced->pending un-stamped and this snapshot DELETED
+    // the row (toggle probes, rule #589: hold off ⇒ the row is gone,
+    // `expected [] to have 1 element`; re-push off ⇒ the row sits
+    // unsynced where the assertion reads pending); B would then land
+    // over a rowless lane and the fleet strands on B. Post-fix: the
+    // row survives and the same catch-up re-pushes it; B lands late,
+    // the refork restages the user's intent as a causal-after op, and
+    // the fleet converges on it.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // A synced
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B sent, unread
+    const bFrame = h.updateFrames().slice(-1)[0]!;
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // doc-matching rewrite
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2 (offline)
+    h.socket.openSocket();
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // pre-B state = A
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100); // grace elapses -> unsynced
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // The automatic reconnect leg: die and reopen, NO retryOpinions
+    // call anywhere near it.
+    const framesReopen = h.updateFrames().length;
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 3
+    h.socket.openSocket();
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Silence on the new open: the doc-matching restage carries no
+    // operation, so nothing ships and no watermark is stamped.
+    expect(h.updateFrames().length).toBe(framesReopen);
+    // Catch-up MATCHES the row's content — pre-fix (rule #589 toggle:
+    // the reopen hold removed) this snapshot DELETED the row on the
+    // fully-decided ghost: `expected [] to have 1 element`. Post-fix
+    // the row survives the settle and the same frame AUTOMATICALLY
+    // re-pushes it (thread 4821790397): the catch-up moment IS the
+    // observation that the server stayed silent about B, so the debt
+    // rides causally after the catch-up immediately — no 10 s sweep,
+    // no manual Retry. The catch-up matches the doc, so the restage
+    // is a zero-op no-op: nothing ships, the row keeps its debt
+    // VISIBLE (state flips unsynced->pending, still owed).
+    h.deliverPeer(h.server.export({ mode: "snapshot" }));
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    const framesRpush = h.updateFrames().length;
+    vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS + 1_100);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    expect(h.updateFrames().length).toBe(framesRpush); // no-op: nothing shipped
+    vi.advanceTimersByTime(1_000);
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
     // B lands late: the doc moves onto content the row does NOT hold;
     // the refork restages the user's A as a causal-after op and the

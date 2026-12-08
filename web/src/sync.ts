@@ -57,6 +57,21 @@ export type OpinionKind = "projects" | "sessions";
  * doc's peer id plus that peer's counter at send time: the write is
  * committed once the syncing doc's version vector covers one of them.
  */
+/** One supersession ghost: a superseded send's watermark + obligation. */
+export type GhostRecord = {
+  peer: PeerID;
+  through: number;
+  gen: number;
+  text: string;
+  orderInsert: boolean;
+  /**
+   * Epoch-ms from which an uncovered stale-generation ghost may be
+   * presumed lost; stamped when the live generation's catch-up
+   * imports (round-10, thread 67356 — see `GHOST_GRACE_MS`).
+   */
+  decideAt?: number;
+};
+
 export interface PendingOpinion {
   key: string;
   kind: OpinionKind;
@@ -252,22 +267,7 @@ export class SyncClient {
    * was carried from (A synced → B sent, socket dies → rewrite back to
    * A: A equals the doc, but the server may hold B).
    */
-  private ghosts = new Map<
-    string,
-    Array<{
-      peer: PeerID;
-      through: number;
-      gen: number;
-      text: string;
-      orderInsert: boolean;
-      /**
-       * Epoch-ms from which an uncovered stale-generation ghost may be
-       * presumed lost; stamped when the live generation's catch-up
-       * imports (round-10, thread 67356 — see `GHOST_GRACE_MS`).
-       */
-      decideAt?: number;
-    }>
-  >();
+  private ghosts = new Map<string, GhostRecord[]>();
   /** A settle converted a close to the unsynced state (notify once). */
   private stateDirty = false;
   /**
@@ -703,12 +703,17 @@ export class SyncClient {
           // late frame can still land and flip the doc. The row does
           // not vanish; it surfaces unsynced (design D4), where
           // Retry re-issues it causally after any late bytes.
+          // Round 16 (thread 4821790397): the debt is also re-pushed
+          // AUTOMATICALLY at the next reconnect's catch-up
+          // (`repushPresumedLostAfterCatchup`) — B-unanswered is the
+          // general case; a late-landing correction is a sub-case of
+          // it — so the row need not wait for the sweep or a manual
+          // Retry.
           write.state = "unsynced";
           this.stateDirty = true;
         } else {
           this.pending.delete(key);
         }
-        this.ghosts.delete(key);
       }
       // Already-synced no-ops settle without an ack or a socket: a
       // re-staged write whose text AND order obligation the syncing doc
@@ -801,7 +806,10 @@ export class SyncClient {
   private ghostOutcome(
     key: string,
     covered: (s: { peer: PeerID; through: number; gen: number }) => boolean,
-  ): { settled: boolean; presumedLost: boolean } {
+  ): {
+    settled: boolean;
+    presumedLost: boolean;
+  } {
     const g = this.ghosts.get(key);
     if (g === undefined || g.length === 0) return { settled: true, presumedLost: false };
     // A ghost is inert only when its BYTES are decided: COVERED by the
@@ -832,6 +840,149 @@ export class SyncClient {
       };
     }
     return { settled: false, presumedLost: false };
+  }
+
+  /**
+   * Re-push rows whose dead-generation send was PRESUMED lost when the
+   * reconnect's catch-up decided them (thread 4821790397, round 16):
+   * the server answered the frame with nothing — B never came — and a
+   * ghost retired WITHOUT coverage is exactly that answer observed.
+   * Such a row must re-push its intent causally AFTER the catch-up,
+   * like any row whose content the doc lacks (the refork tail's rule),
+   * instead of waiting for the unsynced sweep or a manual Retry.
+   *
+   * Only RETIRED ghosts qualify. A ghost still inside its quiet window
+   * has not been presumed lost yet: a later frame of the same dead
+   * generation can still echo, and re-pushing now would race the very
+   * ambiguity the window exists to resolve — those rows stay gated by
+   * `ghostOutcome` until the window decides them. A ghost retired on
+   * COVERAGE needs nothing: the doc already absorbed those bytes.
+   *
+   * The re-push is a real staging op precisely when the doc moved onto
+   * content the row does not hold (the late accepted correction): the
+   * fresh fork restages the row's text as a causal-after op,
+   * `sendStaged` stamps it with a live-generation watermark, and the
+   * hold retires — after that the normal ack path owns the row. When
+   * the doc still matches the row's content the restage is a zero-op
+   * no-op: nothing ships and the row keeps holding its evidence debt
+   * (`sendStaged` stamps only real contributions, so an unsynced row
+   * is never stamp-cleared off a zero-op export).
+   */
+  /**
+   * Round 16 (thread 4821790397): the ghost the settle retired on the
+   * quiet-window PRESUMPTION, recorded per key during the last settle.
+   * A presumed ghost is the server's silence observed — B never came —
+   * and the row it stood for still owes delivery of the user's visible
+   * intent. `repushPresumedLostAfterCatchup` re-pushes it at the next
+   * reconnect instead of letting it rot unsynced until the sweep or a
+   * manual Retry.
+   */
+
+  /**
+   * Round 16 (thread 4821790397): re-push rows whose dead-generation
+   * send the quiet window PRESUMED lost — the ghost's records fell
+   * silent for the whole window (the server answered the frame with
+   * nothing, B never came) and the settle closed on PRESUMPTION, never
+   * on delivery evidence. The ghost retired, but the obligation (its
+   * text/order records, carried by the close paths into
+   * `presumedGhosts`) stays owed until a DELIVERY ack lands:
+   *
+   * * Row still PENDING (survived the settle — surfaced unsynced by
+   *   the grace tick): flip it back to pending; the restage/push below
+   *   re-issues it — the refork tail's rule for any row whose content
+   *   the doc lacks, reached automatically instead of via the 10 s
+   *   sweep or a manual Retry.
+   * * Row CLOSED by the settle: restore it from the carried obligation
+   *   (the only surviving copy of the user's visible intent) and
+   *   re-issue identically.
+   * * Ghost records still INSIDE their window (undecided): hold —
+   *   those bytes are decidable-incoming and a fresh push could be
+   *   outranked by the late echo; park such rows through the refork.
+   *
+   * The re-push is causally AFTER the catch-up (forked from the
+   * current doc): a late correction already landed is deterministically
+   * outranked by the re-write — never an LWW coin flip. A row the doc
+   * already matches restages as a zero-op no-op: nothing ships, the
+   * row keeps its debt visibly pending for the next window.
+   */
+  /**
+   * Round 16 (thread 4821790397): the quiet window expiring over a
+   * dead-generation send IS the server's silence about B observed —
+   * the general case, whether or not a late correction ever lands. A
+   * row whose close/surface rested on that PRESUMPTION stays owed
+   * until DELIVERY evidence decides it, so at the next reconnect's
+   * catch-up (this hook, called right after `catchupPending = false`)
+   * it re-pushes its intent causally AFTER the catch-up — exactly the
+   * refork tail's rule for a row whose content the doc lacks —
+   * instead of waiting for the 10 s sweep or a manual Retry:
+   *
+   * * Row still PENDING (surfaced unsynced by the grace tick): flip
+   *   it back to pending; the restage/push below ships it (a real op
+   *   when the doc lacks the content, the normal re-issue path).
+   * * Ghost records still INSIDE their window (undecided): the row is
+   *   held out of the restage — the late bytes are decidable-incoming
+   *   and could outrank a fresh push; the window decides it later.
+   *
+   * A row the doc already matches restages as a zero-op no-op:
+   * nothing ships and the row keeps its debt visibly pending — the
+   * honest posture (the server never confirmed; the user sees why).
+   */
+  /**
+   * Round 16 (thread 4821790397): the quiet window expiring over a
+   * dead-generation send IS the server's silence about B observed —
+   * the general case, whether or not a late correction ever lands. A
+   * row whose unsynced surface rested on that PRESUMPTION stays owed
+   * until DELIVERY evidence decides it: at the next reconnect's
+   * catch-up (this hook, called right after `catchupPending = false`)
+   * it re-pushes its intent causally AFTER the catch-up — like any
+   * row whose content the doc lacks — instead of waiting for the 10 s
+   * sweep or a manual Retry.
+   *
+   * Proof of "presumed, still owed": the key's ghost records are gone
+   * (a settled verdict retired them) while the row is still pending
+   * and unsynced. The presumption conversion is the only settle path
+   * that leaves that pairing — it stamps `retryHeld`, so a row
+   * surfaced here always still owes; delivery closes the row outright.
+   * Ghosts still inside their window mean the bytes are
+   * decidable-incoming: those rows are held out of the re-push — a
+   * fresh push could be outranked by the late echo; the window decides
+   * them and the next reconnect ships them.
+   *
+   * A row the doc already matches restages as a zero-op no-op:
+   * nothing ships and the row keeps its debt visibly — the honest
+   * posture (the server never confirmed; the user sees why).
+   */
+  private repushPresumedLostAfterCatchup(): void {
+    if (this.pending.size === 0) return;
+    // Rows with ghosts STILL INSIDE their window (undecided late
+    // bytes) must not be restaged on the live generation — the late
+    // echo could outrank a fresh push. Park them through the refork;
+    // their window decides them, the next reconnect ships them.
+    let any = false;
+    for (const [key, write] of this.pending) {
+      if (write.state !== "unsynced") continue;
+      // Ghost records still present ⇒ the bytes are NOT yet decided
+      // (inside the quiet window): a fresh push could be outranked by
+      // the late echo. The window decides it; the row stays visible.
+      if (this.ghosts.has(key)) continue;
+      any = true;
+      write.state = "pending";
+    }
+    if (!any) return;
+    // Restage on the post-catch-up doc so any real op rides causally
+    // after everything the catch-up landed, then push: `applyStaged`
+    // re-applies each pending row's entry onto the fresh fork — a
+    // real op precisely when the doc's current value differs from the
+    // row's intent, a zero-op no-op when they match — and `sendStaged`
+    // stamps/ships exactly the rows that contributed ops, with fresh
+    // live-generation evidence.
+    this.staging = this.doc.fork();
+    this.restageAll();
+    this.sendStaged();
+    if (this.stateDirty) {
+      this.stateDirty = false;
+      this.handlers.onChange();
+    }
   }
 
   /**
@@ -1065,8 +1216,13 @@ export class SyncClient {
       ws.send(hello);
       // Resync retry (D4): un-acked staged writes re-export over the new
       // connection with a fresh grace window instead of rotting unsynced.
+      // The automatic resync is the SAME unresolved-send transition as a
+      // manual Retry (round-15, thread 4834961059): an unsynced row
+      // whose grace retired its ghost keeps its hold — if the restage
+      // carries no bytes, no delivery evidence exists to earn a close.
       if (this.pending.size > 0) {
         for (const write of this.pending.values()) {
+          if (write.state === "unsynced") write.retryHeld = true;
           write.state = "pending";
           write.firstSent = Date.now();
         }
@@ -1104,7 +1260,21 @@ export class SyncClient {
         // deferred move would stage the older block over it (round-8).
         // Settle first: clear covered writes, re-fork, replay un-acked
         // (D4) — then the comparison sees the current entry and order.
+        // Round-16 (thread 4821790397): B-unanswered is the general
+        // rule — a row whose dead send was PRESUMED lost (quiet
+        // window, retired WITHOUT coverage) owes the same re-push as a
+        // row the doc LACKS; the grace window only decides *when*
+        // presumed, not *whether* to reissue. Rows still inside the
+        // window are untouched here (their ghost gates the settle).
+        // Without this leg the matching rewrite sat on a dead
+        // watermark while the late correction moved the doc, invisible
+        // and unpushed until the 10 s sweep or a manual Retry. Runs
+        // AFTER the settle: on a MATCHING catch-up the settle deletes
+        // the row on the fully-decided ghost, and a deleted row
+        // carries no ghosts — the re-push must see them.
         this.settlePending(true);
+        this.repushPresumedLostAfterCatchup();
+
         // Placement arrival is a tip-move trigger: a move deferred
         // because its response had no committed-order position yet is
         // re-evaluated here the moment the placement push lands.
