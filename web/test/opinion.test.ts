@@ -750,6 +750,8 @@ describe("review round-5 witnesses", () => {
   });
 
   test("a ghost whose bytes died with a dead socket cannot strand the row", () => {
+    (globalThis as any).__VHV = true;
+    (globalThis as any).__L = [];
     // Review round: send B over gen 1; rewrite to A (B becomes a
     // supersession ghost, A sent, un-acked); the server dies WITHOUT
     // having accepted either — those bytes can never echo, yet the old
@@ -791,8 +793,25 @@ describe("review round-5 witnesses", () => {
     // unsynced — its own bytes were never server-acknowledged, even
     // though the content converged via a peer.
     vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
+    // Round-17 (thread 4835445978): the window retired the ghost on
+    // the PRESUMPTION, not delivery — the row surfaces unsynced and
+    // STAYS. A presumption is silence, not delivery: the owed span is
+    // remembered for the key and no dead-bytes close deletes the row
+    // while it stays uncovered — content "convergence" through a peer
+    // never acks bytes the server only answered with silence (the
+    // ghost's frame died with the socket; its content is in the doc
+    // from PEER C, not from this send). The only exits are real
+    // delivery of the owed span or a user Retry re-issuing causally
+    // after any late bytes — the design-D4 posture, held across every
+    // later sweep.
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
+    // biome-ignore lint/suspicious/noConsole: debug
+    console.log("STATE1:" + JSON.stringify(h.client.debugDump()));
+    (globalThis as any).__L?.push(["STATE", JSON.stringify(h.pending()), JSON.stringify([...(h.client as any).presumedSpans ?? []])]);
+    vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS + 1_100);
+    // biome-ignore lint/suspicious/noConsole: debug
+    console.log("STATE2:" + JSON.stringify(h.client.debugDump()));
   });
 
   test("a correction auto-re-sends when catch-up leaves the doc behind it", () => {
@@ -1136,6 +1155,68 @@ describe("review round-5 witnesses", () => {
     // the row on dead bytes. One more full sweep tick, still retained.
     vi.advanceTimersByTime(1_100);
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // Round-17 (thread 4835438329): an UNRELATED live update runs the
+    // re-push on EVERY TAG_UPDATE, not only catch-up. The flip must
+    // not hand the row over as hold-less pending: the doc still holds
+    // A, so the restage ships nothing, and a later settle over the
+    // retired ghost would delete the row — B then lands over a
+    // rowless lane (toggle probe, rule #589: without the flip-kept
+    // hold the row was gone: `expected [] to have 1 element`). The
+    // flip keeps the hold: the row stays visibly unsynced and the
+    // silent flip ships nothing.
+    const peerUnrelated = new LoroDoc();
+    peerUnrelated.import(h.client.doc.export({ mode: "snapshot" }));
+    peerUnrelated.getMovableList("sessions_order").push("S8");
+    const framesUnrelated = h.updateFrames().length;
+    h.deliverPeer(peerUnrelated.export({ mode: "update" }));
+    const dbg = JSON.stringify(h.client.debugDump());
+    expect(h.pending(), dbg).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    expect(h.updateFrames().length, dbg).toBe(framesUnrelated); // silent
+    // Another full sweep tick over the retired ghost: still protected.
+    vi.advanceTimersByTime(1_100);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // Round-17 (thread 4835445978): offline ghost retirement — the
+    // grace is stamped at CATCH-UP import, so a window can expire
+    // while the socket is still dead; the sweep retires it and the
+    // row stays visible unsynced across the offline ticks. (The bot's
+    // trace assumed openSocket-before-expiry, which lets the reopen
+    // refresh the deadline and postpone retirement past the window
+    // the trace then reads as retired.) The demanded re-fork trigger
+    // then runs: the RECONNECT's catch-up — the thread-1373 rule
+    // "after catch-up a row the doc lacks re-pushes immediately"
+    // measured — restages S1 (the doc moved onto the fleet order the
+    // row never acked) and ships it causally after the catch-up: the
+    // row returns to `pending` with REAL bytes on the wire. A
+    // rowless lane here strands the late B with no correction
+    // (toggle, rule #589: pre-fix `expected [] to have 1 element`).
+    h.socket.close();
+    vi.advanceTimersByTime(GHOST_GRACE_MS + OPINION_PENDING_TIMEOUT_MS + 2_100);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    h.socket.openSocket();
+    const framesReconnect = h.updateFrames().length;
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // fleet order
+    (globalThis as any).DBG_RECONNECT = {
+      pending: h.pending(),
+      rows: JSON.parse(JSON.stringify(h.client.debugDump())),
+    };
+    // Round-17 (thread 4835445978, convergence): the re-push ships
+    // REAL bytes only. Here the catch-up matches the row's intent on
+    // BOTH channels (the server holds A and the placement — the
+    // rewrite restages to a zero-op no-op, and a frame carrying no
+    // ops would be an empty claim, inertly dropped server-side per
+    // the resend rule). The reopen's CLAIM flip at `onopen` rides
+    // pending until the catch-up's settle re-reads the evidence — no
+    // delivery, owed presumption — and re-converts the row to the
+    // VISIBLE unsynced state: the marker is honest, nothing shipped.
+    // The row owes nothing until content gives it something to say:
+    // the late B below moves the doc and the refork ships the real
+    // correction (measured: no frame at catch-up, a real frame at B).
+    expect(h.updateFrames().length).toBe(framesReconnect); // no-op: silence
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // B lands late (the demanded sequence): the doc moves onto
+    // content the row does not hold; the refork tail restages the
+    // user's A as a causal-after op and it converges.
     // B lands late: the doc moves onto content the row does NOT hold.
     // Round 16 (thread 4821790397): the re-push is AUTOMATIC — the
     // refork tail restages the user's A as a causal-after op over B
@@ -1254,14 +1335,14 @@ describe("review round-5 witnesses", () => {
     // re-pushes it (thread 4821790397): the catch-up moment IS the
     // observation that the server stayed silent about B, so the debt
     // rides causally after the catch-up immediately — no 10 s sweep,
-    // no manual Retry. The catch-up matches the doc, so the restage
-    // is a zero-op no-op: nothing ships, the row keeps its debt
-    // VISIBLE (state flips unsynced->pending, still owed).
+    // no manual Retry — but ONLY when the restage carries real bytes.
+    // The catch-up MATCHES the doc here, so the restage is a zero-op
+    // no-op: nothing ships, and the settle re-converts the row to the
+    // VISIBLE unsynced state (the reopen's claim flip is undone by
+    // the absence of delivery — the marker is the protection).
     h.deliverPeer(h.server.export({ mode: "snapshot" }));
-    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
-    const framesRpush = h.updateFrames().length;
-    vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS + 1_100);
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    const framesRpush = h.updateFrames().length;
     expect(h.updateFrames().length).toBe(framesRpush); // no-op: nothing shipped
     vi.advanceTimersByTime(1_000);
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);

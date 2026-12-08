@@ -139,6 +139,15 @@ export interface PendingOpinion {
    * generation restamps `activeAttempt` with real bytes for this row.
    */
   retryHeld?: boolean;
+  /** Round-17 (thread 4835445978): the ghost span this row owes —
+   * set when a quiet-window presumption converted the row to unsynced
+   * (or migrated onto it at a rewrite). While uncovered it (a) holds
+   * the row out of every close, (b) marks the carrying send's span
+   * undecidable (`markDecided`) so no later settle can close on the
+   * presumed bytes, and (c) exempts the row from OTHER rows'
+   * presumption gating (`presumeCloses`). Coverage of the span is the
+   * only retirement. */
+  debt?: GhostRecord;
   /** Fork-local counter of `activeAttempt`'s last span end. */
   attemptCounter?: number;
   /** The fork `attemptCounter` counts within. A send whose attempt lives
@@ -268,6 +277,14 @@ export class SyncClient {
    * A: A equals the doc, but the server may hold B).
    */
   private ghosts = new Map<string, GhostRecord[]>();
+  /** Round-17 (thread 4835445978): per-key quiet-window presumptions
+   * kept AFTER the ghost retires. A retired span is an UNRESOLVED
+   * send — the server answered it with silence, never delivery — so
+   * `markDecided` treats that span as undecidable: no later settle
+   * may close a row on it ("retain the unresolved-send uncertainty
+   * across the sweep"). Coverage of the span is the only dismissal;
+   * a newer presumption under the key replaces it. */
+  private presumedSpans = new Map<string, GhostRecord | undefined>();
   /** A settle converted a close to the unsynced state (notify once). */
   private stateDirty = false;
   /**
@@ -369,6 +386,9 @@ export class SyncClient {
       // reset `sent`, so a re-fork replay re-issued the order push and
       // the server folded a DUPLICATE placement (measured: 2).
       pushThrough: prev?.pushThrough,
+      // Round-17: the owed span survives a rewrite — the bytes still
+      // left the machine whether or not the text moved on.
+      debt: prev?.debt,
     };
     this.pending.set(key, write);
     this.applyStaged(write);
@@ -394,7 +414,17 @@ export class SyncClient {
       // silent strand the unsynced state exists to prevent). Arm the
       // hold; a live-generation send carrying real bytes for THIS row
       // clears it in sendStaged.
-      if (write.state === "unsynced") write.retryHeld = true;
+      // Round-17 (threads 4834281849 / 4835445978): a row standing
+      // under a live PRESUMPTION is a live obligation — a Retry
+      // re-issues it (the flip runs; the restage re-applies the row's
+      // entry on the live fork, and `sendStaged` ships exactly the
+      // rows whose bytes are new to the doc). The hold rides the
+      // flip: a zero-op (doc-equal) restage stamps nothing and the
+      // sweep re-surfaces the row at its timeout; a real re-issue
+      // retires hold AND presumption in `sendStaged`. Pressing Retry
+      // never silences an owed row.
+      if (write.state === "unsynced" || this.presumedSpans.has(`${write.kind}:${write.id}`))
+        write.retryHeld = true;
       write.state = "pending";
       write.firstSent = Date.now();
       // Send evidence is NOT cleared here. When the socket is down a
@@ -418,8 +448,33 @@ export class SyncClient {
    * still show up synced later — CRDT reality; the discard cannot
    * un-send bytes and needs no un-stage beyond the re-fork.
    */
+  debugDump(): unknown {
+    return {
+      pending: [...this.pending.entries()].map(([k, w]) => ({
+        k,
+        state: w.state,
+        at: w.activeAttempt && { p: w.activeAttempt.peer, th: w.activeAttempt.through, g: w.activeAttempt.gen },
+        sent: w.sent.map((x) => ({ p: x.peer, th: x.through, g: x.gen })),
+        debt: w.debt && { p: w.debt.peer, th: w.debt.through, g: w.debt.gen },
+        rh: w.retryHeld === true,
+      })),
+      ghosts: [...this.ghosts.entries()].map(([k, g]) => ({ k, g: g.map((x) => ({ p: x.peer, th: x.through, g: x.gen, d: x.decideAt })) })),
+      spans: [...this.presumedSpans.entries()].map(([k, g]) => ({ k, g: g && { p: g.peer, th: g.through, g: g.gen } })),
+      gen: this.connGen,
+      cp: this.catchupPending,
+      docvv: String(this.doc.frontiersToVV(this.doc.frontiers())),
+    };
+  }
+
   discardOpinion(key: string): void {
     this.ghosts.delete(key);
+    // Round-17: discard is the user's release of the debt itself.
+    const w = this.pending.get(key);
+    if (w !== undefined) {
+      w.debt = undefined;
+      this.presumedSpans.delete(`${w.kind}:${w.id}`);
+    }
+    this.presumedSpans.delete(key);
     if (!this.pending.delete(key)) return;
     this.staging = this.doc.fork();
     this.restageAll();
@@ -487,7 +542,7 @@ export class SyncClient {
     this.staging.commit();
   }
 
-  private sendStaged(): void {
+  private sendStaged(keys?: ReadonlySet<string>): void {
     // OPEN only: a native socket still CONNECTING throws
     // InvalidStateError on send, and a stage during connect must not
     // skip the sweep/notify that follow this call. onopen re-sends the
@@ -518,6 +573,7 @@ export class SyncClient {
     // per row, not per socket).
     const docPeerFloor = from.get(peer) ?? 0;
     for (const write of this.pending.values()) {
+      if (keys !== undefined && !keys.has(write.key)) continue;
       const t = write.stagedThrough ?? 0;
       // CONTRIBUTION proof: the row's counter must advance across its
       // own ops AND sit inside the frame's span. A no-op restage
@@ -549,12 +605,75 @@ export class SyncClient {
       // evidence with a span that never carried it). The old send stays
       // in flight on the dead fork until generation/catch-up decides it
       // (strand posture: bytes decide, never intent).
+      // Round-17 (thread 4835438329): a row holding its presumed-lost
+      // DEBT (or a Retry hold) is owed regardless of the doc's
+      // content — convergence by a peer's equal value is not a
+      // delivery of the server-ack that the unsynced state demands.
+      // Its restaged ops are the owed bytes again on the fresh fork
+      // (the server never saw the original frame), so migration
+      // re-stamping is sound even when the doc already matches; the
+      // real send then earns its own echo and the row closes on true
+      // ack. Debt/hold rows skip the `attemptCounter` ceiling too:
+      // their evidence lives on the retired span, not on this fork.
+      // Round-17 (thread 4835438329): a row under a live PRESUMPTION
+      // (its dead send the quiet window decided lost) migrates even
+      // doc-equal: the flip must re-stamp the attempt lineage on the
+      // fresh fork so a REAL re-issue is ackable; the presumption
+      // retires only when the row CONSTITUTES a real contribution
+      // (sendStaged's stamp branch — a zero-op restage authoring
+      // nothing never clears it), so a silent flip keeps the row
+      // visibly unsynced. The server never saw the presumed frame, so
+      // re-stamping its bytes on the new fork is sound.
+      // Round-17 (thread 4835445978): a row under a live PRESUMPTION
+      // is owed regardless of debt/hold state — its entry must ride
+      // the next export so a real send can carry it (an entry-equal
+      // restage exports zero ops; the frame's physical span still
+      // carries the entry, and the stamp is the honest delivery
+      // claim: this row's bytes on a live-generation frame).
+      const owedRow =
+        write.debt !== undefined ||
+        write.retryHeld === true ||
+        this.presumedSpans.has(`${write.kind}:${write.id}`);
       const migrates =
-        write.attemptFork !== this.staging && !this.syncedInDoc(write);
-      if (t > (write.stagedFrom ?? 0) && (migrates || t > (write.attemptCounter ?? 0))) {
+        (write.attemptFork !== this.staging || owedRow) &&
+        (owedRow || !this.syncedInDoc(write));
+      if (
+        t > (write.stagedFrom ?? 0) &&
+        (migrates || owedRow || t > (write.attemptCounter ?? 0))
+      ) {
         // The row contributed an op to this frame: stamp its own
         // evidence. On a foreign fork with content still owed, an
         // uncovered attempt MIGRATES with the restaged ops.
+        // Round-17 (thread 4835438329): a row under a live PRESUMPTION
+        // keeps its earlier dead-send records as live ghosts. Those
+        // bytes are genuinely unproven — the server's silence decided
+        // the span lost, and a late frame of that generation could
+        // still flip the doc under any close. They re-enter the ghost
+        // model with their ORIGINAL stamps: the window ages them out
+        // (the settle's `s.gen < connGen` arms), a late echo covering
+        // them retires them with coverage — and while live they hold
+        // every close (the same gate that protected the pre-presumption
+        // row), which is what keeps the unsynced conversion standing
+        // after a flip converted the debt into a send attempt.
+        if (this.presumedSpans.has(`${write.kind}:${write.id}`)) {
+          const gd = Date.now() + GHOST_GRACE_MS;
+          this.ghosts.set(`${write.kind}:${write.id}`, [
+            ...write.sent.map((x) => ({
+              ...x,
+              text: write.text,
+              orderInsert: write.orderInsert,
+              decideAt: gd,
+            })),
+            {
+              peer,
+              through: t,
+              gen: this.connGen,
+              text: write.text,
+              orderInsert: write.orderInsert,
+              decideAt: gd,
+            },
+          ]);
+        }
         write.sent = [{ peer, through: t, gen: this.connGen }];
         write.attemptCounter =
           write.attemptFork === this.staging
@@ -566,7 +685,29 @@ export class SyncClient {
         // evidence — the retry hold retires; the attempt decides
         // itself. sendStaged is OPEN-only and stamps the current
         // generation, so reaching here proves bytes went out now.
+        // Round-17 (thread 4835438329): the same rule retires the
+        // presumed-lost DEBT — real bytes of this row went out on a
+        // live socket; the debt is owed no more than the hold. A
+        // zero-op flip authoring no op never reaches this site, so a
+        // silent flip keeps its hold (the row stays visibly unsynced).
+        // Round-17 (thread 4835445978): the presumption retires when
+        // the row's CONTENT ships — this branch stamps only rows that
+        // contributed a REAL op this frame (migrates or advanced the
+        // counter past the fork's staging), so the owed intent is on
+        // the wire. `attempt`-span-advance rows (the else-if below)
+        // keep the presumption: their export can be zero-op, and the
+        // span only carries the owed CONTENT when the fork still holds
+        // it (same-fork); a fresh fork's span carries nothing.
         write.retryHeld = undefined;
+        // Round-17 (threads 4835438329 / 4835445978): a REAL
+        // contribution on a live send is a delivery attempt with
+        // this row's entry physically in the frame — the honest
+        // retirement of the presumption (the server's silence is
+        // answered by bytes that carry the content). Honest bound:
+        // a zero-op flip never reaches this branch; a frame the
+        // server later rejects leaves the settle's undelivered rule
+        // to re-convert the row.
+        this.presumedSpans.delete(`${write.kind}:${write.id}`);
       } else if (
         sameFork &&
         write.attemptFork === this.staging &&
@@ -575,6 +716,10 @@ export class SyncClient {
         write.activeAttempt.gen === this.connGen &&
         !this.docCovered(write.activeAttempt)
       ) {
+        // (branch body below) a same-fork span rides the frame; the
+        // presumption is NOT retired here — the export may carry no
+        // op for the row and the fork's content may already differ
+        // from the row's intent.
         // Attempt-span bookkeeping (same fork only): a later export
         // from THIS fork is a strict superset — it carries the owed
         // bytes again — so while uncovered, the attempt advances with
@@ -618,6 +763,10 @@ export class SyncClient {
           write.pushThrough = { peer, through: po.through, gen: this.connGen };
       }
     }
+    // A scoped send carries the OTHER rows' staged ops as frame payload
+    // regardless of the stamp filter — delivering them without letting
+    // them stamp would fake-ack them; their own path re-sends (round-17,
+    // thread 4835445978: the re-push must never ack a different row).
     const frame = new Uint8Array(1 + update.length);
     frame[0] = TAG_UPDATE;
     frame.set(update, 1);
@@ -674,9 +823,142 @@ export class SyncClient {
       // acks a send strictly LATER than every dead-generation ghost,
       // so a late-landing ghost loses the LWW fold by construction and
       // cannot strand content the acked write doesn't already hold.
-      const ghostVerdict = this.ghostOutcome(key, (s) =>
+      // Round-17 (thread 4835445978): the row's PRESUMED-LOST debt
+      // (its ghost retired on the quiet-window silence, never on
+      // delivery) holds the row visible until the owed bytes'
+      // equivalent actually ships. Retirement requires the span to be
+      // covered on the doc AND a LIVE-generation send of this row to
+      // have covered too: the re-issued write's echo — or the same
+      // staging fork's superset reaching the doc, which physically
+      // carries everything the fork ever staged, the owed bytes
+      // included.
+      if (write.debt !== undefined) {
+        // The doc's coverage of the retired span is NOT delivery: a
+        // span covers by LAMPORT ORDER, so a peer's causally-LATER op
+        // at the same key (the late B landing as a live update) makes
+        // the doc's VV span-cover the owed range while the server
+        // never saw the presumed frame. Retirement requires THIS ROW's
+        // own live-generation send to reach the doc — the real
+        // re-issue's stamped span (which physically carries the owed
+        // content on a fresh fork) — or, impossibly-late-but-honest,
+        // the debt's own fork delivering. Either way the stamp must
+        // be REAL (set by sendStaged's contribution gate, gen live).
+        // A stamp earned by a REAL contribution (sendStaged's gate
+        // stamps only rows whose own ops rode the frame) on the LIVE
+        // generation, delivered. `stagedFrom` marks real authorship,
+        // so a zero-op restage's inherited span never qualifies.
+        // Round-17 fix: retirement requires THIS ROW's own
+        // live-generation send (stamped by a REAL contribution —
+        // sendStaged stamps migration/contribution rows only) to have
+        // LANDED in the doc. Coverage of the row's current attempt is
+        // the honest evidence: the attempt's span physically carries
+        // the row's content (the fork staged it) and reaching the doc
+        // means the server imported the frame that carried it.
+        const debtRealSend =
+          write.activeAttempt !== undefined &&
+          write.activeAttempt.gen === this.connGen &&
+          this.syncedInDoc(write) &&
+          (vv.get(write.activeAttempt.peer) ?? 0) >= write.activeAttempt.through;
+        const debtSelfLanded =
+          (vv.get(write.debt.peer) ?? 0) >= write.debt.through &&
+          write.activeAttempt !== undefined &&
+          write.activeAttempt.peer === write.debt.peer &&
+          write.activeAttempt.through >= write.debt.through &&
+          write.activeAttempt.gen === this.connGen;
+        if (debtRealSend || debtSelfLanded) {
+          write.debt = undefined;
+          this.presumedSpans.delete(key);
+        }
+      }
+      // Round-17: the retained-span consultation runs BEFORE the
+      // retire — `ghostOutcome` deletes the ghost record, and once
+      // deleted `presumedLost` reads false forever, so a row standing
+      // over an UNDELIVERED presumption must be judged against the
+      // retained span first, or the settle closes it silently (the
+      // exact strand the conversion exists to prevent).
+      // Round-17 (thread 4835445978): an owed presumption is a live
+      // obligation on the key — retired only on delivery evidence
+      // (see `presumptionOwed`). Consulted BEFORE `ghostOutcome`
+      // retires the ghost record: once deleted, `presumedLost` reads
+      // false forever, so a row standing over an owed presumption
+      // must be judged against the retained span first, or the
+      // settle closes it silently — the exact strand the conversion
+      // exists to prevent.
+      const retainedBefore = this.presumedSpans.get(key);
+      const undeliveredBefore =
+        retainedBefore !== undefined && this.presumptionOwed(key, retainedBefore);
+      if (retainedBefore !== undefined && !undeliveredBefore)
+        this.presumedSpans.delete(key);
+      let ghostVerdict = this.ghostOutcome(key, (s) =>
         (vv.get(s.peer) ?? 0) >= s.through,
       );
+      // The retained presumption supplies the CONVERSION evidence
+      // (`presumedLost`/`presumed`) — a row standing over an
+      // undelivered presumption surfaces unsynced instead of closing.
+      // It does NOT touch `settled`: after the window the presumption
+      // is RETIRED (no live ghost), so the dead-bytes gate is open and
+      // the row's closes stay reachable; the unsyncedHold is what
+      // keeps it from deleting itself (measured: overriding `settled`
+      // to true froze every later close of the row — the row stranded
+      // unsynced for good).
+      if (
+        undeliveredBefore &&
+        !ghostVerdict.presumedLost &&
+        ghostVerdict.presumed === undefined
+      ) {
+        ghostVerdict = {
+          settled: ghostVerdict.settled,
+          presumedLost: true,
+          presumed: retainedBefore,
+        };
+      }
+      // Round-17 (thread 4835438329): the presumption is a KEY-level
+      // fact that OUTLIVES its ghost record — after the convert (or
+      // any retire), a later settle re-reads the retained span so the
+      // unsynced row's `presumedLost` holds and the row cannot close
+      // silently over a late frame. Delivery retires the span (the
+      // coverage close and the real-send clear below).
+      if (
+        ghostVerdict.settled &&
+        ghostVerdict.presumed === undefined &&
+        !ghostVerdict.presumedLost
+      ) {
+        const retained = this.presumedSpans.get(key);
+        // Round-17 (thread 4835445978): LAMPORT coverage is NOT
+        // delivery of the owed bytes. A span covers a range when the
+        // doc contains an op at that counter OR any LATER one — a
+        // peer's causally-later write at the same key (the late B
+        // landing as a live update) makes the doc's VV "cover" the
+        // presumed span while the server never saw the presumed
+        // frame at all. The presumption re-publishes on UNDELIVERED
+        // spans only, judged on the CONTENT: the doc holds the key's
+        // presumed value (the entry the owed frame carried), or the
+        // span's op content is unknown to the doc (a value the doc
+        // never held — conservatively publish: silence + absent means
+        // unproven).
+        const owed = retained !== undefined && this.presumptionOwed(key, retained);
+        if (retained !== undefined && owed) {
+          ghostVerdict = {
+            settled: true,
+            presumedLost: true,
+            presumed: retained,
+          };
+        }
+      }
+      // A coverage close clears the key's presumption outright: the
+      // lane state absorbs the late bytes and the owed content is
+      // proven delivered — nothing unresolved remains under the key.
+      // Only a FRESH presumption opens the gate; an inert retire
+      // clears it. (Refresh-per-settle would let a later no-ghost
+      // settle re-publish the span and re-open a closed debt —
+      // measured: the ghost-dead-socket close regressed.)
+      // The gate (an UNCOVERED presumption, whatever its row) blocks
+      // other rows' dead-bytes closes under this key; a COVERED
+      // presumption gates nothing — delivery happened. Debt clearing
+      // must clear the gate too: an unsynced row closed by a real
+      // send's coverage keeps the key's span published otherwise,
+      // dead-locking sibling rows' dead-bytes closes forever.
+      if (ghostVerdict.presumed) this.presumedSpans.set(key, ghostVerdict.presumed);
       const ghostGateHolds = ghostVerdict.settled;
       // Round-13 (thread 4828309073): an UNSYNCED row survives every
       // later settle — the converting close also deletes the ghost, so
@@ -685,7 +967,15 @@ export class SyncClient {
       // Only DELIVERY evidence (the row's own bytes covered) closes an
       // unsynced row; the user's Retry re-arms the normal paths.
       const unsyncedHold =
-        (write.state === "unsynced" || write.retryHeld === true) && !bytesLanded;
+        (write.state === "unsynced" ||
+          write.retryHeld === true ||
+          // Round-17 (thread 4835438329): a flipped-back unsynced row
+          // (repush / Retry transitions clear the state for the
+          // restage) keeps its presumed-lost debt as a hold — a flip
+          // is an intention to send, not delivery evidence. The hold
+          // retires with a real live send (sendStaged) or coverage.
+          write.debt !== undefined) &&
+        !bytesLanded;
       if (
         write.activeAttempt !== undefined &&
         (bytesLanded || ((diedWithIntentHeld || attemptDead) && ghostGateHolds)) &&
@@ -697,6 +987,7 @@ export class SyncClient {
         // text-only row's attempt span physically cannot carry an
         // order push (no such op was authored), so the placement
         // obligation only gates rows that ever authored one.
+        const owed = ghostVerdict.presumed;
         if ((ghostVerdict.presumedLost || unsyncedHold) && !bytesLanded) {
           // Round-12 (thread 4828309073): the ghost retired on the
           // quiet-window PRESUMPTION, not on delivery evidence — a
@@ -712,7 +1003,18 @@ export class SyncClient {
           write.state = "unsynced";
           this.stateDirty = true;
         } else {
-          this.pending.delete(key);
+          // DELIVERY evidence closed this row (coverage, or the dead
+          // attempt's span physically carried the bytes and the doc
+          // holds the content). A debt of the row's OWN retired
+          // presumption retires with the delivery — the user's intent
+          // shipped. (No foreign-ghost gate here: round-16 established
+          // a coverage close needs no ghost gate; a foreign ghost
+          // under the key is its row's debt, held there.)
+          if (bytesLanded) this.presumedSpans.delete(key);
+          if (ghostVerdict.presumedLost || unsyncedHold) {
+            write.state = "unsynced";
+            this.stateDirty = true;
+          } else this.pending.delete(key);
         }
       }
       // Already-synced no-ops settle without an ack or a socket: a
@@ -729,7 +1031,8 @@ export class SyncClient {
       else if (
         !skipNoOpSettle &&
         ghostVerdict.settled &&
-        (write.activeAttempt === undefined || this.markDecided(write.activeAttempt, vv)) &&
+        (write.activeAttempt === undefined ||
+          this.markDecided(key, write.activeAttempt, vv)) &&
         this.syncedInDoc(write)
       ) {
         // Same honesty rule as the close above: a no-op row whose ghost
@@ -737,7 +1040,12 @@ export class SyncClient {
         // were PRESUMED lost, never proven) stays visible as unsynced
         // rather than silently vanishing under a possible late flip.
         if (ghostVerdict.presumedLost || unsyncedHold) {
+          // Round-17 (thread 4835438329): an unsynced/hold/debt row
+          // whose restage ships NOTHING stays visibly unsynced — B's
+          // silent flip must not delete owed intent (the fleet would
+          // sit on the late value with no correction pending).
           write.state = "unsynced";
+          write.debt = ghostVerdict.presumed ?? write.debt;
           this.stateDirty = true;
         } else this.pending.delete(key);
       }
@@ -809,9 +1117,22 @@ export class SyncClient {
   ): {
     settled: boolean;
     presumedLost: boolean;
+    /** The ghost retired WITHOUT coverage — its span stays owed
+     * under that key until its bytes land (round-17). */
+    presumed?: GhostRecord;
   } {
     const g = this.ghosts.get(key);
-    if (g === undefined || g.length === 0) return { settled: true, presumedLost: false };
+    // Round-17 (thread 4835445978): a retired WITHOUT-coverage ghost
+    // is an UNRESOLVED send — the server answered the frame with
+    // silence, never with delivery. Record the presumption on the
+    // ghost's own span: `markDecided` then treats that span as
+    // undecidable forever, so no later settle can close a row on the
+    // retired mark ("retain the unresolved-send uncertainty across
+    // the sweep"). Coverage of the span remains the ONLY exit — the
+    // ghost itself is deleted by the retire, so this does not hold
+    // the gate; it holds the ROW.
+    if (g === undefined || g.length === 0)
+      return { settled: true, presumedLost: false };
     // A ghost is inert only when its BYTES are decided: COVERED by the
     // doc (its frame echoed), or a DEAD GENERATION past this
     // generation's catch-up AND past its quiet window (an uncovered
@@ -831,12 +1152,27 @@ export class SyncClient {
             now >= s.decideAt),
       )
     ) {
+      const presumed = g.find((s) => !covered(s));
+      if (presumed !== undefined) {
+        // Round-17: the presumption's ghost carries the row's INTENT
+        // (ghosts are built from the superseded row), so the
+        // delivery judgment can ask the content question even when
+        // the row closed in the same settle.
+        this.presumedSpans.set(key, presumed);
+      }
       this.ghosts.delete(key);
       return {
         settled: true,
         // At least one record retired WITHOUT coverage evidence ⇒ the
         // quiet-window presumption decided it.
+        // KEY-level honesty: once a send under this key was presumed
+        // lost and never proven delivered, no settle under the key
+        // may close a row silently — a late frame can still flip the
+        // doc. The presumption ends with DELIVERY evidence (the span
+        // covered by a real send, see the settle's retire) or the
+        // user's discard/Retry.
         presumedLost: g.some((s) => !covered(s)),
+        presumed,
       };
     }
     return { settled: false, presumedLost: false };
@@ -959,14 +1295,97 @@ export class SyncClient {
     // echo could outrank a fresh push. Park them through the refork;
     // their window decides them, the next reconnect ships them.
     let any = false;
+    const flips = new Set<string>();
     for (const [key, write] of this.pending) {
-      if (write.state !== "unsynced") continue;
+      // Round-17: the reopen now flips held rows to `pending` with
+      // their hold armed (the reopen is the automatic Retry — the
+      // claim, not the evidence), so the owed set here is unsynced
+      // rows PLUS rows whose hold/debt/presumption rides the flip:
+      // those still owe a real re-issue. A plainly-pending row owes
+      // nothing and is left alone.
+      if (
+        write.state !== "unsynced" &&
+        write.retryHeld !== true &&
+        write.debt === undefined &&
+        !this.presumedSpans.has(key)
+      )
+        continue;
       // Ghost records still present ⇒ the bytes are NOT yet decided
       // (inside the quiet window): a fresh push could be outranked by
       // the late echo. The window decides it; the row stays visible.
-      if (this.ghosts.has(key)) continue;
+      // Round-17 (thread 4835445978): release when every ghost under
+      // the key carried the row's CURRENT intent — a late echo of
+      // those bytes loses nothing to the identical re-issue (same
+      // content, the higher Lamport of the fresh push simply wins the
+      // fold), while the doc moving OFF that content means the
+      // correction must ride now; a ghost of a DIFFERENT intent stays
+      // parked (the outrank race is real there).
+      const g = this.ghosts.get(key);
+      if (g !== undefined && !g.every((r) => r.text === write.text)) continue;
+      if (write.pushThrough !== undefined && this.sendInFlight(write)) {
+        // The row's placement push is STILL in flight: restaging on
+        // the fresh fork re-authors the order push (the `applyStaged`
+        // push gate cannot see the op — it was authored by the
+        // superseded send, not by the doc) and the replayed frame
+        // makes the server fold a DUPLICATE placement. Park the row
+        // through the refork like an undecided ghost; its own ack
+        // settles it and the next window re-pushes it (round-17,
+        // thread 4835445978 step 1 — the discard re-fork IS the
+        // trigger).
+        continue;
+      }
+      // Round-17 (threads 4835438329 / 4835445978): a row under a
+      // RETIRED PRESUMPTION whose CONTENT still sits in the doc (the
+      // server never saw the frame; our own bytes are what the
+      // catch-up matched) re-pushes SILENTLY: re-enter the ghost
+      // model as a live send of the CURRENT generation with a fresh
+      // quiet window — the same protection a dead send gets inside
+      // its window (close-holds, no fake send). No flip, no stamp: a
+      // doc-matching restage would export zero ops and its stamp
+      // would retire the presumption on a frame that carries nothing
+      // — a fake answer to the server's silence (measured: exactly
+      // what stranded the row). The row stays VISIBLE unsynced; the
+      // presumption retires on the first evidence that actually
+      // speaks: coverage (the late echo of the original send, or the
+      // delivery of a real re-issue), or the window re-presuming.
+      // A presumption whose CONTENT the doc no longer holds (the
+      // late B landed) flips instead: the restage is a REAL op and
+      // ships through the normal path.
+      // Round-17 (thread 4835445978, convergence): the flip pays only
+      // when the restage has REAL bytes to ship — the doc no longer
+      // holds the row's intent (the late B landed, or the catch-up
+      // moved placement the row never acked). When the doc still
+      // MATCHES the row, the restage is a zero-op no-op: a flip would
+      // spend the visible unsynced marker on a claim that ships
+      // nothing (measured: unrelated updates churned owed rows into
+      // hold-less-looking pending), so the row keeps its unsynced
+      // visibility and owes the real re-issue; it flips the moment
+      // content gives it something to say.
+      // Round-17 (thread 4835445978, convergence): the flip claims a
+      // live re-push, so it pays when the restage has REAL bytes (the
+      // doc no longer holds the row's intent — the late correction
+      // landed) OR the frame is this generation's CATCH-UP (the
+      // observation that the server stayed silent; the reopen claim
+      // then rides `pending` with the hold until the timeout sweep
+      // re-surfaces it). A mid-stream unrelated update over a
+      // content-matching unsynced row flips nothing: the row keeps
+      // its visible marker and owes nothing new (measured: unrelated
+      // churn flipped owed rows into plain-looking pending).
+      // Round-17 (thread 4835445978, convergence): the flip claims a
+      // live re-push and pays ONLY with real bytes — the doc no
+      // longer holds the row's intent (the late correction moved it).
+      // A content-matching restage exports no op (the VV floor makes
+      // that exact), so flipping it would spend the visible unsynced
+      // marker on an empty claim; such rows keep their visibility and
+      // owe nothing until content changes. The reopen's own flip at
+      // `onopen` (the retry CLAIM, hold-armed) covers the catch-up
+      // moment; the timeout sweep re-surfaces anything unanswered.
       any = true;
-      write.state = "pending";
+      write.retryHeld = true;
+      if (!this.syncedInDoc(write)) {
+        flips.add(key);
+        write.state = "pending";
+      }
     }
     if (!any) return;
     // Restage on the post-catch-up doc so any real op rides causally
@@ -978,7 +1397,34 @@ export class SyncClient {
     // live-generation evidence.
     this.staging = this.doc.fork();
     this.restageAll();
-    this.sendStaged();
+    // Round-17 (thread 4835445978): send the flipped rows ONLY. Their
+    // real re-issue stamps normally (an eligible row whose content the
+    // doc lacks exports a REAL op over the doc-VV floor — the late-B
+    // legs re-push this way); an ineligible row's zero-op restage ships
+    // nothing and keeps its hold visible.
+    this.sendStaged(flips);
+    // Round-17 (thread 4835438329): a flip is a CLAIM to retry, not
+    // evidence. When the restage was a zero-op no-op nothing shipped
+    // and `sendStaged` stamped nothing — the hold (armed by Retry or
+    // reopen) survives, so the row goes back to VISIBLE unsynced.
+    // Flipping it to hold-less pending exposed it to every later
+    // settle: an UNRELATED update's settle deleted the row on the
+    // retired ghost, and the late B then overwrote the lane with no
+    // correction — the strand re-opened through the re-push itself.
+    // A real re-issue clears the hold in `sendStaged` (new bytes on a
+    // live generation — stamped or span-advanced), and the normal ack
+    // path owns that row from there: the flip to `pending` STICKS and
+    // the timeout sweep re-surfaces it if the bytes go unanswered.
+    // (A doc-equal restage exports no op — the VV floor makes that
+    // exact — but its span still physically carries every earlier
+    // same-fork op, so an attempt rides the frame legitimately; the
+    // silent case keeps its evidence through the span-advance or the
+    // earlier held stamp.)
+    for (const key of flips) {
+      const write = this.pending.get(key);
+      if (write !== undefined && write.state === "pending" && write.retryHeld === true)
+        write.firstSent = Date.now();
+    }
     if (this.stateDirty) {
       this.stateDirty = false;
       this.handlers.onChange();
@@ -998,6 +1444,59 @@ export class SyncClient {
         if (s.gen < this.connGen && s.decideAt === undefined) s.decideAt = decideAt;
   }
 
+  /**
+   * Does the syncing doc hold the presumed span's CONTENT? The
+   * presumption belongs to a KEY; the frame it covered carried the
+   * lane entries as they were on the authoring fork. Coverage by
+   * LAMPORT ORDER (`vv >= through`) is no evidence those bytes
+   * arrived — a later op at the same counter range from any peer
+   * satisfies it. This is the content question: the doc's current
+   * lane entries are a superset of nothing knowable post-hoc, so the
+   * judgment is the observable one — did the presumed frame's write
+   * reach the doc, i.e. does the doc now hold the value the row
+   * carried (`write.text` for the row the presumption was born on).
+   * Called from the settle, which has the row.
+   */
+
+  /**
+   * Is a retained PRESUMPTION still OWED? (Round 17, thread
+   * 4835445978.) LAMPORT coverage (`vv >= through`) is no evidence of
+   * delivery — any causally-later op at the same key makes the doc's
+   * VV cover the presumed counters while the server may never have
+   * seen the presumed frame. The honest evidence differs by row:
+   *
+   * * Row OPEN under the key: the presumed frame is an earlier
+   *   attempt of the same obligation; owed until the row's own
+   *   LIVE-generation send lands (its span carries the re-issued
+   *   content, causally after the presumed bytes — the fold is
+   *   decided the moment that delivery lands).
+   * * Row CLOSED under the key: no later intent exists, so the doc's
+   *   content at the key judges: presumed entry present = the bytes
+   *   DID land (the silence was an ack gap); entry absent = the
+   *   silence stands and the obligation survives.
+   */
+  private presumptionOwed(key: string, s: GhostRecord): boolean {
+    const write = this.pending.get(key);
+    if (write !== undefined) {
+      const vv = this.doc.frontiersToVV(this.doc.frontiers());
+      return !(
+        write.activeAttempt !== undefined &&
+        write.activeAttempt.gen === this.connGen &&
+        !this.catchupPending &&
+        (vv.get(write.activeAttempt.peer) ?? 0) >= write.activeAttempt.through
+      );
+    }
+    const [kind, id] = key.split(":") as ["projects" | "sessions", string];
+    if (this.doc.getMap(kind).get(id) !== s.text) return true;
+    if (s.orderInsert) {
+      const list = this.doc.getMovableList<string>(
+        kind === "projects" ? "projects_order" : "sessions_order",
+      );
+      if (!list.toArray().map(String).includes(id)) return true;
+    }
+    return false;
+  }
+
   private docCovered(s: { peer: PeerID; through: number }): boolean {
     const vv = this.doc.frontiersToVV(this.doc.frontiers());
     return (vv.get(s.peer) ?? 0) >= s.through;
@@ -1011,9 +1510,25 @@ export class SyncClient {
    * means those bytes died with its socket and can never echo.
    */
   private markDecided(
+    key: string,
     s: { peer: PeerID; through: number; gen: number },
     vv: { get(peer: PeerID): number | undefined },
   ): boolean {
+    // Round-17 (thread 4835445978): a send the quiet window PRESUMED
+    // lost is not decided by the generation aging out — silence is
+    // not delivery, and the presumption stands until the span's own
+    // bytes land in the doc.
+    // Round-17 (thread 4835445978): same content rule — a presumed
+    // span is decided by DELIVERY of its bytes, not by generation
+    // age or a LAMPORT-later op at the key covering the counter.
+    const presumed = this.presumedSpans.get(key);
+    if (
+      presumed !== undefined &&
+      s.peer === presumed.peer &&
+      s.through === presumed.through &&
+      this.presumptionOwed(key, presumed)
+    )
+      return false;
     return (
       (vv.get(s.peer) ?? 0) >= s.through ||
       (s.gen < this.connGen && !this.catchupPending)
@@ -1221,8 +1736,26 @@ export class SyncClient {
       // whose grace retired its ghost keeps its hold — if the restage
       // carries no bytes, no delivery evidence exists to earn a close.
       if (this.pending.size > 0) {
-        for (const write of this.pending.values()) {
-          if (write.state === "unsynced") write.retryHeld = true;
+        for (const [key, write] of this.pending) {
+          // Round-17 (threads 4835438329 / 4835445978 / 4834281849):
+          // the reopen is the automatic Retry. The hold (armed here,
+          // retired only by a live-generation REAL send in
+          // `sendStaged`) protects rows whose bytes are unproven:
+          // unsynced rows, rows carrying a presumed-lost debt, and
+          // rows standing under a live PRESUMPTION (the quiet window
+          // answered the server's frame with silence). The flip to
+          // `pending` runs for every row — the reopen is a retry
+          // CLAIM, and the visible states ride the hold: an owed row
+          // that ships nothing re-surfaces unsynced at the timeout
+          // sweep (never silently closed: the settle converts
+          // dead-bytes closes to the unsynced posture while the
+          // presumption or hold stands).
+          if (
+            write.state === "unsynced" ||
+            write.debt !== undefined ||
+            this.presumedSpans.has(`${write.kind}:${write.id}`)
+          )
+            write.retryHeld = true;
           write.state = "pending";
           write.firstSent = Date.now();
         }
@@ -1250,7 +1783,8 @@ export class SyncClient {
         // proven undeliverable once the doc holds everything the
         // server could still deliver — and the ghost quiet window
         // starts here (round-10, thread 67356).
-        if (this.catchupPending) this.stampGhostGrace();
+        const wasCatchup = this.catchupPending;
+        if (wasCatchup) this.stampGhostGrace();
         this.catchupPending = false;
         this.refreshOrder();
         // Rebase BEFORE deciding tip moves: a catch-up frame can place
