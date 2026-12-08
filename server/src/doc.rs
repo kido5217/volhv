@@ -396,10 +396,14 @@ impl DocService {
         // container-clean update proceeds to schema validation — and it
         // MUST persist, or the author's later frames pend on the dropped
         // ops). The crafted zero-effect shapes this admits — deletes of
-        // nonexistent keys, equal-value sets — are zero-effect against
-        // the state they merge into, but the recorded op keeps its
-        // (lamport, peer) fold rank exactly like a mandated-persisted
-        // lane loser: a concurrent lower-ranked write can lose to it.
+        // nonexistent keys, sets equal to the MERGE TARGET — are
+        // zero-effect against the state they merge into, yet the
+        // recorded op keeps its (lamport, peer) fold rank exactly like
+        // a mandated-persisted lane loser: a concurrent lower-ranked
+        // write can lose to it. (An equal-value set against the AUTHOR's
+        // own current value never reaches a frame at all: the facade's
+        // insert skips it — txn.rs `skip_unchanged_map` returns Ok with
+        // no op recorded, so there is nothing to rank.)
         // Crafted frames with real bite still sever on the visible
         // channels: every set+delete net-zero pair contains a visible
         // insertion (deletes emit no diff), root materialization changes

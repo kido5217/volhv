@@ -1122,6 +1122,53 @@ describe("review round-5 witnesses", () => {
     expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
   });
 
+  test("Retry before the late bytes land keeps the row visible and still converges", () => {
+    // Round-15 (thread 4831481147): grace expiry retired the ghost and
+    // surfaced the row unsynced; the late B has NOT arrived yet. Retry
+    // flips the state to pending — and the staged content matches the
+    // doc, so the retry sends NOTHING. Pre-fix, settlePending then
+    // closed the row on the undecided dead attempt (ghost gone ⇒ no
+    // presumption), and B's later arrival overwrote the user's intent
+    // with no row left to reissue. The fix arms a retry hold: it
+    // survives until a live send carries REAL ops for this row, and a
+    // late landing re-stages a causal-after op that reissues and
+    // converges the fleet.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo(); // A synced
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B sent, unread
+    const bFrame = h.updateFrames().slice(-1)[0]!;
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // doc-matching rewrite
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2 (offline)
+    h.socket.openSocket();
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // pre-B state = A
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100); // grace elapses → unsynced
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // RETRY BEFORE B ARRIVES. The retry cannot produce a correction
+    // (content matches the doc), and the ghost is gone — the hold must
+    // convert the row straight back to unsynced instead of closing it.
+    // (Toggle probe, rule #589: without the hold the row silently
+    // disappears here — `expected [] to have 1 element` — and the
+    // convergence legs below fail on B-stranded state.)
+    h.client.retryOpinions();
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // B lands late: the doc moves onto content the row does NOT hold;
+    // the refork restages the user's A as a causal-after op and the
+    // auto-push reissues it on the live generation — new bytes, so the
+    // hold retires and the normal ack path takes over.
+    h.server.import(bFrame);
+    h.deliverPeer(bFrame);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
   test("a matching-document offline rewrite cannot settle before its accepted predecessor is decided", () => {
     // Round-10 (thread 69246): the same-value rewrite that RESTORES the
     // doc's current value reuses the row's send record (sameObligation)

@@ -115,6 +115,15 @@ export interface PendingOpinion {
    * holds a superseded value whose bytes echoed instead).
    */
   activeAttempt?: { peer: PeerID; through: number; gen: number };
+  /**
+   * Set by Retry on a row whose previous state was `unsynced` (round-15,
+   * thread 4831481147): the retry flipped the state to `pending`, which
+   * alone would drop the unsynced hold — and when the staged content
+   * matches the doc the retry sends NO bytes, so no new evidence exists
+   * to earn a close. The hold survives until a send on the live
+   * generation restamps `activeAttempt` with real bytes for this row.
+   */
+  retryHeld?: boolean;
   /** Fork-local counter of `activeAttempt`'s last span end. */
   attemptCounter?: number;
   /** The fork `attemptCounter` counts within. A send whose attempt lives
@@ -376,6 +385,16 @@ export class SyncClient {
   retryOpinions(keys?: string[]): void {
     for (const write of this.pending.values()) {
       if (keys !== undefined && !keys.includes(write.key)) continue;
+      // Round-15 (thread 4831481147): an unsynced row's bytes are
+      // UNRESOLVED — grace presumed them lost, or the timeout never saw
+      // an ack. Flipping the state to "pending" removes the unsynced
+      // hold, and if the staged content matches the doc this retry
+      // sends nothing: settlePending would then close the row on the
+      // undecided dead attempt before late bytes can land (the exact
+      // silent strand the unsynced state exists to prevent). Arm the
+      // hold; a live-generation send carrying real bytes for THIS row
+      // clears it in sendStaged.
+      if (write.state === "unsynced") write.retryHeld = true;
       write.state = "pending";
       write.firstSent = Date.now();
       // Send evidence is NOT cleared here. When the socket is down a
@@ -543,6 +562,11 @@ export class SyncClient {
             : t;
         write.attemptFork = this.staging;
         write.activeAttempt = { peer, through: t, gen: this.connGen };
+        // Round-15: a live send carrying REAL ops for this row is new
+        // evidence — the retry hold retires; the attempt decides
+        // itself. sendStaged is OPEN-only and stamps the current
+        // generation, so reaching here proves bytes went out now.
+        write.retryHeld = undefined;
       } else if (
         sameFork &&
         write.attemptFork === this.staging &&
@@ -660,7 +684,8 @@ export class SyncClient {
       // dead-bytes close deleted the row silently on the next sweep.
       // Only DELIVERY evidence (the row's own bytes covered) closes an
       // unsynced row; the user's Retry re-arms the normal paths.
-      const unsyncedHold = write.state === "unsynced" && !bytesLanded;
+      const unsyncedHold =
+        (write.state === "unsynced" || write.retryHeld === true) && !bytesLanded;
       if (
         write.activeAttempt !== undefined &&
         (bytesLanded || ((diedWithIntentHeld || attemptDead) && ghostGateHolds)) &&
