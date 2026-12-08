@@ -19,8 +19,8 @@ use crate::store::{Block, BlockDraft, BlockStore, StoreError};
 use loro::awareness::EphemeralStore;
 use loro::event::DiffEvent;
 use loro::{LoroDoc, LoroError, LoroValue, Subscription};
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
@@ -116,11 +116,25 @@ pub struct DocService {
     /// opinion lane's path validator admits only continuations of these.
     /// Immutable after construction — settings resolve once at boot.
     project_roots: Vec<std::path::PathBuf>,
-    /// Opinion-lane frames admitted but not yet committed+relayed — see
-    /// [`DocService::opinion_arrived`] and the drain in [`DocService::join_snapshot`].
-    opinion_inflight: Arc<AtomicUsize>,
-    /// Notified whenever `opinion_inflight` reaches zero.
+    /// Admission sequence for opinion-lane frames: [`DocService::opinion_arrived`]
+    /// claims the next number, and [`DocService::join_snapshot`] reads the
+    /// counter as its drain watermark — admissions claimed before the
+    /// watermark are drained; admissions after it ride live delivery to the
+    /// already-registered subscriber and never block a join (thread 746,
+    /// PR #21 round 19).
+    opinion_seq: Arc<AtomicU64>,
+    /// Admissions completed out of order: finished seqs below the
+    /// completion floor are removed as the floor advances past them.
+    opinion_completed: Arc<Mutex<BTreeSet<u64>>>,
+    /// Completion floor: every admission with seq below it has finished.
+    opinion_floor: Arc<AtomicU64>,
+    /// Notified whenever the completion floor advances.
     opinion_idle: Arc<tokio::sync::Notify>,
+    /// Clock the WS reader's opinion-rate accounting reads (see
+    /// [`DocService::opinion_now`]). System clock in production; tests
+    /// install a manual one so burst boundaries are structural rather
+    /// than latency-dependent (PR #21 round 19).
+    opinion_clock: Arc<dyn (Fn() -> std::time::Instant) + Send + Sync>,
 }
 
 impl DocService {
@@ -190,8 +204,11 @@ impl DocService {
             recovery_required: AtomicBool::new(false),
             recent_failures: Mutex::new(VecDeque::new()),
             project_roots: Vec::new(),
-            opinion_inflight: Arc::new(AtomicUsize::new(0)),
+            opinion_seq: Arc::new(AtomicU64::new(0)),
+            opinion_completed: Arc::new(Mutex::new(BTreeSet::new())),
+            opinion_floor: Arc::new(AtomicU64::new(0)),
             opinion_idle: Arc::new(tokio::sync::Notify::new()),
+            opinion_clock: Arc::new(std::time::Instant::now),
         })
     }
 
@@ -201,6 +218,24 @@ impl DocService {
     /// swaps the list the next schema pass reads.
     pub fn with_project_roots(&mut self, roots: Vec<std::path::PathBuf>) {
         self.project_roots = roots;
+    }
+
+    /// The reader clock for opinion-rate accounting. Every use site
+    /// reads it through here — never `Instant::now()` directly — so a
+    /// test can install a manual clock and make the burst/refill
+    /// boundary exact. Test seam only; production never calls the
+    /// setter, leaving the system clock.
+    pub fn opinion_now(&self) -> std::time::Instant {
+        (self.opinion_clock)()
+    }
+
+    /// Construction-time swap of the reader clock (see
+    /// [`DocService::opinion_now`]).
+    pub fn with_opinion_clock(
+        &mut self,
+        clock: Arc<dyn (Fn() -> std::time::Instant) + Send + Sync>,
+    ) {
+        self.opinion_clock = clock;
     }
 
     /// Fresh doc + captured replay on the caller's capture sink, with the
@@ -843,25 +878,38 @@ impl DocService {
     ) -> Result<(broadcast::Receiver<SyncFrame>, Option<Vec<u8>>, Vec<u8>), JoinError> {
         let live = self.subscribe_frames();
         // Catch-up completeness for the opinion lane (PR #21 round-10,
-        // thread 746): a frame admitted over an already-dead socket may
-        // still sit between admission and relay — its commit queued
-        // behind this join's guard section — and would then reach the
-        // new subscriber as a LIVE update while the exported snapshot
-        // lacks it. A client that decided its dead-generation send from
-        // the snapshot would be silently overridden by that late commit.
-        // Drain the admitted-but-uncommitted set first: the live
-        // subscription is registered BEFORE the drain, so anything
-        // admitted after it can only deliver live — and its bytes
-        // arrived strictly after this connection's predecessor closed,
-        // which the client treats as undelivered, never as acked.
-        let idle = self.opinion_idle.notified();
-        tokio::pin!(idle);
+        // thread 746; bounded in round 19). A frame admitted over an
+        // already-dead socket may sit between admission and relay — its
+        // commit queued behind this join's guard section — and would then
+        // reach the new subscriber only as a LIVE update while the
+        // exported snapshot lacks it. Drain the admissions claimed
+        // BEFORE the watermark first.
+        //
+        // Order is what makes the bound sound: subscribe FIRST, then
+        // read the watermark. An admission that claims its seq after
+        // the watermark read is registered on `live` (the subscription
+        // precedes it), so its commit reaches this peer live even when
+        // it lands after the export — waiting for it would let other
+        // connections' steady opinion traffic starve the join (the
+        // count-equals-zero drain had no exit under a sustained stream).
+        // An admission before the watermark may already be committed or
+        // queued behind this very guard: neither live delivery nor the
+        // export could carry it in that second shape, so the drain
+        // waits for its completion.
+        let watermark = self.opinion_seq.load(Ordering::Acquire);
         loop {
-            // Register interest before reading the counter: a decrement
+            // A FRESH waiter each iteration: a `Notified` built once
+            // outside the loop stays completed after the first wake,
+            // so every later `enable()`/`await` pair would return
+            // Ready immediately — a busy loop holding a runtime worker
+            // while the opinion it waits for can never run.
+            let idle = self.opinion_idle.notified();
+            tokio::pin!(idle);
+            // Register interest before reading the floor: a completion
             // that lands between the read and the await wakes this
             // (enabled) waiter instead of being lost.
             idle.as_mut().enable();
-            if self.opinion_inflight.load(Ordering::Acquire) == 0 {
+            if self.opinion_floor.load(Ordering::Acquire) >= watermark {
                 break;
             }
             idle.as_mut().await;
@@ -884,21 +932,31 @@ impl DocService {
         self.doc.lock().unwrap().clone()
     }
 
-    /// Count an opinion-lane frame from its wire arrival until its gate
-    /// sequence (validate → live import → persist → relay) finishes.
-    /// [`DocService::join_snapshot`] will not export a catch-up snapshot
-    /// while the count is nonzero, so an update accepted before a peer
-    /// closed can never be absent from that peer's next join while still
-    /// on its way to the doc (thread 746). The WS reader calls this
-    /// synchronously when it reads the frame — arrival happens-before any
-    /// later join's drain check, because the same reader processes the
-    /// close (and the client's next connect follows it) only after.
+    /// Count an opinion-lane frame from the server reader's ADMISSION of
+    /// it (the reader takes this synchronously when it pulls the frame
+    /// off the socket, past the rate gate) until its gate sequence
+    /// (validate → live import → persist → relay) finishes.
+    /// [`DocService::join_snapshot`] drains the admissions claimed
+    /// before its watermark, so an update admitted before a peer closed
+    /// can never be absent from that peer's next join while still on
+    /// its way to the doc (thread 746).
+    ///
+    /// The boundary is server admission, not wire arrival: a frame left
+    /// unread in a half-closed socket's buffer is admitted only when its
+    /// reader gets there — possibly after a replacement connection's
+    /// join has already read its watermark — and then lands as a live
+    /// update after that join's catch-up. The browser accounts for
+    /// exactly that residual with its quiet-window ghosts
+    /// (web/src/sync.ts, `ghostsSettled`: catch-up alone is NOT the
+    /// proof of an old send's death; the grace window is).
     /// Public for the contract witness (`tests/opinion_writeback.rs`);
     /// production callers are the WS reader only.
     pub fn opinion_arrived(&self) -> OpinionInflight {
-        self.opinion_inflight.fetch_add(1, Ordering::Release);
+        let seq = self.opinion_seq.fetch_add(1, Ordering::Release);
         OpinionInflight {
-            count: self.opinion_inflight.clone(),
+            seq,
+            completed: self.opinion_completed.clone(),
+            floor: self.opinion_floor.clone(),
             idle: self.opinion_idle.clone(),
         }
     }
@@ -911,16 +969,33 @@ impl DocService {
 
 /// RAII count for one in-flight opinion-lane frame — see
 /// [`DocService::opinion_arrived`]. Dropping it (the gate sequence
-/// finished, whatever the verdict) decrements and wakes any join waiting
-/// for the catch-up drain.
+/// finished, whatever the verdict) records the admission's completion,
+/// advances the completion floor across its contiguous prefix, and wakes
+/// any join waiting for that admission in the catch-up drain.
 pub struct OpinionInflight {
-    count: Arc<AtomicUsize>,
+    seq: u64,
+    completed: Arc<Mutex<BTreeSet<u64>>>,
+    floor: Arc<AtomicU64>,
     idle: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for OpinionInflight {
     fn drop(&mut self) {
-        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+        // Completing out of order is normal (gate tails race each
+        // other): park the seq, then advance the floor across the
+        // contiguous prefix. Only a floor advance can change what a
+        // waiting join is allowed to see, so only it notifies.
+        let advanced = {
+            let mut done = self.completed.lock().unwrap();
+            done.insert(self.seq);
+            let mut moved = false;
+            while done.remove(&self.floor.load(Ordering::Acquire)) {
+                self.floor.fetch_add(1, Ordering::Release);
+                moved = true;
+            }
+            moved
+        };
+        if advanced {
             self.idle.notify_waiters();
         }
     }

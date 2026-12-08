@@ -66,6 +66,15 @@ interface Harness {
   echo(): void;
   /** Deliver an arbitrary doc update as a 0x02 frame (a peer's write). */
   deliverPeer(update: Uint8Array): void;
+  /**
+   * PR #21 round 19 (Major): model the relay having IMPORTED every
+   * 0x02 frame the socket delivered since frame `from` (the frames
+   * whose echoes the fixture withheld still rode a live socket — the
+   * server holds them), then replay the server's state to the client.
+   * Ghost spans reaching the doc is the only coverage evidence a row
+   * may close on; a foreign fork's coverage never carries a ghost.
+   */
+  deliverWire(from: number): void;
   updateFrames(): Uint8Array[];
   pending(): { key: string; state: string }[];
   rejected: string[];
@@ -143,6 +152,11 @@ function harness(blocks: Record<string, Block> = {}): Harness {
     },
     deliverPeer(update) {
       server.import(update);
+      socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...update]).buffer });
+    },
+    deliverWire(from) {
+      for (const f of updateFrames().slice(from)) server.import(f);
+      const update = server.export({ mode: "update" });
       socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...update]).buffer });
     },
     pending: () => client.pendingOpinions().map((p) => ({ key: p.key, state: p.state })),
@@ -289,6 +303,17 @@ describe("the relay echo is the commit ack", () => {
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(TEXT2);
     h.echo(); // the newest frame carries the rewrite
+    // Round-19 doctrine: the rewrite's coverage alone does NOT close
+    // the row — the first send rode a retired fork, and a foreign
+    // fork's coverage never carries it (PR #21 Major). The close comes
+    // when the server's next catch-up covers the old fork's span:
+    // PR #21 round 19 (Major): a foreign fork's coverage never carries
+    // the ghost. The close arrives when the server's catch-up covers
+    // the abandoned fork's span — and the server only holds what the
+    // wire actually delivered, so import every sent frame (as the real
+    // relay does) before replaying its state.
+    for (const f of h.updateFrames()) h.server.import(f);
+    h.deliverPeer(h.server.export({ mode: "update" }));
     expect(h.pending()).toEqual([]);
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(TEXT2);
   });
@@ -807,11 +832,9 @@ describe("review round-5 witnesses", () => {
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
     // biome-ignore lint/suspicious/noConsole: debug
-    console.log("STATE1:" + JSON.stringify(h.client.debugDump()));
     (globalThis as any).__L?.push(["STATE", JSON.stringify(h.pending()), JSON.stringify([...(h.client as any).presumedSpans ?? []])]);
     vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS + 1_100);
     // biome-ignore lint/suspicious/noConsole: debug
-    console.log("STATE2:" + JSON.stringify(h.client.debugDump()));
   });
 
   test("a correction auto-re-sends when catch-up leaves the doc behind it", () => {
@@ -843,6 +866,16 @@ describe("review round-5 witnesses", () => {
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     expect(h.updateFrames().length).toBeGreaterThan(framesOpen);
     h.echo(); // the server accepts the correction
+    // PR #21 round 19 (Major): the correction's echo alone does NOT
+    // close the row — the gen-1 rewrite's ghost rode a retired fork
+    // the correction's coverage cannot carry, and a silent close would
+    // risk the ghost's value replacing the delivered one. The row
+    // holds pending until the ghost's own resolution machinery
+    // decides it: past the grace window the dead mark retires, its
+    // content (delivered with the correction) is provably not owed,
+    // and the row closes. (CodeRabbit's two legitimate resolutions:
+    // coverage, or dead + window → visible — never silence.)
+    vi.advanceTimersByTime(30_000);
     expect(h.pending()).toEqual([]);
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
   });
@@ -903,6 +936,12 @@ describe("review round-5 witnesses", () => {
       .pendingOpinions()
       .find((o) => o.key === "sessions:S1")!.sent;
     expect(recs[recs.length - 1].peer).toBe(h.client.renderView().peerIdStr);
+    // PR #21 round 19 (Major): coverage precedes every close — the
+    // gen-2 re-push rode a live socket, replay it; the correction
+    // died UNREAD with gen 1 (content-equal to the intent, so it
+    // gates nothing), and the echo of the live re-push delivers the
+    // close.
+    h.deliverWire(framesOpen);
     const after = h.updateFrames();
     const correction = after[after.length - 1];
     h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...correction]).buffer });
@@ -959,8 +998,11 @@ describe("review round-5 witnesses", () => {
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(
       sessionText(RESPONSE_LATE),
     );
-    // (6) Drain every owed echo: the fleet converges on the LATER
-    // value — the server itself ends holding C.
+    // (6) PR #21 round 19 (Major): the withheld echoes still rode
+    // live sockets — the relay imported every one of them. Replay the
+    // wire so each owed ghost's span reaches the doc (coverage), then
+    // drain: only covered ghosts may retire before a close.
+    h.deliverWire(0);
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1054,6 +1096,9 @@ describe("review round-5 witnesses", () => {
     // lane as a causal-after op over the late correction and the fleet
     // converges on the user's latest text (an early close anywhere
     // above would strand the server on CORRECTED instead).
+    // PR #21 round 19 (Major): replay the live wire first — the ghosts
+    // ride retired forks the later frames' coverage cannot carry.
+    h.deliverWire(0);
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1065,6 +1110,7 @@ describe("review round-5 witnesses", () => {
     // convergence assertion cannot pass under an early close anywhere
     // in the sequence above.
     h.client.stageOpinion("sessions", "S1", sessionText("final-distinct"));
+    h.deliverWire(0); // round-19: coverage precedes every close
     guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1100,6 +1146,7 @@ describe("review round-5 witnesses", () => {
     h.socket.close(); // dies with B and the rewrite unread server-side
     vi.advanceTimersByTime(500); // gen 2 (offline)
     h.socket.openSocket();
+    const gen2OpenFrames = h.updateFrames().length;
     // Snapshot exported BEFORE the old reader admitted B: state = A.
     h.deliverPeer(h.server.export({ mode: "snapshot" }));
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
@@ -1112,6 +1159,15 @@ describe("review round-5 witnesses", () => {
     h.deliverPeer(bFrame);
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
     // The held row survives to reissue the correction against B.
+    // PR #21 round 19 (Major): the gen-1 rewrite died UNREAD (never
+    // wire-delivered — its ghost resolves by the grace window, not
+    // coverage); everything shipped since the reopen rode a live
+    // socket, so replay that wire before draining.
+    h.deliverWire(gen2OpenFrames);
+    // The unread gen-1 rewrite retires through its grace window; the
+    // sweeps that follow re-read the evidence and, with the content
+    // delivered, close the row.
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 2_200);
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1169,9 +1225,8 @@ describe("review round-5 witnesses", () => {
     peerUnrelated.getMovableList("sessions_order").push("S8");
     const framesUnrelated = h.updateFrames().length;
     h.deliverPeer(peerUnrelated.export({ mode: "update" }));
-    const dbg = JSON.stringify(h.client.debugDump());
-    expect(h.pending(), dbg).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
-    expect(h.updateFrames().length, dbg).toBe(framesUnrelated); // silent
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    expect(h.updateFrames().length).toBe(framesUnrelated); // silent
     // Another full sweep tick over the retired ghost: still protected.
     vi.advanceTimersByTime(1_100);
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
@@ -1195,10 +1250,6 @@ describe("review round-5 witnesses", () => {
     h.socket.openSocket();
     const framesReconnect = h.updateFrames().length;
     h.deliverPeer(h.server.export({ mode: "snapshot" })); // fleet order
-    (globalThis as any).DBG_RECONNECT = {
-      pending: h.pending(),
-      rows: JSON.parse(JSON.stringify(h.client.debugDump())),
-    };
     // Round-17 (thread 4835445978, convergence): the re-push ships
     // REAL bytes only. Here the catch-up matches the row's intent on
     // BOTH channels (the server holds A and the placement — the
@@ -1231,7 +1282,10 @@ describe("review round-5 witnesses", () => {
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     expect(h.updateFrames().length).toBeGreaterThan(framesBefore); // the re-push
-    // Drain converges the fleet on A — no Retry needed.
+    // Drain converges the fleet on A — no Retry needed. PR #21 round
+    // 19 (Major): replay the live wire first so the re-fork ghosts'
+    // spans reach the doc — coverage precedes every close.
+    h.deliverWire(framesBefore);
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1318,6 +1372,9 @@ describe("review round-5 witnesses", () => {
     h.deliverPeer(bFrame);
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     expect(h.updateFrames().length).toBeGreaterThan(framesB); // real bytes
+    // PR #21 round 19 (Major): the re-push rode a live socket — the
+    // relay imported it; replay so the restage ghosts are covered.
+    h.deliverWire(framesB);
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1363,8 +1420,14 @@ describe("review round-5 witnesses", () => {
     // auto-push reissues it on the live generation — new bytes, so the
     // hold retires and the normal ack path takes over.
     h.server.import(bFrame);
+    const framesLate = h.updateFrames().length;
     h.deliverPeer(bFrame);
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+    // PR #21 round 19 (Major): the re-push rode a live socket — the
+    // relay imported it; replay so the restage ghosts retire on
+    // coverage before any close.
+    h.deliverWire(framesLate);
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 2_200);
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1437,8 +1500,13 @@ describe("review round-5 witnesses", () => {
     // auto-push reissues it on the live generation — new bytes, so the
     // hold retires and the normal ack path takes over.
     h.server.import(bFrame);
+    const framesLate = h.updateFrames().length;
     h.deliverPeer(bFrame);
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+    // PR #21 round 19 (Major): the re-push rode a live socket — the
+    // relay imported it; replay so the restage ghosts retire on
+    // coverage before any close.
+    h.deliverWire(framesLate);
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1476,12 +1544,18 @@ describe("review round-5 witnesses", () => {
     // never arrived (the unread-buffer race of thread 67356 in the
     // client-visible half).
     h.socket.openSocket();
+    const gen2Frames = h.updateFrames().length;
     h.deliverPeer(h.server.export({ mode: "update" }));
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
     // The doc moved off the intent — the row survives and reissues.
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     // Drain every owed echo: the server ends holding the doc's own
     // current value — the user's A, not the lost predecessor B.
+    // PR #21 round 19 (Major): replay the gen-2 live wire so the
+    // reissue ghosts retire on coverage; the UNREAD gen-1 correction
+    // retires through its grace window — silence decides it, visibly.
+    h.deliverWire(gen2Frames);
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 2_200);
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1518,6 +1592,7 @@ describe("review round-5 witnesses", () => {
     h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B again
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     h.socket.openSocket();
+    const gen2Frames = h.updateFrames().length;
     // Catch-up delivers the server's accepted A (its whole log). B is
     // now MISSING from the doc — the row must survive the settle and
     // reissue B as a real op without any manual Retry.
@@ -1529,6 +1604,9 @@ describe("review round-5 witnesses", () => {
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
     // The lane reissued B (onopen resend and/or the auto-push after
     // the settle): drain every owed echo, then the last intent holds.
+    // PR #21 round 19 (Major): replay the gen-2 live wire first —
+    // coverage precedes every close.
+    h.deliverWire(gen2Frames);
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1576,6 +1654,7 @@ describe("review round-5 witnesses", () => {
     h.socket.close();
     vi.advanceTimersByTime(500); // gen 2
     h.socket.openSocket();
+    const gen2Frames = h.updateFrames().length;
     // (3) Catch-up: the drained snapshot carries the queued B.
     h.deliverPeer(h.server.export({ mode: "update" }));
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(
@@ -1585,6 +1664,11 @@ describe("review round-5 witnesses", () => {
     // the settle (dead bytes decide the send, never the row's intent)
     // and reissue A automatically.
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // PR #21 round 19 (Major): replay the gen-2 live wire (the dead
+    // gen-1 correction resolves through its grace window, visibly),
+    // then drain — coverage precedes every close.
+    h.deliverWire(gen2Frames);
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 2_200);
     let guard = 0;
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
@@ -1807,6 +1891,7 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     h.client.stageOpinion("sessions", "S2", sessionText(null), { create: true });
     h.echo(); // S2 placed
     h.client.stageOpinion("sessions", "S2", sessionText("q-late")); // Q: pending
+    const s1bIndex = h.updateFrames().length; // S1's two frames start here
     // S1 rewrites to B (a real op on the fork), then corrects back to
     // A — the doc's value — so the next restage CONTRIBUTES nothing.
     h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE));
@@ -1834,6 +1919,13 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     const joint = frames[frames.length - 1]!;
     const evidenceBefore = s1.sent.length;
     h.server.import(joint);
+    // PR #21 round 19 (Major): Q's frames rode live sockets — the
+    // relay imported them; only S1's rewrite/correction pair is the
+    // declared-undelivered one. Replay the rest so Q's ghost retires
+    // on coverage; S1's ghost stays undecided and holds its row.
+    for (const [i, f] of h.updateFrames().entries())
+      if (i !== s1bIndex && i !== s1bIndex + 1) h.server.import(f);
+    h.deliverPeer(h.server.export({ mode: "update" }));
     h.socket.onmessage!({
       data: Uint8Array.from([TAG_UPDATE, ...joint]).buffer,
     });
@@ -1986,6 +2078,11 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     expect(h.updateFrames().length).toBeGreaterThan(framesMid);
     // The correction's ack lands: the doc ends at the user's A.
+    // PR #21 round 19 (Major): the server died MID-ECHO — it had
+    // already imported every frame the live sockets carried. Replay
+    // the wire so the rewrite ghost retires on coverage; a close may
+    // not run ahead of it.
+    h.deliverWire(0);
     const after = h.updateFrames();
     const correction = after[after.length - 1];
     h.socket.onmessage!({ data: Uint8Array.from([TAG_UPDATE, ...correction]).buffer });

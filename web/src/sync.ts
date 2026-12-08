@@ -91,7 +91,7 @@ export interface PendingOpinion {
    * it never received them), which is what makes supersession ghosts
    * decidable after a reconnect.
    */
-  sent: { peer: PeerID; through: number; gen: number }[];
+  sent: { peer: PeerID; through: number; gen: number; decideAt?: number }[];
   /**
    * The staging peer and its fork-local counter right after THIS row's
    * own ops were applied last (applyStaged). sendStaged stamps a send
@@ -119,7 +119,7 @@ export interface PendingOpinion {
    * still land.
    */
   pushOp?: { peer: PeerID; through: number };
-  pushThrough?: { peer: PeerID; through: number; gen: number };
+  pushThrough?: { peer: PeerID; through: number; gen: number; decideAt?: number };
   /**
    * The row's latest un-acked send ATTEMPT on a staging fork. A frame
    * exported from a fork carries EVERY op the fork holds above the
@@ -462,7 +462,7 @@ export class SyncClient {
       spans: [...this.presumedSpans.entries()].map(([k, g]) => ({ k, g: g && { p: g.peer, th: g.through, g: g.gen } })),
       gen: this.connGen,
       cp: this.catchupPending,
-      docvv: String(this.doc.frontiersToVV(this.doc.frontiers())),
+      now: Date.now(),
     };
   }
 
@@ -523,12 +523,27 @@ export class SyncClient {
     if (pushed) write.pushOp = { peer, through: write.stagedThrough };
   }
 
-  /** Could one of this row's sends still echo? Current generation, or a
-   * previous one whose catch-up has not imported yet. */
+  /** Could one of this row's sends still echo? Current generation, a
+   * previous one whose catch-up has not imported yet, or a stale-
+   * generation mark still inside the ghost grace window — catch-up
+   * completion alone is NOT proof of death (a frame left unread on the
+   * dead socket's buffer is admitted late server-side and lands live
+   * after the catch-up; `ghostOutcome`'s round-10 doctrine, and the
+ * (PR #21 round-19) server drain boundary: the drain covers frames the
+ * server READER ADMITTED, nothing more). */
+  private genLive(s: { gen: number; decideAt?: number }): boolean {
+    return (
+      s.gen === this.connGen ||
+      this.catchupPending ||
+      (s.decideAt === undefined || Date.now() < s.decideAt)
+    );
+  }
+
+  /** Could one of this row's sends still echo? See [`genLive`]. */
   private sendInFlight(write: PendingOpinion): boolean {
     const vv = this.doc.frontiersToVV(this.doc.frontiers());
     const live = (s: { peer: PeerID; through: number; gen: number }) =>
-      (vv.get(s.peer) ?? 0) < s.through && (s.gen === this.connGen || this.catchupPending);
+      (vv.get(s.peer) ?? 0) < s.through && this.genLive(s);
     // The order push carries its OWN in-flight evidence: it survives
     // entry-only send replacements and text rewrites, so a create whose
     // placement frame can still land is never re-pushed even while the
@@ -673,6 +688,46 @@ export class SyncClient {
               decideAt: gd,
             },
           ]);
+        } else {
+          // PR #21 round 19 (Major): when the contribution rides a FRESH
+          // fork, an OLD fork's send records do NOT physically ride this
+          // frame — a re-fork's export carries only the new fork's ops —
+          // so the replacement below must not drop them silently: an
+          // uncovered old-fork send can still land, and its fold rank
+          // can outrank the rewrite whose coverage would otherwise close
+          // this row (an older value replacing the delivered newer one,
+          // with no pending state anywhere). Move every uncovered
+          // FOREIGN-fork record into the ghost model; the settle's ghost
+          // gate then holds every close until those bytes are covered
+          // or a stale-generation window proves them dead. Same-fork
+          // records need no ghost: this frame's span carries them and
+          // its coverage decides them, so same-fork rows close exactly
+          // as before.
+          const vvc = this.doc.frontiersToVV(this.doc.frontiers());
+          const stray = write.sent.filter(
+            (r) => r.peer !== peer && (vvc.get(r.peer) ?? 0) < r.through,
+          );
+          if (stray.length > 0) {
+            const g = this.ghosts.get(`${write.kind}:${write.id}`) ?? [];
+            // PR #21 round 19 (Major): a span discarded by the
+            // re-fork loses its ack path — only a late echo can
+            // still cover it — so it enters the ghost model WITH
+            // its decision window stamped. An unstamped discard
+            // blocks every close with no expiry, in-generation or
+            // across generations.
+            const gd = Date.now() + GHOST_GRACE_MS;
+            this.ghosts.set(
+              `${write.kind}:${write.id}`,
+              g.concat(
+                stray.map((r) => ({
+                  ...r,
+                  text: write.text,
+                  orderInsert: write.orderInsert,
+                  decideAt: gd,
+                })),
+              ),
+            );
+          }
         }
         write.sent = [{ peer, through: t, gen: this.connGen }];
         write.attemptCounter =
@@ -755,8 +810,7 @@ export class SyncClient {
         po.through <= through
       ) {
         const keepOld =
-          write.pushThrough !== undefined &&
-          (write.pushThrough.gen === this.connGen || this.catchupPending);
+          write.pushThrough !== undefined && this.genLive(write.pushThrough);
         const fresh =
           write.pushThrough?.peer === peer && write.pushThrough.through === po.through;
         if (fresh || !keepOld)
@@ -959,7 +1013,24 @@ export class SyncClient {
       // send's coverage keeps the key's span published otherwise,
       // dead-locking sibling rows' dead-bytes closes forever.
       if (ghostVerdict.presumed) this.presumedSpans.set(key, ghostVerdict.presumed);
-      const ghostGateHolds = ghostVerdict.settled;
+      // PR #21 round 19 (Major): a ghost whose BYTES DIFFER from the
+      // content this row would close on gates EVERY close, coverage
+      // included — a foreign-fork covering frame does not physically
+      // carry the ghost's bytes, so they can still land, outrank the
+      // covering op under the Lamport fold, and replace the delivered
+      // value after a silent close (finding #11's rewrite-lost order).
+      // A ghost carrying the row's OWN current text can only ever
+      // write that same text: its late arrival is content-inert what-
+      // ever the fold rank, so it does not gate (round-5/round-12
+      // doctrine: a coverage close must stay reachable while the
+      // supersession bytes equal the intent). Order ghosts always
+      // gate — a late insert churns placement, not just text. An
+      // ungated text-equal ghost still ages out through the window
+      // arm, and its coverage remains the delivery record.
+      const overwriteRisk = (this.ghosts.get(key) ?? []).some(
+        (s) => s.orderInsert === true || s.text !== write.text,
+      );
+      const ghostGateHolds = ghostVerdict.settled || !overwriteRisk;
       // Round-13 (thread 4828309073): an UNSYNCED row survives every
       // later settle — the converting close also deletes the ghost, so
       // from the NEXT settle on `presumedLost` reads false and the old
@@ -978,7 +1049,8 @@ export class SyncClient {
         !bytesLanded;
       if (
         write.activeAttempt !== undefined &&
-        (bytesLanded || ((diedWithIntentHeld || attemptDead) && ghostGateHolds)) &&
+        (bytesLanded || diedWithIntentHeld || attemptDead) &&
+        ghostGateHolds &&
         this.orderPlacedInDoc(write)
       ) {
         // The row's last send attempt is DECIDED — its span (which
@@ -987,6 +1059,17 @@ export class SyncClient {
         // text-only row's attempt span physically cannot carry an
         // order push (no such op was authored), so the placement
         // obligation only gates rows that ever authored one.
+        // PR #21 round 19 (Major): the ghost gate above holds every
+        // close whose content a differing ghost could still replace,
+        // coverage included. Coverage proves the COVERING frame's
+        // bytes; a ghost on a FOREIGN fork's span is not physically
+        // carried by that frame (a re-fork's export starts on the new
+        // fork), so a ghost whose text differs can still land and —
+        // ranked above the covering op — replace the delivered value
+        // after the row closed. Text-equal ghosts write the closing
+        // content itself and ghosts on the covering fork retire on
+        // coverage in this very settle, so those rows close exactly
+        // as they did before.
         const owed = ghostVerdict.presumed;
         if ((ghostVerdict.presumedLost || unsyncedHold) && !bytesLanded) {
           // Round-12 (thread 4828309073): the ghost retired on the
@@ -1000,20 +1083,29 @@ export class SyncClient {
           // general case; a late-landing correction is a sub-case of
           // it — so the row need not wait for the sweep or a manual
           // Retry.
-          write.state = "unsynced";
-          this.stateDirty = true;
+          // PR #21 round 19: a row already surfaced as unsynced can
+          // re-enter this branch on every later sweep tick; setting
+          // stateDirty each pass repaints the tree every second with
+          // nothing changed. The dirty flag belongs to the TRANSITION.
+          if (write.state !== "unsynced") {
+            write.state = "unsynced";
+            this.stateDirty = true;
+          }
         } else {
           // DELIVERY evidence closed this row (coverage, or the dead
           // attempt's span physically carried the bytes and the doc
           // holds the content). A debt of the row's OWN retired
           // presumption retires with the delivery — the user's intent
-          // shipped. (No foreign-ghost gate here: round-16 established
-          // a coverage close needs no ghost gate; a foreign ghost
-          // under the key is its row's debt, held there.)
+          // shipped. The ghost gate lives in the branch condition and
+          // holds only LIVE ghosts; a RETIRED presumption leaves no
+          // ghost-map record (round-16: its debt is held on the row),
+          // so it never blocks this close.
           if (bytesLanded) this.presumedSpans.delete(key);
           if (ghostVerdict.presumedLost || unsyncedHold) {
-            write.state = "unsynced";
-            this.stateDirty = true;
+            if (write.state !== "unsynced") {
+              write.state = "unsynced";
+              this.stateDirty = true;
+            }
           } else this.pending.delete(key);
         }
       }
@@ -1030,7 +1122,7 @@ export class SyncClient {
       // generation that can never echo).
       else if (
         !skipNoOpSettle &&
-        ghostVerdict.settled &&
+        (ghostVerdict.settled || !overwriteRisk) &&
         (write.activeAttempt === undefined ||
           this.markDecided(key, write.activeAttempt, vv)) &&
         this.syncedInDoc(write)
@@ -1044,9 +1136,11 @@ export class SyncClient {
           // whose restage ships NOTHING stays visibly unsynced — B's
           // silent flip must not delete owed intent (the fleet would
           // sit on the late value with no correction pending).
-          write.state = "unsynced";
+          if (write.state !== "unsynced") {
+            write.state = "unsynced";
+            this.stateDirty = true;
+          }
           write.debt = ghostVerdict.presumed ?? write.debt;
-          this.stateDirty = true;
         } else this.pending.delete(key);
       }
     }
@@ -1141,13 +1235,21 @@ export class SyncClient {
     // from a frame the server has not acked risks leaving the SERVER
     // on a superseded value — delivery evidence the server actually
     // saw is the only thing the client may trust.
+    // PR #21 round 19 (Major): the window arm must NOT additionally
+    // demand `gen < connGen`. A ghost record is by definition a
+    // DISCARDED span (a live attempt lives in `sent`/`activeAttempt`,
+    // never in this map), and a re-fork discards spans INSIDE the
+    // live generation — requiring a generation change gave such a
+    // discard no exit at all (neither coverage: the bytes died
+    // unread; nor the window: the arm never opened), gating every
+    // close forever. Catch-up stamping already made the window
+    // reachable (decideAt) for every ghost alive at a catch-up.
     const now = Date.now();
     if (
       g.every(
         (s) =>
           covered(s) ||
-          (s.gen < this.connGen &&
-            !this.catchupPending &&
+          (!this.catchupPending &&
             s.decideAt !== undefined &&
             now >= s.decideAt),
       )
@@ -1442,6 +1544,17 @@ export class SyncClient {
     for (const list of this.ghosts.values())
       for (const s of list)
         if (s.gen < this.connGen && s.decideAt === undefined) s.decideAt = decideAt;
+    // Row-level marks consult the SAME per-record deadline through
+    // [`genLive`]: a stale-generation send or placement stays
+    // decidable-incoming until its own window decides it, never
+    // decided early by the catch-up import alone (PR #21 round 19 —
+    // the same proof `ghostOutcome` runs on ghost-map records).
+    for (const write of this.pending.values()) {
+      for (const r of write.sent)
+        if (r.gen < this.connGen && r.decideAt === undefined) r.decideAt = decideAt;
+      const p = write.pushThrough;
+      if (p !== undefined && p.gen < this.connGen && p.decideAt === undefined) p.decideAt = decideAt;
+    }
   }
 
   /**

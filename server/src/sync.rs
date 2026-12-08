@@ -452,12 +452,16 @@ async fn run_peer(
         // under review holds the reader — later frames queue behind it in
         // the socket — serializing one connection's own writes, the shape
         // the staging client sends (one write, await the ack).
-        let mut rate = OpinionRate::new(std::time::Instant::now());
+        // Rate accounting reads the service's reader clock —
+        // `Instant::now()` in production, a manual clock in the wire
+        // tests so the burst boundary is structural, not latency-
+        // dependent (PR #21 round 19).
+        let mut rate = OpinionRate::new(service.opinion_now());
         while let Some(msg) = stream.next().await {
             let action: OpinionAction = match msg {
                 Ok(WsMessage::Binary(bytes)) => match bytes.split_first() {
                     Some((tag, payload)) if *tag == TAG_UPDATE => {
-                        if !rate.admit(std::time::Instant::now()) {
+                        if !rate.admit(service.opinion_now()) {
                             OpinionAction::Sever {
                                 code: ERR_PROTOCOL,
                                 reason: "opinion frame rate exceeded".into(),
@@ -480,15 +484,18 @@ async fn run_peer(
                             // completion — persist or rewind finishes,
                             // and the relay rides the service's fan-out
                             // channel, not this socket.
-                            // Counted from WIRE ARRIVAL, not gate entry:
-                            // a join started after this point (the
-                            // earliest possible is after the close this
-                            // reader reads next) must see this frame in
-                            // its catch-up or learn it live with the
-                            // client's undelivered watermark intact —
-                            // never a snapshot gap with a late commit
-                            // (thread 746). The guard rides into the
-                            // gate task and drops after the verdict.
+                            // Counted from server ADMISSION (this
+                            // point), not wire arrival: a join whose
+                            // drain watermark passes this admission's
+                            // seq is documented to receive this commit
+                            // LIVE instead — the frame's bytes only got
+                            // here once this reader pulled them, and
+                            // the client's quiet-window ghost (not the
+                            // catch-up frame) is what proves an old
+                            // send dead (thread 746; doc.rs
+                            // `opinion_arrived` carries the boundary
+                            // proof). The guard rides into the gate
+                            // task and drops after the verdict.
                             let inflight = service.opinion_arrived();
                             let svc = service.clone();
                             let bytes = payload.to_vec();

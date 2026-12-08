@@ -359,20 +359,17 @@ async fn net_zero_off_lane_ops_still_sever() {
     assert!(deep_entry(&svc.doc(), "sessions", "01SESSIONSMUGGLEAAAAAAAAA").is_none());
 }
 
-/// Round-8 (reviewer claimed a LONE merge-losing off-lane write,
-/// smuggled in an otherwise-valid mixed frame, is invisible to the
-/// gate when a holder op already owns the root's live value). The
-/// claim fails measurement: Loro 1.19.1's diff channel reports every
-/// recorded insert/update op — including merge losers whose value the
-/// fold erases in the same import — and the gate needs the root
-/// IDENTITY, not a value change. The smuggle is seen whichever way
-/// the concurrent fold resolves (the probe below pins the exact
-/// measured outcome with both peer ids fixed): whole-frame sever,
-/// zero side effects. If a future Loro ever silences erased-op
-/// diffs, this assertion fails first and `concurrent_rename_loser...`
-/// marks the new observation ceiling (a pure-LANE merge loser — no
-/// off-lane identity to report — genuinely has nothing to see and
-/// must stay tolerated per #581).
+/// Round-8, re-scoped by PR #21 round 19 (Minor): a VISIBLE off-lane
+/// write smuggled in an otherwise-valid mixed frame severs the whole
+/// frame with zero side effects. This fixture's fold makes the
+/// CLIENT's smuggle the winner (the probe pins the measured tiebreak
+/// with both peer ids fixed), so what is proven here is the visible
+/// smuggle: the recorded op reaches the live value and the gate's
+/// off-lane observation reports it. Whether the diff channel reports
+/// an op whose value the SAME import's fold ERASES is a different
+/// question, pinned by `race_fold_erased_offlane_smuggle...`, not
+/// this test; a pure-LANE merge loser — nothing visible to report —
+/// is pinned tolerated by `concurrent_rename_loser...` (#581).
 #[tokio::test]
 async fn race_folded_offlane_smuggle_severs_whole_frame() {
     let dir = TempDir::new().unwrap();
@@ -417,16 +414,13 @@ async fn race_folded_offlane_smuggle_severs_whole_frame() {
             .insert(seed, "smuggled-value")
             .unwrap();
     });
-    // Measured 8/8: the diff channel reports EVERY recorded
-    // insert/update op — including one whose value the fold erases.
-    // Root IDENTITY is what the gate needs, not a value change, so the
-    // smuggle is SEEN whichever way the merge folds: the reviewer's
-    // invisibility premise does not hold for the gate's observation,
-    // and the frame severs whole with zero side effects. (A pure-LANE
-    // merge loser with no off-lane identity to report is genuinely
-    // invisible and must stay tolerated — `concurrent_rename_loser...`;
-    // if Loro ever stops emitting erased-op diffs, this assertion
-    // fails first and points at that test as the new ceiling.)
+    // The smuggle WINS this fixture's fold (measured: with both peer
+    // ids pinned the concurrent client write takes the tiebreak — the
+    // probe below pins the value), so its recorded op reaches the
+    // live `parents` value: a visible off-lane write, which the gate
+    // severs whole-frame with zero side effects. The erased variant —
+    // an off-lane op the same import's fold loses — is pinned by
+    // `race_fold_erased_offlane_smuggle...`.
     // Disposable-fork probe (review round 9): the frame's bytes on a
     // replica of the holder state IMPORT COMPLETELY — no pending — the
     // lane half changes, and the off-lane write is present in the
@@ -476,9 +470,9 @@ async fn race_folded_offlane_smuggle_severs_whole_frame() {
         root_text(&probe, "parents", seed).as_deref(),
         Some("smuggled-value"),
         "measured fold (pinned peer ids): the concurrent client write \
-         wins; a flip here changes the smuggle's observability on this \
-         fixture, not the gate — the diff channel reports the recorded \
-         insert either way",
+         wins, so the smuggle's op reaches the live value — a flip \
+         here changes this fixture's smuggle observability, not the \
+         gate's posture toward a visible off-lane write",
     );
     assert_eq!(
         root_text(&probe, "sessions", "01SESSIONLOSERAAAAAAAAAAAA").as_deref(),
@@ -502,6 +496,141 @@ async fn race_folded_offlane_smuggle_severs_whole_frame() {
         deep_entry(&svc.doc(), "sessions", "01SESSIONLOSERAAAAAAAAAAAA").is_none(),
         "the lane half of a severed frame lands nowhere"
     );
+}
+
+/// PR #21 round 19 (Minor): the erased-op coverage that
+/// `race_folded_offlane_smuggle...` CANNOT provide — there the smuggle
+/// WINS its fold, so its value is visible and the sever there proves
+/// nothing about ops the fold ERASES. Here the holder op carries a
+/// strictly higher Lamport counter (an extra holder-side commit between
+/// fork and holder write), so the fold provably keeps the holder value
+/// and the smuggle op survives only as a recorded insert whose value
+/// never took effect — the probe pins both. MEASURED POSTURE (this run):
+/// the gate returns Applied. The diff-event channel fires for ops whose
+/// value takes effect at the import's checkout (winning inserts, transient
+/// net-zero inserts) and NOT for an insert the fold erased; the deep-value
+/// channel is stationary (the holder's value holds). So a fold-erased
+/// off-lane insert is the gate's OBSERVATION CEILING — invisible on every
+/// public surface, exactly the same tolerated class as lane merge losers
+/// (#581: severing a fully-applied frame would pend the author's causal
+/// chain) and same-value re-sets: zero effect at merge time, and any
+/// later surfacing of the recorded value is bounded by the op's own
+/// Lamport rank, which this fixture's holder already dominates. The
+/// assertion pins the tolerance; if a Loro upgrade starts reporting
+/// erased ops the verdict flips to Sever and this assert fails first.
+#[tokio::test]
+async fn race_fold_erased_offlane_smuggle_verdict_matches_observation() {
+    let dir = TempDir::new().unwrap();
+    let (svc, store) = service(&dir).await;
+    let mut rx = svc.subscribe_frames();
+    svc.doc().set_peer_id(u64::MAX - 1).unwrap();
+    let seed = "block-seed-000000000000aa";
+    svc.doc()
+        .get_map("parents")
+        .insert(seed, "base")
+        .unwrap();
+    svc.doc().commit();
+    let client = Rep::new();
+    client
+        .doc
+        .import(
+            &svc.doc()
+                .export(loro::ExportMode::updates(&Default::default()))
+                .unwrap(),
+        )
+        .unwrap();
+    // One extra holder-side commit, THEN the holder write: the holder
+    // op's counter strictly exceeds the smuggle's, so the fold winner
+    // is counter-determined, not peer-id-determined.
+    svc.doc()
+        .get_map("parents")
+        .insert("01SESSIONHOLDERDUMMYAAAAAA", "tick")
+        .unwrap();
+    svc.doc().commit();
+    svc.doc()
+        .get_map("parents")
+        .insert(seed, "holder-value")
+        .unwrap();
+    svc.doc().commit();
+    let (frame, want) = client.stage_tracking(|doc| {
+        doc.set_peer_id(1).unwrap();
+        doc.get_map("sessions")
+            .insert("01SESSIONERASEDTWINAAAAAAA", session_body("Erased").as_str())
+            .unwrap();
+        doc.get_map("parents")
+            .insert(seed, "smuggled-value")
+            .unwrap();
+    });
+    // Fold probe: the smuggle imports fully but LOSES — the live value
+    // stays the holder's, and the smuggle op exists only as a recorded
+    // (erased) insert.
+    let probe = LoroDoc::new();
+    probe
+        .import(
+            &svc.doc()
+                .export(loro::ExportMode::updates(&Default::default()))
+                .unwrap(),
+        )
+        .unwrap();
+    let status = probe.import(&frame).unwrap();
+    assert!(status.pending.is_none(), "both ops must import: {status:?}");
+    for id in &want {
+        let span = status
+            .success
+            .get(&id.peer)
+            .unwrap_or_else(|| panic!("emitted op {id:?} not in success: {status:?}"));
+        assert!(
+            span.0 <= id.counter && id.counter < span.1,
+            "emitted op {id:?} outside imported span {span:?}",
+        );
+    }
+    assert_eq!(
+        root_text(&probe, "parents", seed).as_deref(),
+        Some("holder-value"),
+        "the holder op's strictly higher counter must win the fold",
+    );
+    assert_eq!(
+        root_text(&probe, "sessions", "01SESSIONERASEDTWINAAAAAAA").as_deref(),
+        Some(session_body("Erased").as_str()),
+        "the lane half applies on the probe",
+    );
+    let parents_before = deep_root(&svc.doc(), "parents");
+    let frontiers_before = svc.doc().state_frontiers();
+    let v = svc.apply_opinion_frame(&frame).await;
+    // MEASURED (PR #21 round 19): Applied — fold-erased off-lane inserts
+    // are the observation ceiling, tolerated. The frame imports fully on
+    // the live doc (the fold erases its parents op exactly as the probe
+    // showed), persists as a block-less row, and relays — the same
+    // posture the spec mandates for lane merge losers (#581), because
+    // severing a fully-applied frame would pend the author's chain under
+    // Loro's pending semantics.
+    assert!(
+        matches!(v, OpinionVerdict::Applied),
+        "measured Loro 1.19.1 posture for a fold-erased off-lane smuggle \
+         is tolerated Applied (the class shares the public surface with \
+         lane losers #581 and same-value re-sets); got {v:?}",
+    );
+    assert_eq!(update_rows(&store).await, 1, "the frame persists");
+    assert_eq!(block_rows(&store).await, 0);
+    assert!(
+        deep_entry(&svc.doc(), "sessions", "01SESSIONERASEDTWINAAAAAAA").is_some(),
+        "an applied frame's lane half lands on the live doc",
+    );
+    assert_eq!(
+        root_text(&svc.doc(), "parents", seed).as_deref(),
+        Some("holder-value"),
+        "the fold keeps the holder's value — the smuggle changed nothing live",
+    );
+    assert_eq!(deep_root(&svc.doc(), "parents"), parents_before, "root value-stable");
+    assert_ne!(
+        svc.doc().state_frontiers(),
+        frontiers_before,
+        "an applied frame advances the live doc (the erased op is still \
+         recorded — persistence, not invisibility, is the tolerance)"
+    );
+    let got = drain_updates(&mut rx);
+    assert_eq!(got.len(), 1, "the tolerated frame relays like any applied one");
+    assert_eq!(got[0], frame[..], "relay is byte-exact");
 }
 
 /// PR #21 round-10 (thread 681/963): the reviewer's requested probe — a
@@ -874,11 +1003,12 @@ fn smuggled_record_folds_identically_to_record_free_history_under_controlled_ord
 /// facade suppresses exactly one container event: DELETION — while any
 /// net-zero batch necessarily carries at least one insertion/update op
 /// whose event is NOT suppressed, which is what fires the touch here):
-/// * insert or update op on a root → the root diff event reports the
-///   identity — observed for EVERY recorded insert/update, including
-///   one that LOSES the map merge and folds the value back (see
-///   `race_folded_offlane_smuggle_severs_whole_frame`) → off-lane
-///   sever, whole frame;
+/// * insert or update op whose value TAKES EFFECT at the import's
+///   checkout → the root diff event reports the identity — observed for
+///   transient net-zero insertions (this test) and for insertions that
+///   WIN a concurrent fold (see `race_folded_offlane_smuggle_severs_
+///   whole_frame`) → off-lane sever, whole frame. An insert the fold
+///   ERASES takes no effect and emits no event — see the next bullet;
 /// * deletion-only batch → the value provably moves → the deep-value
 ///   delta reports the name (see `removing_a_live_entry...` and the
 ///   mixed-frame whole-doc byte-stability witness);
@@ -887,10 +1017,16 @@ fn smuggled_record_folds_identically_to_record_free_history_under_controlled_ord
 /// * equal-value re-set → Loro records NO op (true no-op): the export
 ///   carries only header bytes and the lane's Inert drop is the only
 ///   possible outcome — there is nothing in the bytes to gate.
-/// No op class reaches a persisted frame with the off-lane effect
-/// invisible: the gap this enumeration needed closing was the
-/// merge-losing insert, and the witness shows the diff channel
-/// already saw it.
+/// The single class none of these channels reaches is the FOLD-ERASED
+/// insert (round-19 measurement, correcting this block's earlier
+/// claim): the op records, its value never takes effect, so no event
+/// fires and no value or inventory moves. That class is zero-effect at
+/// merge time by definition — the same tolerated posture as lane merge
+/// losers (#581, whose persistence the spec mandates) and the
+/// equal-value re-sets below, with any later surfacing of the recorded
+/// value bounded by the op's own Lamport rank. Pinned as tolerance by
+/// `race_fold_erased_offlane_smuggle_verdict_matches_observation`;
+/// every class with a merge-time effect stays visible and severs.
 #[tokio::test]
 async fn net_zero_on_existing_offlane_root_severs() {
     let dir = TempDir::new().unwrap();
@@ -914,9 +1050,13 @@ async fn net_zero_on_existing_offlane_root_severs() {
         doc.get_map("sessions")
             .insert("01SESSIONEXISTINGAAAAAAAA", session_body("Exists").as_str())
             .unwrap();
-        // Net-zero pair on the PRE-EXISTING off-lane root: no diff, no
-        // value delta, no inventory change — the gate's channels agree
-        // the root did not change, because its final value did not.
+        // Net-zero pair on the PRE-EXISTING off-lane root: the FINAL
+        // value does not move (the deep-value channel reports nothing),
+        // but the insertion is a recorded op and insert/update ops DO
+        // emit diff events — deletions are the one suppressed container
+        // event — and that insertion event is what touches `parents`
+        // here (PR #21 round 19 comment reconciliation; the doc block
+        // above carries the op-class enumeration).
         let pa = doc.get_map("parents");
         pa.insert("smuggled", "value").unwrap();
         pa.delete("smuggled").unwrap();
@@ -1872,15 +2012,28 @@ mod ws {
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
     async fn serve(dir: &TempDir) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let state = Arc::new(
-            AppState::with_project_roots(
-                open_store(dir).await,
-                Arc::new(ScriptedProvider::new("x").chunk_size(8)),
-                vec![ALPHA.into(), BETA.into()],
-            )
-            .await
-            .unwrap(),
-        );
+        serve_clocked(dir, None).await
+    }
+
+    /// `serve` with the reader's opinion-rate clock replaced (PR #21
+    /// round 19): the controlled rate test installs a FIXED clock so
+    /// the burst boundary is structural — refill accrues exactly zero
+    /// no matter how long the gate latency stretches the flood.
+    async fn serve_clocked(
+        dir: &TempDir,
+        clock: Option<Arc<dyn (Fn() -> std::time::Instant) + Send + Sync>>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let store = open_store(dir).await;
+        let mut service = DocService::open(store.clone()).await.unwrap();
+        service.with_project_roots(vec![ALPHA.into(), BETA.into()]);
+        if let Some(clock) = clock {
+            service.with_opinion_clock(clock);
+        }
+        let state = Arc::new(AppState::new(
+            Arc::new(service),
+            store,
+            Arc::new(ScriptedProvider::new("x").chunk_size(8)),
+        ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = state.router();
@@ -2126,14 +2279,40 @@ mod ws {
             }
         }
         assert!(acked, "the clean peer's write never acked");
+        // PR #21 round 19 (Minor): honesty about what this run proved.
+        // B's ack counts as an ISOLATION pass only against positive
+        // evidence that A breached; a starved run that skipped both A
+        // legs proves only that a second peer keeps committing while
+        // the server may not have reached the flood at all. The
+        // unconditional isolation-with-proven-breach demand lives in
+        // the controlled sibling, which carries its own clean-peer leg
+        // behind a breach it never skips.
+        if err_code == -1 && !saw_close {
+            eprintln!(
+                "rate socket test: no A breach observed (starved run); \
+                 B's ack is a liveness check only — isolation unproven \
+                 this run (controlled sibling carries the demanded leg)"
+            );
+        }
         server.abort();
     }
 
     /// Controlled rate-breach path (round-8, demanded by the reviewer of
-    /// the flood test's starvation escape): a separate socket case that
-    /// pins the err-before-close contract for a peer whose socket never
-    /// stalled, while the flood test above keeps the closure + peer-
-    /// isolation legs.
+    /// the flood test's starvation escape; round 19: clock-driven): a
+    /// separate socket case that pins the err-before-close contract for
+    /// a peer whose socket never stalled, while the flood test above
+    /// keeps the closure + peer-isolation legs.
+    ///
+    /// Admission timing is STRUCTURAL, not latency-dependent (PR #21
+    /// round 19): the reader's rate clock is a fixed manual Instant, so
+    /// the bucket refills nothing across the flood — frames 1..20 drain
+    /// the burst capacity, frame 21 breaches regardless of how slowly
+    /// the gate services each frame. (Before the seam, a flood stretched
+    /// past ~24 ms/frame let the 10/s refill pay the overage and no
+    /// breach ever fired — this test only passed while the machine was
+    /// quick.) The 3 s/10 s timeouts remain as pure starvation detectors
+    /// and still FAIL rather than skip; the code-2, rate-reason, and
+    /// closure asserts below stay unconditional.
     ///
     /// Why the demand can be UNCONDITIONAL here (for a run that observes
     /// no 3 s pump timeout): the writer's jam arm — the only legitimate
@@ -2149,16 +2328,27 @@ mod ws {
     /// reaching the breach at all), and that manifests as a 3 s read or
     /// send timeout on our side — which FAILS here (round 8: an open
     /// silent socket is the regression itself, never a skip). A breach
-    /// is structurally guaranteed: 26 frames exceed the 20-token burst,
-    /// the pump drains reads so no round-trip pacing can stretch the
-    /// flood long enough for the 10/s refill to pay the overage, and no
-    /// real-elapsed flood of 26 round-trips refills the bucket back to
-    /// zero breaches.
+    /// is structurally guaranteed by the fixed clock pinned above:
+    /// 26 zero-refill frames against a 20-token burst cannot all be
+    /// admitted.
     #[tokio::test]
     async fn rate_breach_delivers_code_two_err_before_close_controlled() {
         let dir = TempDir::new().unwrap();
-        let (addr, server) = serve(&dir).await;
+        // Fixed reader clock (round 19): one Instant, forever. Refill is
+        // delta-driven, so a frozen delta accrues exactly zero tokens —
+        // the burst boundary depends on nothing but the frame count.
+        let epoch = std::time::Instant::now();
+        let clock: Arc<dyn (Fn() -> std::time::Instant) + Send + Sync> =
+            Arc::new(move || epoch);
+        let (addr, server) = serve_clocked(&dir, Some(clock)).await;
         let (mut a, a_doc) = join(addr).await;
+        // PR #21 round 19 (Minor): the clean peer joins BEFORE the
+        // flood and stays open across it. This run observes the breach
+        // UNCONDITIONALLY (a starved server task panics here rather
+        // than skipping), so its acknowledgment after the sever is an
+        // isolation pass with positive breach evidence — the demand
+        // the flood sibling can only make conditionally.
+        let (mut b, b_doc) = join(addr).await;
         let rep = Rep { doc: a_doc };
         let mut err: Option<(u8, String)> = None;
         let mut saw_close = false;
@@ -2255,6 +2445,59 @@ mod ws {
         assert_eq!(code, 2);
         assert!(reason.contains("rate"));
         assert!(saw_close, "err sent but connection never closed");
+
+        // Isolation leg with positive breach evidence (thread 4843202440):
+        // the breach above was DEMANDED, not assumed — so B committing
+        // and getting its echo across the flood now proves the promise
+        // (one connection's bucket is that connection's alone). A sever
+        // or err reaching B mid-flood fails here instead.
+        let rep = Rep { doc: b_doc };
+        let (frame, want) = rep.stage_tracking(|doc| {
+            doc.get_map("sessions")
+                .insert(
+                    "01SESSIONCTRLSPAREDAAAAAA",
+                    session_body("CtrlSpared"),
+                )
+                .unwrap();
+        });
+        let mut f = vec![TAG_UPDATE];
+        f.extend_from_slice(&frame);
+        b.send(Message::Binary(f.into())).await.unwrap();
+        // Coverage of B's own staged frontier — presence of the key
+        // proves nothing (A's accepted flood entries rode B's catch-up
+        // too), and the wait is bounded by a deadline, not a frame
+        // count, so a legitimately backlog-but-healthy socket is not
+        // quit on (same discipline as the flood sibling).
+        let mut acked = false;
+        let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let have = rep.doc.state_frontiers();
+            if want.iter().all(|w| have.iter().any(|h| &h == w)) {
+                acked = true;
+                break;
+            }
+            let budget = ack_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if budget.is_zero() {
+                break;
+            }
+            let Ok(Some(Ok(Message::Binary(bb)))) = tokio::time::timeout(budget, b.next()).await
+            else {
+                break;
+            };
+            match bb.first() {
+                Some(&TAG_UPDATE) => {
+                    rep.doc.import(&bb[1..]).unwrap();
+                }
+                other => panic!(
+                    "the clean peer received a non-update frame \
+                     (tag {other:?}) across a proven breach: isolation broken"
+                ),
+            }
+        }
+        assert!(
+            acked,
+            "clean peer's write never acked across a PROVEN breach — isolation broken"
+        );
         server.abort();
     }
 }
@@ -2273,6 +2516,27 @@ async fn join_catch_up_drains_admitted_opinions_before_exporting() {
     let svc = Arc::new(svc);
     // Exactly what run_peer does on wire arrival, before the gate task.
     let inflight = svc.opinion_arrived();
+    // PR #21 round 19 (Minor): the drain verdict must not borrow its
+    // power from commit timing. Poll the join to completion while the
+    // admission guard is held and NO commit task exists yet — nothing
+    // else can hold the `commits` mutex in this window, so a drain-less
+    // `join_snapshot` would take it and EXPORT inside the poll (the
+    // future completes and this assertion fails — the old shape let a
+    // slow commit hide the missing drain behind mutex contention).
+    // The drain implementation parks the join on the completion
+    // notification instead, so the poll stays pending for the
+    // admission's whole uncommitted life.
+    let svc3 = svc.clone();
+    let mut join = tokio::spawn(async move { svc3.join_snapshot(&Default::default()).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut join)
+            .await
+            .is_err(),
+        "join exported while an admitted opinion was still uncommitted"
+    );
+    // Only now does the committed frame run — under the still-held
+    // guard the join stays parked; after the release it finishes and
+    // its catch-up must carry the drained effect.
     let svc2 = svc.clone();
     let commit = tokio::spawn(async move {
         let rep = Rep::new();
@@ -2285,16 +2549,6 @@ async fn join_catch_up_drains_admitted_opinions_before_exporting() {
             "the staged session entry must apply"
         );
     });
-    let svc3 = svc.clone();
-    let mut join = tokio::spawn(async move { svc3.join_snapshot(&Default::default()).await });
-    // The drain holds the join: no export may complete while an
-    // admitted opinion is uncommitted.
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(250), &mut join)
-            .await
-            .is_err(),
-        "join exported while an admitted opinion was still uncommitted"
-    );
     commit.await.unwrap();
     drop(inflight); // the gate task finished; its guard released
     let (_live, _eph, catch_up) = join.await.unwrap().expect("join after drain");

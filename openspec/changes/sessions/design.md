@@ -85,12 +85,29 @@ fold-equality for a causally-later third write), materializes
 nothing, removes nothing — is
 indistinguishable from a merge loser at Loro 1.19.1's public surface:
 `ImportStatus` reports peer counter spans, never container targets
-(op-level targets are `pub(crate)` inside loro-internal), diff events
-are computed on final-state comparison, and a probe fork pre-cleared of
-off-allow-list content still cannot see the op — the clear commits at a
-later Lamport and wins the fold, erasing the op from the probe's state
-too (measured, PR #21 round 11). Severing such an operation is not
-implementable at the surface the gate reads; tolerating it is safe:
+(op-level targets are `pub(crate)` inside loro-internal). What the
+gate CAN read is two observation channels, described separately
+because they see different things (PR #21 round 19): the DIFF-EVENT
+channel fires for insert/update ops whose value takes effect at the
+import's checkout — deletions are the one suppressed container event —
+so it reports even a TRANSIENT off-lane insertion whose net-zero pair
+leaves the final value untouched (the existing-root witness pins this)
+and an insertion that WINS a concurrent fold; what it cannot report is
+an insert the fold ERASES (its value never takes effect — measured,
+the smuggle-twin witness pins the tolerance); the DEEP-VALUE channel compares
+each root's inventory and value before/after the import, catching
+what the diff channel cannot — deletions (no event) and
+materialized-but-valueless roots (inventory moves, no diff). A
+same-value write and fold-erased insertion are the two op classes
+NEITHER channel reports, and they are one posture — an op with no
+effect at merge time. A same-value write records no op at all (true
+no-op ⇒ no diff event, no value or inventory delta); a probe fork
+pre-cleared of off-allow-list content still cannot see it — the clear
+commits at a later Lamport and wins the fold, erasing the op from the
+probe's state too (measured, PR #21 round 11). A fold-erased insert
+records its op but the fold denies it effect (measured, PR #21
+round 19). Severing either class is not implementable at the surface
+the gate reads; tolerating it is safe:
 the operation carries no state delta at merge time, its value is one
 the system already accepted, and its persisted record is behaviorally
 identical to a lane merge loser's — which the spec mandates persisting
