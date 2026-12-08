@@ -1055,6 +1055,10 @@ async fn concurrent_rename_loser_applies_persists_and_relays() {
             .unwrap();
     });
     drain_updates(&mut rx);
+    // The BASE the next frame will be missing in the counterfactual:
+    // the doc as it stands BEFORE the absorbed frame lands (holds the
+    // create and the winner's rename, not the loser's op).
+    let base_probe = svc.doc().fork();
     let frontiers_before = svc.doc().state_frontiers();
     let v = svc.apply_opinion_frame(&lframe).await;
     assert!(matches!(v, OpinionVerdict::Applied), "got {v:?}");
@@ -1073,8 +1077,17 @@ async fn concurrent_rename_loser_applies_persists_and_relays() {
         !drain_updates(&mut rx).is_empty(),
         "the loser's frame must relay"
     );
-    // Causal health: the loser's NEXT frame imports without pending —
-    // proof its absorbed ops were stored, not dropped.
+    // Causal health — the DEPENDENCE made real (review round 17):
+    // the client's apply-on-ack discipline means the author folds the
+    // relay echo of `lframe` into its replica BEFORE authoring the
+    // next op, so `next` causally DEPENDS on the absorbed frame. The
+    // dependence is first PROVEN on a base-only probe: importing
+    // `next` into a doc that never saw `lframe` leaves the frame
+    // PENDING (missing dependency) — had the gate dropped the
+    // merge-loser ops, every author would sit in exactly this state.
+    // Then the server's real import must land `next` with nothing
+    // pending: the absorbed ops were stored, not dropped.
+    loser.ack(&lframe);
     let next = loser.stage(|doc| {
         doc.get_map("sessions")
             .insert(
@@ -1083,6 +1096,21 @@ async fn concurrent_rename_loser_applies_persists_and_relays() {
             )
             .unwrap();
     });
+    let probe_status = base_probe
+        .import(&next)
+        .expect("base-only import of the dependent frame");
+    assert!(
+        probe_status.pending.is_some(),
+        "`next` must causally depend on the absorbed frame: {probe_status:?}"
+    );
+    // The dependency arriving resolves the pending op on the probe.
+    base_probe.import(&lframe).unwrap();
+    assert_eq!(
+        deep_entry(&base_probe, "sessions", "01SESSIONRACEAAAAAAAAAAAA")
+            .and_then(|e| e["title"].as_str().map(str::to_string)),
+        Some("renamed-again".into()),
+        "the resolved pending must carry the dependent write"
+    );
     assert!(
         matches!(
             svc.apply_opinion_frame(&next).await,
