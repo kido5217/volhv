@@ -1710,6 +1710,12 @@ describe("review round-5 witnesses", () => {
       data: Uint8Array.from([TAG_EPHEMERAL, ...eph.encodeAll()]).buffer,
     });
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // PR #21 round 19 (Minor): the row count alone cannot detect an
+    // early clear — an ephemeral branch that WRONGLY cleared
+    // catchupPending would still leave the row pending HERE and only
+    // mis-decide at the snapshot import. Demand the flag itself: catch-up
+    // is still pending after the ephemeral frame, before the UPDATE.
+    expect((h.client.debugDump() as { cp: boolean }).cp).toBe(true);
     // Catch-up UPDATE: the server log holds BOTH ops; A is causally
     // later, so the fold holds A. The late "commit" of B rides the
     // same causal order — it can never outrank A.
