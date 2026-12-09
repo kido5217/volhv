@@ -893,13 +893,21 @@ impl DocService {
         // join read its watermark — later admissions cannot delay
         // catch-up at all — and the receiver accrues unread frames
         // only across the snapshot compose and send, never across the
-        // whole drain (a long drain under heavy fan-out — ephemeral
-        // ticks, opinion relays, turn failures — can no longer lag the
-        // 256-slot receiver before it ever starts reading).
+        // whole drain (a long drain under heavy fan-out — opinion
+        // relays, plus the unguarded ephemeral ticks and turn
+        // failures — can no longer lag the 256-slot receiver before it
+        // ever starts reading).
         //
-        // Completeness survives because every fan-out happens UNDER
-        // the commits guard (`commit_with` and `commit_opinion` send
-        // inside their guard section). For any commit C and this
+        // Completeness survives because every committed DOCUMENT-UPDATE
+        // fan-out happens UNDER the commits guard (`commit_with` and
+        // `commit_opinion` send inside their guard section). Ephemeral
+        // ticks and turn-failure broadcasts publish UNGUARDED (round-22
+        // correction, thread 4851141385) and are deliberately outside
+        // this handoff's completeness claim: a joiner learns ephemeral
+        // state from `ephemeral_snapshot` below (cumulative
+        // `encode_all`, LWW-idempotent against a tick that raced the
+        // snapshot) and turn failures from the recent-failure ring
+        // replay in `run_peer`. For any commit C and this
         // join's guard section J: either C's guard section ends before
         // J begins — its effects are committed, hence inside the
         // export J takes under that same guard — or C broadcasts only

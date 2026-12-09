@@ -899,12 +899,24 @@ describe("review round-5 witnesses", () => {
       h.client.renderView().getMovableList<string>("sessions_order").toArray().map(String),
     ).not.toContain("S1"); // placement still owed
     const framesAfterEcho = h.updateFrames().length;
-    // Advance past the grace window with NO other inbound update: the
-    // sweep must notice the opened placement gate and ship the push.
-    // Past the pending timeout the silent lane's only legal progress:
-    // the owed placement re-stages over the live connection without
-    // any user action (the Retry's owed arm decides the same way).
-    vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS + 1_100);
+    // PR #21 round 22 (thread 4851110314): pin the RELEASE POINT
+    // between two bounds instead of a single unbounded advance.
+    // The grace deadline is NOT this fixture's release point (the
+    // measurement in the round-22 thread): the reopen's ENTRY-only
+    // resend physically carried the fork's push op forward, so the
+    // placement evidence spans the LIVE generation — and a
+    // same-generation span can never take a grace stamp (no future
+    // reconnect will age it out); its window is measured from the
+    // push bytes' last SHIP (`stampedAt`) and closes with the pending
+    // timeout. First bound: at grace expiry the gate must still be
+    // parked (a premature release fails here). Second bound: by the
+    // pending timeout the sweep itself must re-fork, re-author the
+    // push and ship it, with no inbound update and no manual Retry
+    // (a gate that never opens fails here).
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100); // grace long past
+    expect(h.updateFrames().length).toBe(framesAfterEcho); // no early release
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS - GHOST_GRACE_MS);
     expect(h.updateFrames().length).toBeGreaterThan(framesAfterEcho);
     h.echo(); // the server accepts the placement
     expect(
@@ -1434,6 +1446,102 @@ describe("review round-5 witnesses", () => {
     expect(h.pending()).toEqual([]);
   });
 
+  test("the duplicate-id repair keeps the FIRST position ([A,B,A] → [A,B])", () => {
+    // PR #21 round 22 (thread 4851110297): the repair's reverse scan
+    // kept the LAST occurrence — with another id BETWEEN the
+    // duplicates the doc displayed [A, B] before repair, yet the old
+    // repair persisted [B, A]. A forward pass records the duplicate
+    // indices, deleted back-to-front; this pins that the displayed
+    // order is what survives.
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S2", sessionText(null), { create: true });
+    h.echo(); // order [S2]
+    h.client.stageOpinion("sessions", "K9", sessionText(null), { create: true });
+    h.echo(); // order [S2, K9]
+    // A causally-later foreign insert of S2 AFTER K9: [S2, K9, S2].
+    const foreign = h.client.doc.fork();
+    foreign.getMovableList<string>("sessions_order").push("S2");
+    foreign.commit();
+    const dupFrame = foreign.export({
+      mode: "update",
+      from: h.client.doc.frontiersToVV(h.client.doc.frontiers()),
+    });
+    h.server.import(dupFrame);
+    const order = (doc: typeof h.client.doc) =>
+      doc.getMovableList<string>("sessions_order").toArray().map(String);
+    const framesBefore = h.updateFrames().length;
+    h.deliverPeer(dupFrame); // the importing settle repairs (refork arm)
+    expect(order(h.client.doc)).toEqual(["S2", "K9", "S2"]); // duplicate, measured
+    expect(h.updateFrames().length).toBeGreaterThan(framesBefore); // keep-first removes shipped
+    let guard = 0;
+    while (order(h.client.doc).length > 2 && guard++ < 32) h.echo();
+    expect(order(h.client.doc)).toEqual(["S2", "K9"]); // FIRST kept
+    expect(order(h.server)).toEqual(["S2", "K9"]); // same order server-side
+    expect(h.pending()).toEqual([]); // rows were closed; repair owes nothing
+  });
+
+  test("a rewrite acknowledged on the CURRENT generation still owes the presumed span", () => {
+    // PR #21 round 22 (thread 4851142181): round 21's fix was
+    // verified only for a rewrite acknowledged on gen 1 — the
+    // demanded variant acks the rewrite on gen 2. The old
+    // `presumptionOwed` row-open arm retired the retained span on the
+    // row's own live-send coverage, but the rewrite rode a fork that
+    // never saw the presumed bytes: CONCURRENT, fold-undecided, still
+    // outrankable. Pre-fix the span cleared at the ack's settle, a
+    // later sweep deleted the row, and delivering the old send then
+    // flipped the doc with no pending state anywhere. The predicate
+    // now judges the span's OWN delivery (`spanDelivered`).
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_EARLY), {
+      create: true,
+    });
+    h.echo();
+    h.client.stageOpinion("sessions", "K1", sessionText(null), { create: true });
+    h.client.stageOpinion("sessions", "K2", sessionText(null), { create: true });
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B @ F1 c5
+    const bFrame = h.updateFrames().slice(-1)[0]!; // UNREAD; server never sees it
+    h.client.discardOpinion("sessions:K1");
+    h.client.discardOpinion("sessions:K2");
+    h.socket.close(); // dies before any rewrite ships
+    vi.advanceTimersByTime(500);
+    h.socket.openSocket(); // gen 2
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // EARLY only, no B
+    // The rewrite is authored and ACKNOWLEDGED on gen 2 — the
+    // unverified variant. F2 authors under B's counter (the pads keep
+    // the rank deterministic), so B still outranks it if it lands.
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // A @ F2
+    h.echo(); // acknowledged on the LIVE generation
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    // Past the ghost's grace window and a second sweep: pre-fix the
+    // live-send coverage retired the presumption at the ack and the
+    // row died on a later sweep. The owed span must hold it unsynced.
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    vi.advanceTimersByTime(1_100);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // B lands: its span's own coverage resolves the presumption, the
+    // fold moves the doc off the acked intent, and the correction
+    // re-arms causally after B.
+    h.server.import(bFrame);
+    const framesBefore = h.updateFrames().length;
+    h.deliverPeer(bFrame);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(
+      sessionText(RESPONSE_LATE),
+    );
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.updateFrames().length).toBeGreaterThan(framesBefore); // the correction
+    h.deliverWire(framesBefore);
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
   test("an owed presumption survives grace and two sweeps, then auto-corrects the late overwrite", () => {
     // PR #21 round 20 (thread 4845317521) demanded: hold B past the
     // grace window and two sweeps, deliver it, and check A is
@@ -1505,6 +1613,59 @@ describe("review round-5 witnesses", () => {
     while (h.pending().length > 0 && guard++ < 32) h.echo();
     expect(h.pending()).toEqual([]);
     // A is corrected on every replica — no silent overwrite survived.
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
+  test("a covered old-fork winner landing under the ack re-arms instead of a silent close", () => {
+    // PR #21 round 22 (Major, thread 4851110303): the coverage close
+    // assumed the acknowledged send OUTRANKS every decided ghost — it
+    // does not. A ghost can be COVERED by the very import that also
+    // moves the doc ONTO its value (it wins the fold against the
+    // lower-ranked acked send), with its text differing from the
+    // row's intent. A covered ghost gates nothing (round-21 doctrine),
+    // so pre-fix this settle deleted the row with the doc on the
+    // ghost's bytes and the intent was never reissued. The close is
+    // now additionally gated on the doc HOLDING THE INTENT, and the
+    // mismatched row re-arms as an automatic correction.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_EARLY), {
+      create: true,
+    });
+    h.echo();
+    h.client.stageOpinion("sessions", "K1", sessionText(null), { create: true });
+    h.client.stageOpinion("sessions", "K2", sessionText(null), { create: true });
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B @ F1 c5
+    const bFrame = h.updateFrames().slice(-1)[0]!; // superset, UNREAD
+    h.client.discardOpinion("sessions:K1");
+    h.client.discardOpinion("sessions:K2");
+    // A ships and is ACKNOWLEDGED after the discard re-fork (F2, its
+    // counter UNDER B's c5 — the rank stays deterministic).
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // A @ F2
+    h.echo();
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    h.socket.close();
+    vi.advanceTimersByTime(500);
+    h.socket.openSocket(); // gen 2
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // holds A; never saw B
+    // B lands IMMEDIATELY — no grace expiry, no presumption anywhere:
+    // one import both covers B's ghost and moves the doc OFF the
+    // intent (c5 beats F2's counter). Pre-fix, this settle's coverage
+    // close deleted the row with the doc on B.
+    h.server.import(bFrame);
+    const framesBefore = h.updateFrames().length;
+    h.deliverPeer(bFrame);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(
+      sessionText(RESPONSE_LATE),
+    );
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.updateFrames().length).toBeGreaterThan(framesBefore); // the correction
+    h.deliverWire(framesBefore);
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
     expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
   });

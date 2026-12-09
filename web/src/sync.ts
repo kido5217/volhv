@@ -655,14 +655,22 @@ export class SyncClient {
     for (const listName of ["projects_order", "sessions_order"] as const) {
       const list = this.staging.getMovableList<string>(listName);
       const ids = list.toArray().map(String);
+      // Round 22 (thread 4851110297): collect duplicates in a FORWARD
+      // pass (keeping every id's FIRST position — the synced doc's
+      // displayed order is built from the same forward order, so the
+      // repair must agree with what the user saw), then delete the
+      // recorded indices back-to-front so earlier removals never shift
+      // a later recorded index. The old reverse scan kept the LAST
+      // occurrence: [A, B, A] repaired to [B, A], not [A, B].
       const seen = new Set<string>();
-      for (let i = ids.length - 1; i >= 0; i--) {
-        if (seen.has(ids[i])) {
-          list.delete(i, 1);
-          removed = true;
-        } else {
-          seen.add(ids[i]);
-        }
+      const dupIdx: number[] = [];
+      for (let i = 0; i < ids.length; i++) {
+        if (seen.has(ids[i])) dupIdx.push(i);
+        else seen.add(ids[i]);
+      }
+      for (let k = dupIdx.length - 1; k >= 0; k--) {
+        list.delete(dupIdx[k], 1);
+        removed = true;
       }
     }
     if (removed) this.staging.commit();
@@ -858,6 +866,15 @@ export class SyncClient {
           }
         }
         write.sent = [{ peer, through: t, gen: this.connGen }];
+        // Round 22 (thread 4851110308): the pending→unsynced timeout
+        // clock restarts at the PHYSICAL SHIP of this row's bytes, not
+        // at the original stage. An auto-correction rides a frame
+        // minutes after the user's write; flipping it back to Retry
+        // one second after its fresh frame went out races a send that
+        // has not had a full window to echo. Rows that never
+        // contribute bytes keep their original clock (a flip still
+        // fires on the dead-server timeout).
+        write.firstSent = Date.now();
         write.attemptCounter =
           write.attemptFork === this.staging
             ? Math.max(t, write.attemptCounter ?? 0)
@@ -930,11 +947,28 @@ export class SyncClient {
       // rides this frame (same fork peer, counter inside the span). An
       // old fork's push position never rides a new frame by number —
       // it keeps its own evidence until covered or proven dead.
+      // PR #21 round 22 (thread 4851110314): the already-landed test
+      // asks whether the RECEIVING DOC holds this push op — its
+      // version vector for the FORK's peer plus the placement itself.
+      // The old `po.through > docPeerFloor` compared the export's
+      // floor for the ship's own peer, meaningless once the fork
+      // rides another peer's history (a re-fork inherits the server's
+      // counter): a freshly-authored re-push op sat ABOVE that floor,
+      // so evidence advanced onto a span the inherited counter
+      // already counted covered while the id was nowhere in the doc —
+      // parking the placement gate forever (the stuck in-flight-push
+      // fixture). An id the doc does not place is never "already
+      // delivered".
       const po = write.pushOp;
+      const poLanded =
+        po !== undefined &&
+        this.orderPlacedInDoc(write) &&
+        (this.doc.frontiersToVV(this.doc.frontiers()).get(peer) ?? 0) >=
+          po.through;
       if (
         po !== undefined &&
         po.peer === peer &&
-        po.through > docPeerFloor &&
+        !poLanded &&
         po.through <= through
       ) {
         // PR #21 round 21 (thread 4845406562): this frame physically
@@ -1068,10 +1102,17 @@ export class SyncClient {
         // the honest evidence: the attempt's span physically carries
         // the row's content (the fork staged it) and reaching the doc
         // means the server imported the frame that carried it.
+        // Round 22 (thread 4851142181): a real live send clears the
+        // debt only when the DEBT SPAN itself is decided — its bytes
+        // covered the doc, or the attempt's fork physically carried it
+        // (`debtSelfLanded` below). The rewrite rides a re-fork that
+        // never saw the debt bytes: concurrent, fold-undecided, still
+        // outrankable — same correction as `presumptionOwed`.
         const debtRealSend =
           write.activeAttempt !== undefined &&
           write.activeAttempt.gen === this.connGen &&
           this.syncedInDoc(write) &&
+          this.docCovered(write.debt) &&
           (vv.get(write.activeAttempt.peer) ?? 0) >= write.activeAttempt.through;
         const debtSelfLanded =
           (vv.get(write.debt.peer) ?? 0) >= write.debt.through &&
@@ -1177,6 +1218,17 @@ export class SyncClient {
       // send's coverage keeps the key's span published otherwise,
       // dead-locking sibling rows' dead-bytes closes forever.
       if (ghostVerdict.presumed) this.presumedSpans.set(key, ghostVerdict.presumed);
+      // Round 22 (thread 4851142181): a published presumption resolves
+      // on its OWN delivery evidence, at any settle — not only inside
+      // a coverage close (whose extra gates can leave a delivered,
+      // content-outranked span published forever while the correction
+      // waits for a close that never opens).
+      const spanHere = this.presumedSpans.get(key);
+      const spanResolved =
+        ghostVerdict.presumed === undefined &&
+        spanHere !== undefined &&
+        this.spanDelivered(key, spanHere);
+      if (spanResolved) this.presumedSpans.delete(key);
       // PR #21 round 19 (Major): a ghost whose BYTES DIFFER from the
       // content this row would close on gates EVERY close, coverage
       // included — a foreign-fork covering frame does not physically
@@ -1221,6 +1273,17 @@ export class SyncClient {
       if (
         write.activeAttempt !== undefined &&
         (bytesLanded || diedWithIntentHeld || attemptDead) &&
+        // Round 22 (thread 4851110303, Major): a COVERAGE close must
+        // additionally find the doc holding the row's intent. Coverage
+        // proves the acked frame's bytes reached the doc; it does NOT
+        // prove they WON the fold — a concurrent, higher-ranked send
+        // can have landed under the ack, leaving the doc on the loser
+        // while the old close deleted the row and the intent was
+        // never reissued. A doc that does not match keeps the row
+        // pending: the refork tail (restage + `sendStaged`) authors
+        // the intent causally AFTER the landed winner and ships it as
+        // an automatic correction — never a silent vanish.
+        (!bytesLanded || this.syncedInDoc(write)) &&
         ghostGateHolds &&
         this.orderPlacedInDoc(write)
       ) {
@@ -1284,25 +1347,8 @@ export class SyncClient {
           // resolves it — coverage of the owed bytes themselves, or a
           // real re-send's contribution (both below and in the debt
           // arm above) — never on the rewrite's coverage alone.
-          if (bytesLanded && !ghostVerdict.presumedLost) this.presumedSpans.delete(key);
-          // Round-20 correction arm: an UNSYNCED row whose OWED
-          // presumption was UNDELIVERED at this settle's entry and is
-          // no longer owed — the late bytes LANDED and their fold rank
-          // beat the delivered rewrite — is not settled; it is an owed
-          // CORRECTION. Re-arm it: the refork restage sees the doc
-          // lacking the intent, authors a REAL op causally AFTER the
-          // landed ghost bytes, and `sendStaged` ships the correction
-          // immediately — the user's last intent wins the merge the
-          // way a Retry would, without waiting for the button.
-          // Narrowed to the SPAN-COVERED event on purpose: a fresh
-          // timeout presumption (span just minted, `undeliveredBefore`
-          // false at entry) and an unanswered owed span must NOT fire
-          // it — firing there would auto-retry every timeout sweep and
-          // loop the row pending↔unsynced against a server that is
-          // not answering (round-17 reserved that decision for the
-          // user's Retry and the catch-up re-push). A doc-MATCHING
-          // unsynced row (the silent-flip case) never reaches this
-          // branch's effect either: `syncedInDoc` excludes it.
+          if (bytesLanded && !ghostVerdict.presumedLost)
+            this.presumedSpans.delete(key);
           if (
             (write.state === "unsynced" || write.debt !== undefined) &&
             !this.syncedInDoc(write) &&
@@ -1310,6 +1356,25 @@ export class SyncClient {
             !undeliveredBefore &&
             this.presumedSpans.get(key) === undefined
           ) {
+            // Round-20 correction arm: an UNSYNCED row whose OWED
+            // presumption was UNDELIVERED at this settle's entry and is
+            // no longer owed — the late bytes LANDED and their fold
+            // rank beat the delivered rewrite — is not settled; it is
+            // an owed CORRECTION. Re-arm it: the refork restage sees
+            // the doc lacking the intent, authors a REAL op causally
+            // AFTER the landed ghost bytes, and `sendStaged` ships the
+            // correction immediately — the user's last intent wins the
+            // merge the way a Retry would, without waiting for the
+            // button. Narrowed to the SPAN-COVERED event on purpose:
+            // a fresh timeout presumption (span just minted,
+            // `undeliveredBefore` false at entry) and an unanswered
+            // owed span must NOT fire it — firing there would
+            // auto-retry every timeout sweep and loop the row
+            // pending↔unsynced against a server that is not answering
+            // (round-17 reserved that decision for the user's Retry
+            // and the catch-up re-push). A doc-MATCHING unsynced row
+            // (the silent-flip case) never reaches this branch's
+            // effect either: `syncedInDoc` excludes it.
             write.state = "pending";
             write.debt = undefined;
             this.stateDirty = true;
@@ -1819,38 +1884,43 @@ export class SyncClient {
    * 4835445978.) LAMPORT coverage (`vv >= through`) is no evidence of
    * delivery — any causally-later op at the same key makes the doc's
    * VV cover the presumed counters while the server may never have
-   * seen the presumed frame. The honest evidence differs by row:
+   * seen the presumed frame. The honest evidence is the SPAN's own
+   * delivery (`spanDelivered`).
    *
-   * * Row OPEN under the key: the presumed frame is an earlier
-   *   attempt of the same obligation; owed until the row's own
-   *   LIVE-generation send lands (its span carries the re-issued
-   *   content, causally after the presumed bytes — the fold is
-   *   decided the moment that delivery lands).
-   * * Row CLOSED under the key: no later intent exists, so the doc's
-   *   content at the key judges: presumed entry present = the bytes
-   *   DID land (the silence was an ack gap); entry absent = the
-   *   silence stands and the obligation survives.
+   * Round 22 (thread 4851142181): the old row-OPEN arm retired the
+   * span on the ROW's own live-send coverage — but a rewrite authored
+   * on a re-fork that never saw the presumed bytes is CONCURRENT with
+   * them, not causally after: its coverage says nothing about the
+   * fold, and the presumed frame can still land and outrank it (the
+   * round-20 learning at 732-738 in those very terms). A rewrite's
+   * coverage is therefore not span evidence; the span's own bytes are.
    */
   private presumptionOwed(key: string, s: GhostRecord): boolean {
-    const write = this.pending.get(key);
-    if (write !== undefined) {
-      const vv = this.doc.frontiersToVV(this.doc.frontiers());
-      return !(
-        write.activeAttempt !== undefined &&
-        write.activeAttempt.gen === this.connGen &&
-        !this.catchupPending &&
-        (vv.get(write.activeAttempt.peer) ?? 0) >= write.activeAttempt.through
-      );
-    }
+    return !this.spanDelivered(key, s);
+  }
+
+  /** Did a send mark's OWN bytes reach the syncing doc — its span
+   *  covered (the doc holds that counter or a later one from the same
+   *  fork), or the doc content at the key equals what the span carried
+   *  (a landed frame whose ack was lost — the r17 "ack gap")? Row
+   *  state is irrelevant: only the span's own delivery decides it. */
+  private spanDelivered(key: string, s: GhostRecord): boolean {
+    if (this.docCovered(s)) return true;
     const [kind, id] = key.split(":") as ["projects" | "sessions", string];
-    if (this.doc.getMap(kind).get(id) !== s.text) return true;
     if (s.orderInsert) {
+      // The span's OWN obligation is the placement: later rewrites of
+      // the entry text do not retroactively change what the dead frame
+      // owed, so a placed id IS the ack of those bytes even though the
+      // CURRENT entry text differs from the span's snapshot (found by
+      // the round-22 in-flight-push fixture: a push span minted at
+      // `tip:null` under a later `tip:<block>` rewrite would otherwise
+      // stay owed forever over a fully converged doc).
       const list = this.doc.getMovableList<string>(
         kind === "projects" ? "projects_order" : "sessions_order",
       );
-      if (!list.toArray().map(String).includes(id)) return true;
+      return list.toArray().map(String).includes(id);
     }
-    return false;
+    return this.doc.getMap(kind).get(id) === s.text;
   }
 
   private docCovered(s: { peer: PeerID; through: number }): boolean {

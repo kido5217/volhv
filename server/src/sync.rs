@@ -398,6 +398,20 @@ async fn run_peer(
                             sink.send(WsMessage::Binary(err_frame(code, &reason).into())),
                         )
                         .await;
+                        // D6 err-before-close, enforced against the
+                        // framing layer: tungstenite's write queue
+                        // PRIORITISES control frames over queued data
+                        // frames, so the Close that `close()` queues
+                        // on the way out can overtake an err frame
+                        // still buffered behind a stalled socket —
+                        // the peer then sees a clean end with the
+                        // typed err never delivered (measured: a
+                        // rate-sever under flood scheduling, where
+                        // the err `send` reported Ok but the client
+                        // stream ended first). Flushing here pushes
+                        // the err onto the wire BEFORE any Close can
+                        // be queued ahead of it.
+                        let _ = timeout(WRITE_CAP, sink.flush()).await;
                         break;
                     }
                     Some(PeerControl::Notice { code, reason }) => {
@@ -551,6 +565,29 @@ async fn run_peer(
                 // after sending, no further peer frames are processed.
                 OpinionAction::Sever { code, reason } => {
                     let _ = tx.send(PeerControl::Sever { code, reason }).await;
+                    // Drain the inbound side before this task exits.
+                    // Unread frames parked in this socket's receive
+                    // buffer make the kernel answer the final
+                    // `close()` with RST, and the reset discards the
+                    // outbound bytes still queued for delivery —
+                    // including the typed err this connection just
+                    // promised under D6 (measured: a rate sever
+                    // mid-flood, where frames the reader never pulled
+                    // after the breach turned the writer's clean close
+                    // into a connection reset, and the peer saw a dead
+                    // socket with no err). Post-verdict frames are
+                    // DISCARDED here, never admitted: the sever already
+                    // decided this connection, so no extra commit can
+                    // slip past the gate. Bounded: a live peer answers
+                    // the Close it was just sent (ending this stream);
+                    // a stalled one is cut by the cap. The peer-level
+                    // select gives this drain its grace window instead
+                    // of aborting the reader the moment the writer
+                    // completes.
+                    let drained = tokio::time::timeout(CLOSE_DRAIN_CAP, async {
+                        while stream.next().await.is_some() {}
+                    });
+                    let _ = drained.await;
                     break;
                 }
             }
@@ -567,7 +604,17 @@ async fn run_peer(
     let mut writer = writer;
     let mut reader = reader;
     tokio::select! {
-        _ = &mut writer => { reader.abort(); }
+        _ = &mut writer => {
+            // The writer may finish (err delivered, close sent) while
+            // the reader is mid-drain of the inbound side after a
+            // sever. Aborting then leaves bytes unread — the kernel
+            // turns the socket's close into RST and the err this
+            // connection promised is lost with the queue (D6
+            // err-before-close, round 22). Wait out the reader's own
+            // bounded drain, then abort a genuinely stuck one.
+            let _ = timeout(CLOSE_DRAIN_CAP, &mut reader).await;
+            reader.abort();
+        }
         _ = &mut reader => { let _ = writer.await; }
     }
 }
@@ -582,6 +629,11 @@ enum PeerControl {
     /// Peer-initiated end: close quietly.
     Bye,
 }
+
+/// Bound on the post-sever inbound drain (see the reader's Sever arm):
+/// long enough for a live peer to answer the Close, short enough that a
+/// stalled peer cannot hold the reader task hostage.
+const CLOSE_DRAIN_CAP: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Per-connection opinion-frame token bucket (task 2.1 lane bound): every
 /// accepted 0x02 buys a fork (O(doc)) plus a guard-held validation — cheap

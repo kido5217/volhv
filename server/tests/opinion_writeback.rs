@@ -99,8 +99,35 @@ impl Rep {
     }
 
     /// The author's view after the ack: fold the relayed echo back in.
+    ///
+    /// Tolerates a zero-effect import (all ops already known): the
+    /// server's relay is global, so a peer whose doc already covers
+    /// the shipped state — e.g. it pulled a peer's frames into its
+    /// STAGED doc for a crafted overlap — legitimately sees a null
+    /// echo. Import failure remains a genuine bug and must panic.
     fn ack(&mut self, bytes: &[u8]) {
-        self.doc.import(bytes).unwrap();
+        match self.doc.import(bytes) {
+            Ok(status) => assert!(
+                status.pending.is_none(),
+                "echo left pending ops: {status:?}"
+            ),
+            // Measured Loro 1.19.1 shape: an update that carries no
+            // new ops exports as an empty blob, and `import` reports
+            // it as a decode failure ("Invalid magic bytes") rather
+            // than a benign no-op status. The server's relay is
+            // global, so a peer whose doc already covers the shipped
+            // state — e.g. it pulled a peer's frames into its STAGED
+            // doc for a crafted overlap — legitimately receives such
+            // an echo. Only this exact empty-blob shape is tolerated;
+            // any other Err (truncated bytes, rollback) still panics.
+            Err(e) => {
+                assert!(
+                    bytes.is_empty() && e.to_string().contains("magic bytes"),
+                    "echo import failed: {e} ({} bytes)",
+                    bytes.len()
+                );
+            }
+        }
     }
 }
 
@@ -2400,7 +2427,7 @@ mod ws {
         catch_up_first(&mut a, &a_doc).await;
         catch_up_first(&mut b, &b_doc).await;
         let rep = Rep { doc: a_doc };
-        let rep_b = Rep { doc: b_doc };
+        let mut rep_b = Rep { doc: b_doc };
         // B's write stages pre-flood (its fork predates every flood op)
         // and goes out at frame 10 of 26 — mid-flood, with ten admitted
         // frames already queued through the gate.
@@ -2513,7 +2540,12 @@ mod ws {
         // timeout would pass it (round-8). 10 s bounds the legal
         // scheduler stall at this frame size (jam-close impossible,
         // see doc comment).
+        let mut dbg_tail = 0u32;
         while !saw_close {
+            dbg_tail += 1;
+            if dbg_tail % 25 == 1 {
+                eprintln!("DBG tail iter={dbg_tail}");
+            }
             match tokio::time::timeout(Duration::from_secs(10), a.next()).await {
                 Ok(Some(Ok(Message::Binary(f)))) => {
                     if f.first() == Some(&TAG_ERR) && err.is_none() {
@@ -2535,9 +2567,7 @@ mod ws {
             }
         }
         let (code, reason) = err.expect(
-            "every frame was written; the code-2 rate err must arrive \
-             before the close (jam-close is window-impossible at this \
-             frame size — close-without-err is a regression)",
+            "every frame was written; the code-2 rate err must arrive \n             before the close — the writer flushes the err before \n             queueing Close (tungstenite prioritises control \n             frames; close-without-err is a regression)",
         );
         assert_eq!(code, 2);
         assert!(reason.contains("rate"));
@@ -2554,6 +2584,71 @@ mod ws {
             "clean peer's write never acked WHILE A's flood was in \
              flight (mid-flood ack demanded, PR #21 round 20 thread \
              4843202440) — isolation across the flood unproven"
+        );
+
+        // Round-22 (thread 4851110286): survival needs POSITIVE
+        // evidence on B's socket after A's close — the pump stopped
+        // reading B the moment A's 26th send ended, so a queued echo
+        // arriving after that point could strand the mid-flood
+        // verdict on stale evidence. Send a FRESH write on B's
+        // original socket and read B under ONE bounded deadline until
+        // that write acks: queued echoes may arrive and import freely
+        // (they are accepted, not skipped), while a B severed by A's
+        // breach fails the read with None or an err frame, and a
+        // silent socket breaches the deadline.
+        let (b2_frame, b2_want) = rep_b.stage_tracking(|doc| {
+            doc.get_map("sessions")
+                .insert(
+                    "01SESSIONCTRLSPAREDAAAAAB",
+                    session_body("CtrlSpared2"),
+                )
+                .unwrap();
+        });
+        let mut f = vec![TAG_UPDATE];
+        f.extend_from_slice(&b2_frame);
+        b.send(Message::Binary(f.into()))
+            .await
+            .expect("B send after A's close: a severed clean peer must not get here silently");
+        let mut b_closed = false;
+        let acked_after_close = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match b.try_next().await {
+                    Ok(None) | Err(_) => {
+                        b_closed = true;
+                        return false;
+                    }
+                    Ok(Some(Message::Binary(bytes))) => {
+                        let bytes = bytes.to_vec();
+                        if bytes.first() == Some(&TAG_ERR) {
+                            return false; // an err to B = not spared
+                        }
+                        // ack() imports the frame payload (the wire
+                        // tag byte is framing, not update bytes); the
+                        // write is acked when the staging frontiers
+                        // it minted are covered by the replica's VV.
+                        rep_b.ack(&bytes[1..]);
+                        let vv = rep_b
+                            .doc
+                            .frontiers_to_vv(&rep_b.doc.state_frontiers())
+                            .unwrap_or_default();
+                        if b2_want.iter().all(|id| {
+                            vv.get(&id.peer).is_some_and(|c| *c > id.counter)
+                        }) {
+                            return true;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            acked_after_close,
+            "clean peer's post-close write never acked within 10s \
+             (socket closed: {b_closed}) — a surviving healthy peer \
+             acks a fresh write; B's mid-flood ack alone is not \
+             survival evidence (PR #21 round 22, thread 4851110286)"
         );
         server.abort();
     }
