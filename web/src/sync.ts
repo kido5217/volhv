@@ -557,6 +557,61 @@ export class SyncClient {
     this.staging.commit();
   }
 
+  /** Does the SYNCED doc hold a duplicate id in either order list?
+   *  Cheap presence probe for the settle hot path — the repair block
+   *  only restages when this says yes (or a refork is already owed). */
+  private orderDuplicatesPresent(): boolean {
+    for (const listName of ["projects_order", "sessions_order"] as const) {
+      const ids = this.doc.getMovableList<string>(listName).toArray().map(String);
+      if (new Set(ids).size !== ids.length) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Stage removes for every duplicate occurrence in the staging order
+   * lists, keeping the FIRST position of each id (PR #21 round 20,
+   * thread 4845314152). Duplicates arise only from the D4-legalized
+   * dead-fork landing race — `applyStaged` never re-pushes an id the
+   * list already holds — so the repair is a no-op on every healthy
+   * state and terminates: once the removes land, every replica
+   * computes the same unique list and stages nothing.
+   */
+  private repairOrderDuplicates(): boolean {
+    let removed = false;
+    for (const listName of ["projects_order", "sessions_order"] as const) {
+      const list = this.staging.getMovableList<string>(listName);
+      const ids = list.toArray().map(String);
+      const seen = new Set<string>();
+      for (let i = ids.length - 1; i >= 0; i--) {
+        if (seen.has(ids[i])) {
+          list.delete(i, 1);
+          removed = true;
+        } else {
+          seen.add(ids[i]);
+        }
+      }
+    }
+    if (removed) this.staging.commit();
+    return removed;
+  }
+
+  /** A staged order-repair with no pending rows cannot ride
+   *  `sendStaged` (row frames only) — send the staging-vs-doc diff as
+   *  a plain lane frame. No watermark is recorded: the repair is
+   *  idempotent and recomputed on every settle, so a lost frame
+   *  re-issues at the next import. */
+  private sendRepair(): void {
+    if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) return;
+    const from = this.doc.frontiersToVV(this.doc.frontiers());
+    const update = this.staging.export({ mode: "update", from });
+    if (update.length === 0) return;
+    const frame = new Uint8Array(1 + update.length);
+    frame[0] = TAG_UPDATE;
+    frame.set(update, 1);
+    this.ws.send(frame);
+  }
+
   private sendStaged(keys?: ReadonlySet<string>): void {
     // OPEN only: a native socket still CONNECTING throws
     // InvalidStateError on send, and a stage during connect must not
@@ -1100,8 +1155,49 @@ export class SyncClient {
           // holds only LIVE ghosts; a RETIRED presumption leaves no
           // ghost-map record (round-16: its debt is held on the row),
           // so it never blocks this close.
-          if (bytesLanded) this.presumedSpans.delete(key);
-          if (ghostVerdict.presumedLost || unsyncedHold) {
+          // PR #21 round 20 (thread 4845317521): coverage of the
+          // CURRENT attempt proves THIS frame's bytes — it says nothing
+          // about an owed presumption on a FOREIGN fork, whose bytes
+          // are different content the doc never held. Clearing an OWED
+          // span on A's coverage destroyed the only evidence that a
+          // late B could still land and outrank the delivered A, and
+          // the next sweep deleted the row silently (their steps 2-3,
+          // verified against the branch nesting). The span now clears
+          // only when nothing is owed under the key: an owed
+          // presumption keeps the row visibly unsynced until delivery
+          // resolves it — coverage of the owed bytes themselves, or a
+          // real re-send's contribution (both below and in the debt
+          // arm above) — never on the rewrite's coverage alone.
+          if (bytesLanded && !ghostVerdict.presumedLost) this.presumedSpans.delete(key);
+          // Round-20 correction arm: an UNSYNCED row whose OWED
+          // presumption was UNDELIVERED at this settle's entry and is
+          // no longer owed — the late bytes LANDED and their fold rank
+          // beat the delivered rewrite — is not settled; it is an owed
+          // CORRECTION. Re-arm it: the refork restage sees the doc
+          // lacking the intent, authors a REAL op causally AFTER the
+          // landed ghost bytes, and `sendStaged` ships the correction
+          // immediately — the user's last intent wins the merge the
+          // way a Retry would, without waiting for the button.
+          // Narrowed to the SPAN-COVERED event on purpose: a fresh
+          // timeout presumption (span just minted, `undeliveredBefore`
+          // false at entry) and an unanswered owed span must NOT fire
+          // it — firing there would auto-retry every timeout sweep and
+          // loop the row pending↔unsynced against a server that is
+          // not answering (round-17 reserved that decision for the
+          // user's Retry and the catch-up re-push). A doc-MATCHING
+          // unsynced row (the silent-flip case) never reaches this
+          // branch's effect either: `syncedInDoc` excludes it.
+          if (
+            (write.state === "unsynced" || write.debt !== undefined) &&
+            !this.syncedInDoc(write) &&
+            retainedBefore !== undefined &&
+            !undeliveredBefore &&
+            this.presumedSpans.get(key) === undefined
+          ) {
+            write.state = "pending";
+            write.debt = undefined;
+            this.stateDirty = true;
+          } else if (ghostVerdict.presumedLost || unsyncedHold) {
             if (write.state !== "unsynced") {
               write.state = "unsynced";
               this.stateDirty = true;
@@ -1144,9 +1240,30 @@ export class SyncClient {
         } else this.pending.delete(key);
       }
     }
-    if (refork) {
+    // Order-list uniqueness repair (PR #21 round 20, thread
+    // 4845314152): a create whose push rode a DEAD fork can land
+    // AFTER the grace window and the re-push — the D4 doctrine
+    // legalizes the race (catch-up cannot prove a dead send's
+    // undeliverability, and holding the placement obligation forever
+    // silently DROPS the placement when the bytes really died). The
+    // repair closes the race's visible effect instead: on a quiet
+    // doc, remove every LATER duplicate occurrence, keeping the
+    // first position. The rule is computed from the shared synced
+    // state, so concurrent repairing clients target the same element
+    // and Loro merges their removes into one. The repair must fire on
+    // the settle whose IMPORT created the duplicate — a plain live
+    // frame, not only a catch-up re-fork — so a duplicate in the doc
+    // triggers its own staging restage (the same fresh-fork machinery
+    // `refork` runs; a clean doc never takes it). Deletes must be
+    // authored against the CURRENT doc state, which is why the fork
+    // refresh and the repair share one block. After catch-up import
+    // the doc alone is authoritative, so the hook runs once
+    // `catchupPending` has cleared.
+    const dupes = !this.catchupPending && this.orderDuplicatesPresent();
+    if (refork || dupes) {
       this.staging = this.doc.fork();
       this.restageAll();
+      const repaired = !this.catchupPending && this.repairOrderDuplicates();
       // A restaged row whose content the doc LACKS (e.g. catch-up left
       // the key at a superseded state that beat this client's rewrite)
       // now carries a real op on the fresh fork — push it immediately
@@ -1156,6 +1273,11 @@ export class SyncClient {
       // unchanged content re-exports from the doc's VV floor and carries
       // no op for that row (`through === 0` skip on an empty export).
       this.sendStaged();
+      // A repair with no pending rows to stamp leaves `sendStaged`
+      // unreachable (it sends only row frames); ship it as its own
+      // lane frame — the server gate accepts order removes like any
+      // all-opinion update.
+      if (repaired && this.pending.size === 0) this.sendRepair();
     }
     if (this.pending.size === 0) this.stopPendingSweep();
   }

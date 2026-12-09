@@ -858,9 +858,10 @@ impl DocService {
         self.fanout.subscribe()
     }
 
-    /// Atomic WS join (design D1 + D3): registers the live subscription
-    /// FIRST, then composes the ephemeral snapshot and the catch-up export
-    /// while holding the commits guard — commits fan out only under that
+    /// Atomic WS join (design D1 + D3): reads the opinion drain
+    /// watermark FIRST, registers the live subscription next, then
+    /// composes the ephemeral snapshot and the catch-up export while
+    /// holding the commits guard — commits fan out only under that
     /// guard, so the export can neither MISS a commit the subscription
     /// already carries, nor expose a placement from a transaction that can
     /// still roll back. The receiver may already buffer frames newer than
@@ -876,27 +877,34 @@ impl DocService {
         &self,
         peer_vv: &loro::VersionVector,
     ) -> Result<(broadcast::Receiver<SyncFrame>, Option<Vec<u8>>, Vec<u8>), JoinError> {
-        let live = self.subscribe_frames();
         // Catch-up completeness for the opinion lane (PR #21 round-10,
-        // thread 746; bounded in round 19). A frame admitted over an
-        // already-dead socket may sit between admission and relay — its
-        // commit queued behind this join's guard section — and would then
+        // thread 746; bounded in round 19, boundary tightened in round
+        // 20, thread 4843202405). A frame admitted over an already-dead
+        // socket may sit between admission and relay — its commit
+        // queued behind this join's guard section — and would then
         // reach the new subscriber only as a LIVE update while the
         // exported snapshot lacks it. Drain the admissions claimed
         // BEFORE the watermark first.
         //
-        // Order is what makes the bound sound: subscribe FIRST, then
-        // read the watermark. An admission that claims its seq after
-        // the watermark read is registered on `live` (the subscription
-        // precedes it), so its commit reaches this peer live even when
-        // it lands after the export — waiting for it would let other
-        // connections' steady opinion traffic starve the join (the
-        // count-equals-zero drain had no exit under a sustained stream).
-        // An admission before the watermark may already be committed or
+        // Order is what makes the bound sound: read the watermark
+        // FIRST, subscribe second, drain third. The drain therefore
+        // waits ONLY for admissions that claimed their seq before this
+        // join even subscribed — later admissions cannot delay catch-up
+        // at all, and no frame falls between the two delivery channels:
+        // every fan-out happens UNDER the commits guard (`commit_with`
+        // and `commit_opinion` send inside their guard section), so an
+        // admission that claims its seq after the watermark either
+        // completed its broadcast BEFORE this join acquires the guard —
+        // and then its effects are inside the export, taken under that
+        // same guard — or it broadcasts only AFTER the guard section,
+        // by which time `live` is registered and carries it. An
+        // admission before the watermark may already be committed or
         // queued behind this very guard: neither live delivery nor the
         // export could carry it in that second shape, so the drain
-        // waits for its completion.
+        // waits for its completion — a finite set, each completion
+        // advancing the floor, so the drain always exits.
         let watermark = self.opinion_seq.load(Ordering::Acquire);
+        let live = self.subscribe_frames();
         loop {
             // A FRESH waiter each iteration: a `Notified` built once
             // outside the loop stays completed after the first wake,

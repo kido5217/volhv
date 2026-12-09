@@ -379,8 +379,12 @@ async fn race_folded_offlane_smuggle_severs_whole_frame() {
     // client's staging fork inside the stage closure — `fork` mints a
     // fresh peer), so the LWW fold on `parents` resolves identically on
     // every run. Measured outcome in the probe below: the CLIENT's
-    // concurrent write wins the tiebreak here; the gate is
-    // fold-direction-independent either way.
+    // concurrent write wins the tiebreak here, so the smuggle is the
+    // WINNER and severs (PR #21 round 20, thread 4843202426: this test
+    // only pins the fold-WINNING direction — when the fold ERASES the
+    // off-lane insert both channels go silent and the frame proceeds,
+    // pinned by the erased twin below; fold direction is not
+    // gate-independent).
     svc.doc().set_peer_id(u64::MAX - 1).unwrap();
     let seed = "block-seed-000000000000aa";
     // Server side: an initial value, then the holder op — both under
@@ -640,14 +644,17 @@ async fn race_fold_erased_offlane_smuggle_verdict_matches_observation() {
 /// spec's posture for a fully-applied update whose ops change nothing
 /// visible (the merge-loser policy from round 8: the schema-valid half
 /// must persist; dropping ops pends the author's causal chain). This is
-/// NOT a detection gap worth severing over: the only off-lane write
-/// invisible to BOTH gate channels is one whose value the root already
-/// holds — every different-valued off-lane op fires at least one
-/// channel, pinned by the two witnesses above (different value that
-/// WINS: `race_folded...` — the diff reports it and the value delta
-/// confirms; different value that LOSES the fold:
-/// `merge_losing_offlane_smuggle...` — the diff reports the erased op;
-/// value-erasing PAIR: `net_zero...` — the insert op fires the diff).
+/// NOT a detection gap worth severing over (PR #21 round 20, thread
+/// 4843202426, corrected): a fold-ERASED off-lane write is invisible to
+/// BOTH gate channels too — the diff channel reports delta events and
+/// an erased op leaves none, and the deep-value channel compares final
+/// values the fold restored. Round 19's claim that the diff reports
+/// erased ops was measured false by `race_fold_erased_offlane_smuggle
+/// ...`, which pins the ERASED verdict as `Applied` — the same tolerated
+/// class as this same-value smuggle, with the same loser-ranking
+/// residual. What DOES fire a channel: different value that WINS
+/// (`race_folded...` — delta visible and value delta confirms) and the
+/// value-erasing PAIR (`net_zero...` — the insert op fires the diff).
 /// A same-value smuggle cannot move off-lane state beyond what it
 /// already was: the probe pins the imported span (both ops), the root
 /// value at the holder's, and the live doc + fleet end byte-identical
@@ -656,20 +663,21 @@ async fn race_fold_erased_offlane_smuggle_verdict_matches_observation() {
 /// zero effect is stated AGAINST THE MERGE TARGET — the value it
 /// writes is one the log already accepted, so its persisted record
 /// behaves exactly like a lane loser's; a later fold can still rank
-/// that recorded value, bounded by its Lamport, as a loser's can); the
+/// that recorded value, bounded by its Lamport, as a loser's can; the
 /// spaced third-write witness pins fold equality with the record-free
-/// history.
-/// hold in EVERY causal order, and there the smuggled op WINS its
-/// fold): its value is the holder's literal, so the deep value equals
-/// the live doc's either way.
+/// history hold in EVERY causal order, and there the smuggled op WINS
+/// its fold): its value is the holder's literal, so the deep value
+/// equals the live doc's either way.
 ///
 /// Round 10 measured WHY no gate channel can reach this class on Loro
 /// 1.19.1's facade (the pre-cleared-fork probe was built and ran): a
 /// probe fork whose off-lane keys are deleted or sentinel-overwritten
 /// commits those local ops at the doc's CURRENT frontier — strictly
 /// later lamports than the smuggled op — so the fold erases the smuggled
-/// op from the probe's final state too, and diff events are computed on
-/// final-state comparison (the `race_folded` sever fires because that
+/// op from the probe's outcome too: the diff channel (delta events, per
+/// the round-19 design) records nothing for an op the fold erased, and
+/// the deep-value channel's before/after comparison sees an unchanged
+/// value (the `race_folded` sever fires because that
 /// frame's smuggled op WINS its fold — measured, its probe ends on the
 /// smuggled value). Op-level targets are `pub(crate)` inside
 /// loro-internal, and `ImportStatus.success` carries peer spans only —
@@ -2061,6 +2069,34 @@ mod ws {
         (ws, doc)
     }
 
+    /// Read the hello answer and the join's initial catch-up update and
+    /// import it (PR #21 round 20, thread 4843202440): once this returns
+    /// the server has registered the peer — its subscription exists and
+    /// its catch-up was exported — so any frame the peer later sees is
+    /// proof of delivery ACROSS work already in flight, not of a join
+    /// that raced in after the fact. Bounded: a missing catch-up fails.
+    async fn catch_up_first(
+        ws: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+        doc: &LoroDoc,
+    ) {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("join catch-up frame timed out")
+                .expect("join socket alive")
+                .expect("join frame readable");
+            let Message::Binary(b) = frame else { continue };
+            match b.first() {
+                Some(&TAG_UPDATE) => {
+                    doc.import(&b[1..]).unwrap();
+                    return;
+                }
+                Some(&TAG_ERR) => panic!("server rejected the join: {b:?}"),
+                _ => {}
+            }
+        }
+    }
+
     /// Per-connection token bucket: breach SEVERS the abuser with a
     /// code-2 rate err and leaves other live connections untouched.
     /// The burst-capacity boundary (all 20 pass, frame 21 severs with
@@ -2331,6 +2367,15 @@ mod ws {
     /// is structurally guaranteed by the fixed clock pinned above:
     /// 26 zero-refill frames against a 20-token burst cannot all be
     /// admitted.
+    ///
+    /// Isolation leg (PR #21 round 20, thread 4843202440): B performs
+    /// its full join — hello answered, initial catch-up imported —
+    /// BEFORE frame 1 of the flood, stages its write on a fork that
+    /// predates every flood op, and sends at frame 10 of 26 while ten
+    /// admitted frames are mid-gate. The pump imports B's frames and
+    /// yields every iteration (cooperative runtime), and B's ack is
+    /// demanded BEFORE A's close is observed — the ack crosses an
+    /// actively-abused server, not a post-mortem one.
     #[tokio::test]
     async fn rate_breach_delivers_code_two_err_before_close_controlled() {
         let dir = TempDir::new().unwrap();
@@ -2349,7 +2394,26 @@ mod ws {
         // isolation pass with positive breach evidence — the demand
         // the flood sibling can only make conditionally.
         let (mut b, b_doc) = join(addr).await;
+        // Registration is PROVEN before the flood (round 20): hello
+        // answered and the join's initial catch-up imported for BOTH
+        // peers, so B cannot have joined after A's breach.
+        catch_up_first(&mut a, &a_doc).await;
+        catch_up_first(&mut b, &b_doc).await;
         let rep = Rep { doc: a_doc };
+        let rep_b = Rep { doc: b_doc };
+        // B's write stages pre-flood (its fork predates every flood op)
+        // and goes out at frame 10 of 26 — mid-flood, with ten admitted
+        // frames already queued through the gate.
+        let (b_frame, b_want) = rep_b.stage_tracking(|doc| {
+            doc.get_map("sessions")
+                .insert(
+                    "01SESSIONCTRLSPAREDAAAAAA",
+                    session_body("CtrlSpared"),
+                )
+                .unwrap();
+        });
+        let mut b_sent = false;
+        let mut acked_mid_flood = false;
         let mut err: Option<(u8, String)> = None;
         let mut saw_close = false;
         // Starvation detector (same 3 s pump discipline as the flood
@@ -2408,6 +2472,39 @@ mod ws {
                     }
                 }
             }
+            if sent == 10 && !b_sent {
+                b_sent = true;
+                let mut bf = vec![TAG_UPDATE];
+                bf.extend_from_slice(&b_frame);
+                b.send(Message::Binary(bf.into())).await.unwrap();
+            }
+            match b.try_next().now_or_never() {
+                Some(Ok(Some(Message::Binary(bb)))) => match bb.first() {
+                    Some(&TAG_UPDATE) => {
+                        rep_b.doc.import(&bb[1..]).unwrap();
+                    }
+                    other => panic!(
+                        "the clean peer received a non-update frame \
+                         (tag {other:?}) while A's flood was in flight: \
+                         isolation broken"
+                    ),
+                },
+                Some(Ok(Some(_))) => {}
+                Some(Ok(None)) | Some(Err(_)) => panic!(
+                    "the clean peer's socket closed while A's flood was \
+                     still in flight: isolation broken"
+                ),
+                None => {}
+            }
+            if !acked_mid_flood {
+                let have = rep_b.doc.state_frontiers();
+                acked_mid_flood = b_want.iter().all(|w| have.iter().any(|h| &h == w));
+            }
+            // Cooperative scheduler: on a current-thread runtime the
+            // server's B tasks run only when WE yield; without this the
+            // pump could spin all 26 frames without B's gate being
+            // serviced once.
+            tokio::task::yield_now().await;
         }
         // Finish the stream (await-drain: buffered frames may still be
         // owed when the breach fires). A read timeout FAILS the test:
@@ -2446,59 +2543,34 @@ mod ws {
         assert!(reason.contains("rate"));
         assert!(saw_close, "err sent but connection never closed");
 
-        // Isolation leg with positive breach evidence (thread 4843202440):
-        // the breach above was DEMANDED, not assumed — so B committing
-        // and getting its echo across the flood now proves the promise
-        // (one connection's bucket is that connection's alone). A sever
-        // or err reaching B mid-flood fails here instead.
-        let rep = Rep { doc: b_doc };
-        let (frame, want) = rep.stage_tracking(|doc| {
-            doc.get_map("sessions")
-                .insert(
-                    "01SESSIONCTRLSPAREDAAAAAA",
-                    session_body("CtrlSpared"),
-                )
-                .unwrap();
-        });
-        let mut f = vec![TAG_UPDATE];
-        f.extend_from_slice(&frame);
-        b.send(Message::Binary(f.into())).await.unwrap();
-        // Coverage of B's own staged frontier — presence of the key
-        // proves nothing (A's accepted flood entries rode B's catch-up
-        // too), and the wait is bounded by a deadline, not a frame
-        // count, so a legitimately backlog-but-healthy socket is not
-        // quit on (same discipline as the flood sibling).
-        let mut acked = false;
-        let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let have = rep.doc.state_frontiers();
-            if want.iter().all(|w| have.iter().any(|h| &h == w)) {
-                acked = true;
-                break;
-            }
-            let budget = ack_deadline.saturating_duration_since(tokio::time::Instant::now());
-            if budget.is_zero() {
-                break;
-            }
-            let Ok(Some(Ok(Message::Binary(bb)))) = tokio::time::timeout(budget, b.next()).await
-            else {
-                break;
-            };
-            match bb.first() {
-                Some(&TAG_UPDATE) => {
-                    rep.doc.import(&bb[1..]).unwrap();
-                }
-                other => panic!(
-                    "the clean peer received a non-update frame \
-                     (tag {other:?}) across a proven breach: isolation broken"
-                ),
-            }
-        }
+        // Isolation verdict with positive breach evidence (thread
+        // 4843202440): B registered and caught up before frame 1, its
+        // write rode mid-flood at frame 10, and its ack was imported by
+        // the pump WHILE A's flood was still in flight — demanded here,
+        // before A's close is observed, not after it. A sever or err
+        // reaching B mid-flood already failed in the pump arm above.
         assert!(
-            acked,
-            "clean peer's write never acked across a PROVEN breach — isolation broken"
+            acked_mid_flood,
+            "clean peer's write never acked WHILE A's flood was in \
+             flight (mid-flood ack demanded, PR #21 round 20 thread \
+             4843202440) — isolation across the flood unproven"
         );
         server.abort();
+    }
+}
+
+/// Poll a pinned future exactly once with a noop waker; `Some(output)`
+/// when Ready (PR #21 round 20, thread 4843202463). One poll is one
+/// deterministic scheduler step owned by THIS task — a Pending verdict
+/// cannot be manufactured by a spawned task that never got polled.
+fn poll_pin<F>(fut: &mut std::pin::Pin<&mut F>) -> Option<F::Output>
+where
+    F: std::future::Future,
+{
+    use std::task::{Context, Poll, Waker};
+    match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(v) => Some(v),
+        Poll::Pending => None,
     }
 }
 
@@ -2516,42 +2588,48 @@ async fn join_catch_up_drains_admitted_opinions_before_exporting() {
     let svc = Arc::new(svc);
     // Exactly what run_peer does on wire arrival, before the gate task.
     let inflight = svc.opinion_arrived();
-    // PR #21 round 19 (Minor): the drain verdict must not borrow its
-    // power from commit timing. Poll the join to completion while the
-    // admission guard is held and NO commit task exists yet — nothing
-    // else can hold the `commits` mutex in this window, so a drain-less
-    // `join_snapshot` would take it and EXPORT inside the poll (the
-    // future completes and this assertion fails — the old shape let a
-    // slow commit hide the missing drain behind mutex contention).
-    // The drain implementation parks the join on the completion
-    // notification instead, so the poll stays pending for the
-    // admission's whole uncommitted life.
-    let svc3 = svc.clone();
-    let mut join = tokio::spawn(async move { svc3.join_snapshot(&Default::default()).await });
+    // PR #21 rounds 19-20 (thread 4843202463): poll the join future
+    // DIRECTLY, once, with a noop waker, while the admission guard is
+    // held and NO commit exists yet — nothing else can hold the
+    // `commits` mutex in this window, so a drain-less `join_snapshot`
+    // would take it and EXPORT inside this very poll and run to Ready
+    // (failing the assertion below). The drain implementation parks
+    // the join on the completion notification instead, so the poll is
+    // Pending for the admission's whole uncommitted life — and because
+    // the poll happens on THIS task, Pending here is proof about the
+    // future, not about whether a spawned task ever got scheduled
+    // (round 20: awaiting a JoinHandle proved only the wait timed out).
+    let empty_vv = loro::VersionVector::default();
+    let join = svc.join_snapshot(&empty_vv);
+    tokio::pin!(join);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(250), &mut join)
-            .await
-            .is_err(),
-        "join exported while an admitted opinion was still uncommitted"
+        poll_pin(&mut join).is_none(),
+        "join reached the doc while an admitted opinion was still \
+         uncommitted — the drain never ran"
     );
     // Only now does the committed frame run — under the still-held
-    // guard the join stays parked; after the release it finishes and
-    // its catch-up must carry the drained effect.
-    let svc2 = svc.clone();
-    let commit = tokio::spawn(async move {
-        let rep = Rep::new();
-        let frame = rep.stage(insert_session(
-            "01SESSIONDRAINEDAAAAAAAA",
-            &session_body("Drained"),
-        ));
-        assert!(
-            svc2.commit_opinion(&frame).await.unwrap(),
-            "the staged session entry must apply"
-        );
-    });
-    commit.await.unwrap();
-    drop(inflight); // the gate task finished; its guard released
-    let (_live, _eph, catch_up) = join.await.unwrap().expect("join after drain");
+    // admission guard the parked join cannot pass its drain; after the
+    // release it must finish, and its catch-up must carry the effect.
+    let rep = Rep::new();
+    let frame = rep.stage(insert_session(
+        "01SESSIONDRAINEDAAAAAAAA",
+        &session_body("Drained"),
+    ));
+    assert!(
+        svc.commit_opinion(&frame).await.unwrap(),
+        "the staged session entry must apply"
+    );
+    drop(inflight); // the admission guard releases
+    let result = loop {
+        if let Some(done) = poll_pin(&mut join) {
+            break done;
+        }
+        // Let the runtime deliver the completion notification the noop
+        // waker dropped; the loop is bounded by the drain contract
+        // itself (the admission already completed).
+        tokio::task::yield_now().await;
+    };
+    let (_live, _eph, catch_up) = result.expect("join after drain");
     let replica = LoroDoc::new();
     replica.import(&catch_up).unwrap();
     assert_eq!(

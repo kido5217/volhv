@@ -98,14 +98,20 @@ the smuggle-twin witness pins the tolerance); the DEEP-VALUE channel compares
 each root's inventory and value before/after the import, catching
 what the diff channel cannot — deletions (no event) and
 materialized-but-valueless roots (inventory moves, no diff). A
-same-value write and fold-erased insertion are the two op classes
-NEITHER channel reports, and they are one posture — an op with no
-effect at merge time. A same-value write records no op at all (true
-no-op ⇒ no diff event, no value or inventory delta); a probe fork
-pre-cleared of off-allow-list content still cannot see it — the clear
+write whose value matches the MERGE TARGET (a same-value write from an
+author whose fork held an older base — PR #21 round 20, thread
+4843202362: "same value" is measured against the target, not the
+author's page; writing the value the author's own replica already
+holds is a TRUE no-op that records nothing anywhere) and a
+fold-erased insertion are the two RECORDED op classes NEITHER channel
+reports, and they are one posture — an op with no effect at merge
+time. The true no-op has no record at all (nothing to report: no diff
+event, no value or inventory delta); a probe fork
+pre-cleared of off-allow-list content still cannot see a recorded
+target-matching op — the clear
 commits at a later Lamport and wins the fold, erasing the op from the
 probe's state too (measured, PR #21 round 11). A fold-erased insert
-records its op but the fold denies it effect (measured, PR #21
+likewise records its op but the fold denies it effect (measured, PR #21
 round 19). Severing either class is not implementable at the surface
 the gate reads; tolerating it is safe:
 the operation carries no state delta at merge time, its value is one

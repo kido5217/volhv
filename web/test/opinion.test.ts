@@ -1293,6 +1293,184 @@ describe("review round-5 witnesses", () => {
     expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
   });
 
+  test("a late old-fork create after grace + re-fork converges to ONE position", () => {
+    // PR #21 round 20 (thread 4845314152) demanded: deliver the old
+    // create AFTER the grace period and AFTER a re-fork, then check the
+    // server has one position. MEASURED, the invariant holds on both
+    // of the lane's layers, and the test pins each:
+    //  1. A surviving create row never leaves an orphan behind: the
+    //     catch-up re-fork RESTAGES the owed create on the live fork
+    //     and the drain ships it, so the late arrival of the original
+    //     frame is content-subsumed; and even standing alone, a
+    //     same-value insert at the same anchor FOLDS to one MovableList
+    //     element (Loro convergence, not luck) — no second position.
+    //  2. The only way a duplicate can actually materialize is a
+    //     distinct list element with the same id (e.g. a causally-
+    //     later insert). The lane repairs that shape wherever it
+    //     appears: the settle whose import shows a duplicate restages
+    //     on a fresh fork, stages keep-first removes computed from the
+    //     SHARED fold (all replicas target the same element; Loro
+    //     merges the removes), and ships them. Non-vacuity: without
+    //     the repair leg the doc and server keep two positions and the
+    //     final asserts fail.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S2", sessionText(null), { create: true });
+    const staleCreate = h.updateFrames().slice(-1)[0]!; // entry+push, UNREAD
+    h.socket.close(); // dies with the create unread server-side
+    vi.advanceTimersByTime(500); // gen 2
+    h.socket.openSocket();
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // S2 absent
+    // Drain until the row closes. The re-fork re-issues the owed
+    // create on the live generation (frame 1+); the ghost of the dead
+    // send ages through its window (an order ghost always gates while
+    // live), and the presumption retires on DELIVERY of the live
+    // span. Sweep re-sends accumulate frames a last-frame-only echo
+    // would strand, so the drain replays the whole wire — skipping
+    // frame 0, the stale create, which stays unread until the beat.
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) {
+      h.deliverWire(1);
+      vi.advanceTimersByTime(1_100);
+    }
+    expect(h.pending()).toEqual([]);
+    const order = (doc: typeof h.client.doc) =>
+      doc.getMovableList<string>("sessions_order").toArray().map(String);
+    expect(order(h.server)).toEqual(["S2"]); // ONE position server-side
+    // The demanded beat: the stale create lands NOW — past the grace
+    // window, past the re-fork, past the row's close. Measured: the
+    // same-value same-anchor insert folds to the existing element on
+    // every replica; NO repair frame ships (nothing to repair) and
+    // every list still holds exactly one position for the id.
+    const framesAtFold = h.updateFrames().length;
+    h.server.import(staleCreate);
+    h.deliverPeer(staleCreate);
+    expect(h.updateFrames().length).toBe(framesAtFold); // nothing to repair
+    expect(order(h.client.doc)).toEqual(["S2"]); // fold, measured
+    expect(order(h.server)).toEqual(["S2"]); // same fold, byte-converged
+    expect(h.pending()).toEqual([]); // the fold writes nothing the lane owes
+    // The repair leg: a duplicate as a DISTINCT element — a causally-
+    // later insert of the same id (what two replicas' uncoordinated
+    // repairs or a foreign writer can produce). The settle this import
+    // triggers computes the keep-first remove and ships it (no pending
+    // rows ⇒ its own lane frame); the drain converges every replica on
+    // one position per id.
+    // A quiet lane runs no sweep at all (the timer stops with the
+    // last row), so the periodic pass under test needs a live row:
+    // K9 stays un-echoed, keeping the sweep armed without shipping
+    // anything new on the next tick.
+    h.client.stageOpinion("sessions", "K9", sessionText(null), { create: true });
+    const foreign = h.client.doc.fork();
+    foreign.getMovableList<string>("sessions_order").insert(0, "S2");
+    foreign.commit();
+    const dupFrame = foreign.export({
+      mode: "update",
+      from: h.client.doc.frontiersToVV(h.client.doc.frontiers()),
+    });
+    h.server.import(dupFrame);
+    // Import WITHOUT the frame settle: this isolates the lane's own
+    // periodic pass — the guarantee is that a duplicate never
+    // outlives a sweep tick (`settlePending(false, …)`), the only
+    // settle that does NOT re-fork by construction. Every TAG_UPDATE
+    // re-fork repairs as a side effect; the `orderDuplicatesPresent`
+    // hook is what makes the sweep arm repair (pre-fix the duplicate
+    // sat until some unrelated re-fork — the framesBefore assert fails
+    // there, measured).
+    h.client.doc.import(dupFrame);
+    expect(order(h.client.doc)).toEqual(["S2", "S2"]); // the duplicate, measured
+    const framesBefore = h.updateFrames().length;
+    vi.advanceTimersByTime(1_100); // sweep tick → plain settle → repair
+    expect(h.updateFrames().length).toBeGreaterThan(framesBefore); // repair frame
+    guard = 0;
+    while (
+      (order(h.client.doc).length > 2 || h.pending().length > 0) &&
+      guard++ < 32
+    ) {
+      h.deliverWire(1);
+      vi.advanceTimersByTime(1_100);
+    }
+    expect(guard).toBeLessThan(32);
+    expect(order(h.client.doc)).toEqual(["S2", "K9"]);
+    expect(order(h.server)).toEqual(["S2", "K9"]);
+    expect(h.pending()).toEqual([]);
+  });
+
+  test("an owed presumption survives grace and two sweeps, then auto-corrects the late overwrite", () => {
+    // PR #21 round 20 (thread 4845317521) demanded: hold B past the
+    // grace window and two sweeps, deliver it, and check A is
+    // corrected. Their trace, verified: A is acknowledged while the
+    // old-fork send B stays uncovered; the covering close destroyed the
+    // key's presumption (coverage of A's frame says nothing about B's
+    // FOREIGN-fork bytes), the next sweep deleted the row, and B then
+    // overwrote the delivered A with no pending state anywhere. The
+    // fix: the presumption outlives the ghost record (span cleared
+    // only on delivery of the OWED bytes), the row holds `unsynced`
+    // across every sweep, and B's arrival — the span's coverage —
+    // re-arms the lane to ship the correction causally after B.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_EARLY), {
+      create: true,
+    });
+    h.echo(); // S1 = EARLY, acked; staging re-forks (F1)
+    // Pad F1 so B's Lamport outranks the eventual rewrite (the rank
+    // must be DETERMINISTIC: an equal-lamport tiebreak on random peers
+    // would make the fold outcome a coin flip).
+    h.client.stageOpinion("sessions", "K1", sessionText(null), { create: true });
+    h.client.stageOpinion("sessions", "K2", sessionText(null), { create: true });
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B @ F1 c5
+    const bFrame = h.updateFrames().slice(-1)[0]!; // superset, UNREAD
+    // Discard the pad rows: their OPS stay on F1 (B keeps its high
+    // counter) but no pad rows re-push after the reconnect, so the
+    // rewrite authors its op at F2 c2 — under B's c5 (B wins the fold
+    // for certain).
+    h.client.discardOpinion("sessions:K1");
+    h.client.discardOpinion("sessions:K2");
+    // The final intent A ships and is ACKNOWLEDGED on the still-open
+    // gen-1 socket while B remains uncovered (its ghost was minted by
+    // the discard re-fork with a fresh window).
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // A
+    h.echo(); // A delivered: coverage of A's span
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Reconnect (gen 2): B's ghost ages on its window; A's coverage
+    // does NOT retire it (foreign fork).
+    h.socket.close();
+    vi.advanceTimersByTime(500);
+    h.socket.openSocket();
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // holds A
+    // Sweep 1: B retires on the window; the close converts to
+    // UNSYNCED (the owed presumption holds the row — never a silent
+    // delete over unproven bytes).
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // Sweep 2: their step 3 — the pre-fix sweep deleted the row here
+    // (retained presumption, this assert is the non-vacuity).
+    vi.advanceTimersByTime(1_100);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // B lands. Its Lamport (F1 c5) outranks A (F2 c2): the doc moves
+    // OFF the delivered intent — exactly the overwrite their trace
+    // ends on. The settle sees the span COVERED (the owed bytes
+    // delivered) and the doc lacking the intent: the row re-arms and
+    // the refork restage ships A causally AFTER B — the correction
+    // they demanded, automatic.
+    h.server.import(bFrame);
+    const framesBefore = h.updateFrames().length;
+    h.deliverPeer(bFrame);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    expect(h.updateFrames().length).toBeGreaterThan(framesBefore); // the correction
+    h.deliverWire(framesBefore);
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    expect(h.pending()).toEqual([]);
+    // A is corrected on every replica — no silent overwrite survived.
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
+  });
+
   test("an offline rewrite with NO send attempt survives grace sweeps and converges", () => {
     // Round-18 (thread 4842535897): the demanded ROWLESS case. The
     // rewrite is authored OFFLINE after the dead send, and staging it
@@ -2020,7 +2198,20 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     // One echo per still-owed frame; the placement op rides whichever
     // frame the gate released it on, so convergence is: every frame
     // echoed, row cleared.
-    while (h.pending().length > 0 && h.updateFrames().length > 0) h.echo();
+    // Bounded drain (PR #21 round 20, thread 4845324381): a placement
+    // that never settles must fail with this message, not hang vitest.
+    let maxDrain = 0;
+    while (h.pending().length > 0 && h.updateFrames().length > 0) {
+      if (++maxDrain > 50) {
+        throw new Error(`drain stuck: pending=${h.pending().length}`);
+      }
+      // Quiet-window beat inside the drain: the gen-1 push ghost is
+      // uncovered by the catch-up, and round-19 doctrine retires it
+      // only past the window — the row's close lives one sweep tick
+      // past the retire, so an echo-only drain spins.
+      h.echo();
+      vi.advanceTimersByTime(1_100);
+    }
     expect(h.pending()).toEqual([]);
     expect(
       h.client
