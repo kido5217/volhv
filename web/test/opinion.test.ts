@@ -2517,6 +2517,9 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     };
     const s8spans = dump1.spans.find((x) => x.k === "sessions:S8");
     expect(s8spans !== undefined && s8spans.g.length >= 2).toBe(true);
+    // The row is VISIBLE while any span is undecided (thread
+    // 4851849508 follow-up): pending or unsynced, never silently gone.
+    expect(h.pending().some((p) => p.key === "sessions:S8")).toBe(true);
     // Span 2's bytes arrive: that span is decided — the FIRST span
     // still is not, so its retention must survive (the single-slot
     // bug kept at most one record and released it on the newest
@@ -2531,6 +2534,9 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     expect((dump2.spans.find((x) => x.k === "sessions:S8")?.g.length ?? 0) >= 1).toBe(
       true,
     );
+    // One span decided, one still uncovered: the row stays visible —
+    // the rewrite's delivery must not close it over span 1's risk.
+    expect(h.pending().some((p) => p.key === "sessions:S8")).toBe(true);
     // Span 1's bytes arrive at last — placement and all. The row
     // resolves through the content paths and never vanishes silently
     // while a span was undecided.
