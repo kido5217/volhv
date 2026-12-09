@@ -831,10 +831,7 @@ describe("review round-5 witnesses", () => {
     // later sweep.
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
-    // biome-ignore lint/suspicious/noConsole: debug
-    (globalThis as any).__L?.push(["STATE", JSON.stringify(h.pending()), JSON.stringify([...(h.client as any).presumedSpans ?? []])]);
     vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS + 1_100);
-    // biome-ignore lint/suspicious/noConsole: debug
   });
 
   test("a correction auto-re-sends when catch-up leaves the doc behind it", () => {
@@ -866,18 +863,59 @@ describe("review round-5 witnesses", () => {
     expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
     expect(h.updateFrames().length).toBeGreaterThan(framesOpen);
     h.echo(); // the server accepts the correction
-    // PR #21 round 19 (Major): the correction's echo alone does NOT
-    // close the row — the gen-1 rewrite's ghost rode a retired fork
-    // the correction's coverage cannot carry, and a silent close would
-    // risk the ghost's value replacing the delivered one. The row
-    // holds pending until the ghost's own resolution machinery
-    // decides it: past the grace window the dead mark retires, its
-    // content (delivered with the correction) is provably not owed,
-    // and the row closes. (CodeRabbit's two legitimate resolutions:
-    // coverage, or dead + window → visible — never silence.)
-    vi.advanceTimersByTime(30_000);
+    // PR #21 round 21 (thread 4845406592): the gen-1 rewrite ghost
+    // carries THIS row's text and no placement obligation, so it is
+    // content-inert by the round-19 doctrine — it must NOT delay the
+    // close. Asserted immediately on the correction's echo, with no
+    // timer advance: a regression that holds the row to grace expiry
+    // fails here, not at a 30 s beat.
     expect(h.pending()).toEqual([]);
     expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(RESPONSE_LATE));
+  });
+
+  test("a placement owed past the grace window re-stages without another update", () => {
+    // PR #21 round 21 (thread 4845406562, Major): the create's ENTRY-only
+    // resend lands (echoed) while its gen-1 placement push is still
+    // inside the grace window — the settle re-fork therefore authors NO
+    // push op (the applyStaged gate parks it). Past the deadline the
+    // push is decided-dead and the doc still lacks the id: the sweep
+    // tick itself must re-fork, re-author the push and ship it, with no
+    // further inbound update and no manual Retry. Pre-fix this stranded
+    // the create until some unrelated doc update re-forked staging.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.socket.close(); // the create frame (entry+push) dies unread
+    vi.advanceTimersByTime(500); // gen 2
+    h.socket.openSocket();
+    h.deliverPeer(h.server.export({ mode: "update" })); // empty catch-up: grace-stamps the gen-1 send and its push
+    // The reopen restage ships ENTRY-ONLY (the push gate parks the
+    // re-push inside the window) — and it is echoed BEFORE expiry.
+    expect(h.updateFrames().length).toBeGreaterThan(1);
+    h.echo();
+    expect(h.client.renderView().getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(
+      h.client.renderView().getMovableList<string>("sessions_order").toArray().map(String),
+    ).not.toContain("S1"); // placement still owed
+    const framesAfterEcho = h.updateFrames().length;
+    // Advance past the grace window with NO other inbound update: the
+    // sweep must notice the opened placement gate and ship the push.
+    // Past the pending timeout the silent lane's only legal progress:
+    // the owed placement re-stages over the live connection without
+    // any user action (the Retry's owed arm decides the same way).
+    vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS + 1_100);
+    expect(h.updateFrames().length).toBeGreaterThan(framesAfterEcho);
+    h.echo(); // the server accepts the placement
+    expect(
+      h.client.renderView().getMovableList<string>("sessions_order").toArray().map(String),
+    ).toContain("S1");
+    // The re-push discarded the earlier push span into the ghost
+    // model (it can still echo a competing placement); the row
+    // closes when that evidence decides — the window the lane uses
+    // everywhere.
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
+    expect(h.pending()).toEqual([]);
   });
 
   test("catch-up over a dead rewrite resurfaces the intent — never a silent strand", () => {

@@ -119,7 +119,16 @@ export interface PendingOpinion {
    * still land.
    */
   pushOp?: { peer: PeerID; through: number };
-  pushThrough?: { peer: PeerID; through: number; gen: number; decideAt?: number };
+  pushThrough?: {
+    peer: PeerID;
+    through: number;
+    gen: number;
+    decideAt?: number;
+    /** When the span was last SHIPPED (round 21: the same-generation
+     * placement window is measured from the ship, which restamping
+     * `firstSent` on unrelated forks cannot represent). */
+    stampedAt?: number;
+  };
   /**
    * The row's latest un-acked send ATTEMPT on a staging fork. A frame
    * exported from a fork carries EVERY op the fork holds above the
@@ -435,6 +444,16 @@ export class SyncClient {
       // (round-8). Records are retired exactly when the stamp replacement
       // in sendStaged attaches NEW bytes for THAT row.
     }
+    // PR #21 round 21 (thread 4845406562): Retry must RE-EVALUATE the
+    // placement gate, not just re-export the fork it already holds — a
+    // fork refreshed while the push was parked carries no push op, and
+    // exporting it again ships the same empty placement forever. When
+    // a placement is owed, restage on a fresh fork first; `applyStaged`
+    // keeps the no-push path for rows the doc already placed.
+    if (this.placementOwedPresent()) {
+      this.staging = this.doc.fork();
+      this.restageAll();
+    }
     this.sendStaged();
     // A retry while the socket is down settles nothing but repaints the
     // states; the sweep keeps the unsynced clock honest either way.
@@ -497,7 +516,7 @@ export class SyncClient {
     // for entries whose text did not change.
     this.staging.getMap(write.kind).set(write.id, write.text);
     let pushed = false;
-    if (write.orderInsert && !this.sendInFlight(write)) {
+    if (write.orderInsert && !this.placementDecidableIn(write)) {
       // A create's order push is SKIPPED while its first send is still
       // decidable-incoming: a re-fork replay (triggered by an unrelated
       // ack) would otherwise re-push the same id under the fresh fork's
@@ -549,6 +568,60 @@ export class SyncClient {
     // placement frame can still land is never re-pushed even while the
     // row's entry records have moved on (ghosted or restamped).
     return (write.pushThrough !== undefined && live(write.pushThrough)) || write.sent.some(live);
+  }
+
+  /**
+   * Does some pending row owe a PLACEMENT that nothing can still
+   * deliver? (PR #21 round 21, thread 4845406562.) A create whose
+   * order push rode a send that died unread has the push recorded in
+   * `pushThrough` but absent from the doc; while the carrying send is
+   * decidable-incoming the `applyStaged` gate parks the re-push, and a
+   * re-fork inside that window authors NO push op — leaving staging
+   * permanently empty of the placement. Past the deadline nothing in
+   * flight can deliver it any more, so the row's placement is owed
+   * NOW: the next settle must re-fork (the `applyStaged` gate has
+   * opened) and Retry must re-evaluate the same gate before exporting.
+   * The no-push path is preserved by `applyStaged` itself: a row whose
+   * placement the doc already holds stages nothing.
+   */
+  private placementOwedPresent(): boolean {
+    for (const write of this.pending.values()) {
+      if (!write.orderInsert) continue;
+      if (this.orderPlacedInDoc(write)) continue;
+      if (this.placementDecidableIn(write)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Could THIS ROW'S PLACEMENT still echo from bytes already on the
+   * wire? The placement's own evidence, not the entry's: an echoed
+   * entry with a silent push must not be parked forever behind the
+   * entry lane's live-generation rule (PR #21 round 21, thread
+   * 4845406562 — the stuck create). A recorded push span is decidable
+   * while uncovered AND (its quiet window is open for a stale
+   * generation, or — same generation, where no reconnect will ever
+   * stamp one — the pending timeout it shares with every other send
+   * has not elapsed). No span recorded at all: any in-flight send of
+   * the row may still carry the push.
+   */
+  private placementDecidableIn(write: PendingOpinion): boolean {
+    const p = write.pushThrough;
+    if (p === undefined) return this.sendInFlight(write);
+    const vv = this.doc.frontiersToVV(this.doc.frontiers());
+    if ((vv.get(p.peer) ?? 0) >= p.through) return false;
+    if (this.catchupPending) return true;
+    if (p.gen < this.connGen)
+      return p.decideAt === undefined || Date.now() < p.decideAt;
+    // Same generation: the pending timeout is the window, measured
+    // from the span's own SHIP (`stampedAt`, written only when the
+    // push bytes physically rode a frame). `firstSent` is re-stamped
+    // by unrelated fork refreshes and cannot clock the placement;
+    // an unspanned stamp predates the field — treat as decidable and
+    // let the next real ship arm the clock.
+    if (p.stampedAt === undefined) return true;
+    return Date.now() - p.stampedAt <= OPINION_PENDING_TIMEOUT_MS;
   }
 
   private restageAll(): void {
@@ -864,12 +937,44 @@ export class SyncClient {
         po.through > docPeerFloor &&
         po.through <= through
       ) {
-        const keepOld =
-          write.pushThrough !== undefined && this.genLive(write.pushThrough);
-        const fresh =
-          write.pushThrough?.peer === peer && write.pushThrough.through === po.through;
-        if (fresh || !keepOld)
-          write.pushThrough = { peer, through: po.through, gen: this.connGen };
+        // PR #21 round 21 (thread 4845406562): this frame physically
+        // carries a push op, so placement evidence ADVANCES to this
+        // span — unconditionally. The old `keepOld` skip let a dead
+        // fork's span outlive every re-push: the row kept consulting
+        // superseded evidence (never covered, never window-decided)
+        // while the bytes actually on the wire went unrecorded. An
+        // uncovered OLD push span can still echo late, so it enters
+        // the ghost model with its window stamped — order ghosts gate
+        // closes there exactly as everywhere else, and the D4 landing
+        // race's visible effect (a duplicate id) is closed by the
+        // order-list repair.
+        const prev = write.pushThrough;
+        if (
+          prev !== undefined &&
+          (prev.peer !== peer || prev.through !== po.through) &&
+          !this.docCovered(prev)
+        ) {
+          const gd = Date.now() + GHOST_GRACE_MS;
+          const gkey = `${write.kind}:${write.id}`;
+          const g = this.ghosts.get(gkey) ?? [];
+          this.ghosts.set(
+            gkey,
+            g.concat({
+              peer: prev.peer,
+              through: prev.through,
+              gen: prev.gen,
+              text: write.text,
+              orderInsert: true,
+              decideAt: gd,
+            }),
+          );
+        }
+        write.pushThrough = {
+          peer,
+          through: po.through,
+          gen: this.connGen,
+          stampedAt: Date.now(),
+        };
       }
     }
     // A scoped send carries the OTHER rows' staged ops as frame payload
@@ -998,9 +1103,13 @@ export class SyncClient {
         retainedBefore !== undefined && this.presumptionOwed(key, retainedBefore);
       if (retainedBefore !== undefined && !undeliveredBefore)
         this.presumedSpans.delete(key);
-      let ghostVerdict = this.ghostOutcome(key, (s) =>
-        (vv.get(s.peer) ?? 0) >= s.through,
-      );
+      // PR #21 round 21 (thread 4845406575): one shared coverage
+      // predicate for the ghost verdict AND the overwrite-risk gate
+      // below — a covered ghost's span is IN the doc, so it is not a
+      // late-arrival risk no matter what text it carries.
+      const covered = (s: { peer: PeerID; through: number }) =>
+        (vv.get(s.peer) ?? 0) >= s.through;
+      let ghostVerdict = this.ghostOutcome(key, covered);
       // The retained presumption supplies the CONVERSION evidence
       // (`presumedLost`/`presumed`) — a row standing over an
       // undelivered presumption surfaces unsynced instead of closing.
@@ -1082,8 +1191,15 @@ export class SyncClient {
       // gate — a late insert churns placement, not just text. An
       // ungated text-equal ghost still ages out through the window
       // arm, and its coverage remains the delivery record.
+      // PR #21 round 21 (thread 4845406575): a ghost the doc already
+      // COVERS (same predicate `ghostOutcome` receives) physically
+      // cannot land late — its span reached the doc, so it carries no
+      // overwrite risk even when its text differs from the row's
+      // intent; ghostOutcome keeps covered records in the list until
+      // every sibling is decided, and counting them gated closes on
+      // settled history. Only UNCOVERED ghosts gate.
       const overwriteRisk = (this.ghosts.get(key) ?? []).some(
-        (s) => s.orderInsert === true || s.text !== write.text,
+        (s) => !covered(s) && (s.orderInsert === true || s.text !== write.text),
       );
       const ghostGateHolds = ghostVerdict.settled || !overwriteRisk;
       // Round-13 (thread 4828309073): an UNSYNCED row survives every
@@ -1260,7 +1376,12 @@ export class SyncClient {
     // the doc alone is authoritative, so the hook runs once
     // `catchupPending` has cleared.
     const dupes = !this.catchupPending && this.orderDuplicatesPresent();
-    if (refork || dupes) {
+    // Round 21 (thread 4845406562): a deadline that just closed can
+    // open a parked placement — re-fork on that evidence too, so the
+    // sweep tick itself restages and ships the missing push (no
+    // external doc update may ever arrive to trigger a later refork).
+    const owed = !this.catchupPending && this.placementOwedPresent();
+    if (refork || dupes || owed) {
       this.staging = this.doc.fork();
       this.restageAll();
       const repaired = !this.catchupPending && this.repairOrderDuplicates();

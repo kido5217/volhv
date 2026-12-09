@@ -886,25 +886,31 @@ impl DocService {
         // exported snapshot lacks it. Drain the admissions claimed
         // BEFORE the watermark first.
         //
-        // Order is what makes the bound sound: read the watermark
-        // FIRST, subscribe second, drain third. The drain therefore
+        // Order (PR #21 round 21, thread 4845406522): read the
+        // watermark FIRST, drain SECOND, and register the live
+        // subscription only once the commits guard is held. The drain
         // waits ONLY for admissions that claimed their seq before this
-        // join even subscribed — later admissions cannot delay catch-up
-        // at all, and no frame falls between the two delivery channels:
-        // every fan-out happens UNDER the commits guard (`commit_with`
-        // and `commit_opinion` send inside their guard section), so an
-        // admission that claims its seq after the watermark either
-        // completed its broadcast BEFORE this join acquires the guard —
-        // and then its effects are inside the export, taken under that
-        // same guard — or it broadcasts only AFTER the guard section,
-        // by which time `live` is registered and carries it. An
-        // admission before the watermark may already be committed or
-        // queued behind this very guard: neither live delivery nor the
-        // export could carry it in that second shape, so the drain
-        // waits for its completion — a finite set, each completion
-        // advancing the floor, so the drain always exits.
+        // join read its watermark — later admissions cannot delay
+        // catch-up at all — and the receiver accrues unread frames
+        // only across the snapshot compose and send, never across the
+        // whole drain (a long drain under heavy fan-out — ephemeral
+        // ticks, opinion relays, turn failures — can no longer lag the
+        // 256-slot receiver before it ever starts reading).
+        //
+        // Completeness survives because every fan-out happens UNDER
+        // the commits guard (`commit_with` and `commit_opinion` send
+        // inside their guard section). For any commit C and this
+        // join's guard section J: either C's guard section ends before
+        // J begins — its effects are committed, hence inside the
+        // export J takes under that same guard — or C broadcasts only
+        // after J released the guard, which is after J subscribed. No
+        // frame falls between the two delivery channels. An admission
+        // before the watermark may already be committed or queued
+        // behind this very guard: neither live delivery nor the export
+        // could carry it in that second shape, so the drain waits for
+        // its completion — a finite set, each completion advancing the
+        // floor, so the drain always exits.
         let watermark = self.opinion_seq.load(Ordering::Acquire);
-        let live = self.subscribe_frames();
         loop {
             // A FRESH waiter each iteration: a `Notified` built once
             // outside the loop stays completed after the first wake,
@@ -926,6 +932,12 @@ impl DocService {
         if self.recovery_required() {
             return Err(JoinError::RecoveryRequired);
         }
+        // Registered under the guard, before the export (round 21,
+        // thread 4845406522): see the ordering argument above — every
+        // commit is either inside the export or reaches this receiver
+        // live, and the unread window starts here instead of before
+        // the drain.
+        let live = self.subscribe_frames();
         let ephemeral = self.ephemeral_snapshot();
         let catch_up = self
             .doc()
