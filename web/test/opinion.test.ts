@@ -1617,6 +1617,57 @@ describe("review round-5 witnesses", () => {
     expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
   });
 
+  test("the pending->unsynced clock restarts at a correction's physical ship", () => {
+    // PR #21 round 22 (thread 4851110308): the correction rides a frame
+    // minutes after the user's stage; with the original stage stamp as
+    // the timeout anchor, the fresh correction frame flips back to
+    // Retry/unsynced long before its own window has run — racing an
+    // echo that has not had a full window to arrive. The clock now
+    // restarts at the physical ship of the row's bytes. The scaffold
+    // below holds the stage clock at ~12.6 s (> the 10 s window) when
+    // the correction ships: pre-fix the row flips UNSYNCED inside a
+    // second of the correction; post-fix it stays PENDING for a full
+    // fresh window and only then flips on the dead-server timeout.
+    const h = harness();
+    h.client.start(); // gen 1 @ t=0
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_EARLY), {
+      create: true,
+    });
+    h.echo(); // EARLY acked; staging re-forks (F1)
+    h.client.stageOpinion("sessions", "K1", sessionText(null), { create: true });
+    h.client.stageOpinion("sessions", "K2", sessionText(null), { create: true });
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B @ F1 c5
+    const bFrame = h.updateFrames().slice(-1)[0]!; // UNREAD ghost
+    h.client.discardOpinion("sessions:K1");
+    h.client.discardOpinion("sessions:K2");
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // A
+    h.echo(); // A acked on gen 1
+    h.socket.close();
+    vi.advanceTimersByTime(500);
+    h.socket.openSocket(); // gen 2
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // holds A, no B
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100); // t = 6.6 s
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // Let the STAGE clock run far past the pending window: the row is
+    // unsynced (the owed presumption holds it), so nothing flips.
+    vi.advanceTimersByTime(5_000); // t = 11.6 s
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // B lands: the doc moves off the intent, the row re-arms, and the
+    // correction SHIPS now — ~11.6 s after the original stage.
+    h.server.import(bFrame);
+    h.deliverPeer(bFrame);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Do NOT echo the correction: it is owed a full fresh window from
+    // its own ship, not the residue of a clock started minutes ago.
+    vi.advanceTimersByTime(9_900); // t = 21.5 s: pre-fix flipped long ago
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "pending" }]);
+    // Past the fresh window with no echo: the flip still fires (the
+    // restart is a reset, not an amnesty).
+    vi.advanceTimersByTime(1_100);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+  });
+
   test("a covered old-fork winner landing under the ack re-arms instead of a silent close", () => {
     // PR #21 round 22 (Major, thread 4851110303): the coverage close
     // assumed the acknowledged send OUTRANKS every decided ghost — it
