@@ -65,11 +65,29 @@ export type GhostRecord = {
   text: string;
   orderInsert: boolean;
   /**
+   * PR #21 round 23 (thread 4851849508): the entry text THIS span
+   * physically carried (attributed at the ship). The delivery
+   * judgment for a text-bearing span consults it when present; the
+   * minted `text` keeps the legacy row-intent label.
+   */
+  sentText?: string;
+  /**
    * Epoch-ms from which an uncovered stale-generation ghost may be
    * presumed lost; stamped when the live generation's catch-up
    * imports (round-10, thread 67356 — see `GHOST_GRACE_MS`).
    */
   decideAt?: number;
+  /**
+   * PR #21 round 23 (thread 4851849514): did the span's frame author
+   * the ENTRY-TEXT op, or only the order push? PLACEMENT proves the
+   * push op's bytes — nothing more. A text-bearing span whose text
+   * never landed can still arrive and win the fold over a later
+   * replacement, so its delivery is judged on its TEXT (coverage or
+   * a content-equal doc), never on a placement a replacement frame
+   * could have earned. `false` = push-only span: placement IS its
+   * obligation. Undefined (legacy mint) = text-bearing (conservative).
+   */
+  carriesText?: boolean;
 };
 
 export interface PendingOpinion {
@@ -91,7 +109,7 @@ export interface PendingOpinion {
    * it never received them), which is what makes supersession ghosts
    * decidable after a reconnect.
    */
-  sent: { peer: PeerID; through: number; gen: number; decideAt?: number }[];
+  sent: SentMark[];
   /**
    * The staging peer and its fork-local counter right after THIS row's
    * own ops were applied last (applyStaged). sendStaged stamps a send
@@ -167,7 +185,32 @@ export interface PendingOpinion {
   attemptFork?: unknown;
   /** The staging fork `stagedPeer`/`stagedFrom`/`stagedThrough` refer to. */
   stagedFork?: unknown;
+  /**
+   * Round 23 (thread 4851849514): has any op staged on the CURRENT
+   * staging fork for this row authored an entry-TEXT set (not just a
+   * push)? A frame's span carries every fork op above the doc floor,
+   * so this sticky-per-fork flag says exactly what the shipped span
+   * physically contains; a push-only ship carries no text and its
+   * placement is judged as the full obligation (round-22 rule).
+   */
+  forkCarriesText?: boolean;
+  /** The entry text on the staging fork at the last stage — the
+   * content the fork's next frame physically carries (round 23,
+   * thread 4851849508). */
+  stagingText?: string;
 }
+
+/** Ship-time content snapshot carried on a send record (round 23,
+ *  thread 4851849508): the ghost mint copies it instead of labeling
+ *  old spans with the row's current intent. */
+type SentMark = {
+  peer: PeerID;
+  through: number;
+  gen: number;
+  decideAt?: number;
+  carriesText?: boolean;
+  sentText?: string;
+};
 
 /** Shape of GET /debug/context?parent=<id> (design D6). */
 export interface ContextPreview {
@@ -293,7 +336,7 @@ export class SyncClient {
    * may close a row on it ("retain the unresolved-send uncertainty
    * across the sweep"). Coverage of the span is the only dismissal;
    * a newer presumption under the key replaces it. */
-  private presumedSpans = new Map<string, GhostRecord | undefined>();
+  private presumedSpans = new Map<string, GhostRecord[]>();
   /** A settle converted a close to the unsynced state (notify once). */
   private stateDirty = false;
   /**
@@ -478,7 +521,20 @@ export class SyncClient {
         rh: w.retryHeld === true,
       })),
       ghosts: [...this.ghosts.entries()].map(([k, g]) => ({ k, g: g.map((x) => ({ p: x.peer, th: x.through, g: x.gen, d: x.decideAt })) })),
-      spans: [...this.presumedSpans.entries()].map(([k, g]) => ({ k, g: g && { p: g.peer, th: g.through, g: g.gen } })),
+      spans: (() => {
+        const vvd = this.doc.frontiersToVV(this.doc.frontiers());
+        return [...this.presumedSpans.entries()].map(([k, g]) => ({
+          k,
+          g: g.map((x) => ({
+            p: x.peer,
+            th: x.through,
+            g: x.gen,
+            ct: x.carriesText,
+            st: x.sentText,
+            cv: (vvd.get(x.peer) ?? 0) >= x.through,
+          })),
+        }));
+      })(),
       gen: this.connGen,
       cp: this.catchupPending,
       now: Date.now(),
@@ -514,6 +570,10 @@ export class SyncClient {
     // A set of the value the fork already holds records no op (Loro
     // no-ops equal sets), so re-staging after a re-fork stays byte-cheap
     // for entries whose text did not change.
+    // Round 23 (thread 4851849514): capture BEFORE the set — an
+    // unequal set is the op the span will physically carry.
+    const textOp = this.staging.getMap(write.kind).get(write.id) !== write.text;
+    write.stagingText = write.text;
     this.staging.getMap(write.kind).set(write.id, write.text);
     let pushed = false;
     if (write.orderInsert && !this.placementDecidableIn(write)) {
@@ -534,6 +594,12 @@ export class SyncClient {
     // right after its own ops, over the floor captured above.
     // sendStaged stamps ONLY rows the exported frame actually carries.
     const peer = peer0;
+    // Round 23 (thread 4851849514): what the FORK physically holds
+    // above the doc floor decides what its future frames carry. A
+    // fresh fork starts empty; on the same fork any text-set is
+    // sticky (the span covers every staged counter since the floor).
+    if (write.stagedFork !== this.staging) write.forkCarriesText = false;
+    if (textOp) write.forkCarriesText = true;
     write.stagedFork = this.staging;
     write.stagedPeer = peer;
     write.stagedFrom = floor;
@@ -808,11 +874,21 @@ export class SyncClient {
         // after a flip converted the debt into a send attempt.
         if (this.presumedSpans.has(`${write.kind}:${write.id}`)) {
           const gd = Date.now() + GHOST_GRACE_MS;
+          // Round 23 (thread 4851849508): `text` is the span's
+          // CONTENT SNAPSHOT — what the frame physically carried,
+          // attributed per record (`sentText` from the ship), never
+          // the row's CURRENT intent. Copying `write.text` onto old
+          // spans mislabels a lost text-A frame as text-B: the
+          // delivery judgment then compares B against B and releases
+          // a span whose bytes never landed (measured: the residual
+          // retention of the two-lost-spans witness).
           this.ghosts.set(`${write.kind}:${write.id}`, [
             ...write.sent.map((x) => ({
               ...x,
-              text: write.text,
+              text: x.sentText ?? write.text,
               orderInsert: write.orderInsert,
+              sentText: x.sentText,
+              carriesText: x.carriesText,
               decideAt: gd,
             })),
             {
@@ -821,6 +897,8 @@ export class SyncClient {
               gen: this.connGen,
               text: write.text,
               orderInsert: write.orderInsert,
+              sentText: write.stagingText,
+              carriesText: write.forkCarriesText === true,
               decideAt: gd,
             },
           ]);
@@ -857,15 +935,33 @@ export class SyncClient {
               g.concat(
                 stray.map((r) => ({
                   ...r,
-                  text: write.text,
+                  // Round 23 (thread 4851849508): per-record content
+                  // attribution — no current-intent mislabelling.
+                  text: r.sentText ?? write.text,
                   orderInsert: write.orderInsert,
+                  sentText: r.sentText,
+                  carriesText: r.carriesText,
                   decideAt: gd,
                 })),
               ),
             );
           }
         }
-        write.sent = [{ peer, through: t, gen: this.connGen }];
+        write.sent = [
+          {
+            peer,
+            through: t,
+            gen: this.connGen,
+            // Round 23 (thread 4851849514): the span's honest content
+            // claim — a text-bearing ship owes its TEXT to the doc,
+            // a push-only ship owes only placement.
+            carriesText: write.forkCarriesText === true,
+            // Round 23 (thread 4851849508): the entry text the FORK
+            // physically held at ship — the span's content snapshot
+            // for later ghost attribution.
+            sentText: write.stagingText,
+          },
+        ];
         // Round 22 (thread 4851110308): the pending→unsynced timeout
         // clock restarts at the PHYSICAL SHIP of this row's bytes, not
         // at the original stage. An auto-correction rides a frame
@@ -907,7 +1003,24 @@ export class SyncClient {
         // a zero-op flip never reaches this branch; a frame the
         // server later rejects leaves the settle's undelivered rule
         // to re-convert the row.
-        this.presumedSpans.delete(`${write.kind}:${write.id}`);
+        // Round 23 (thread 4851849508): retired PER SPAN. This frame
+        // physically carries only spans of ITS fork up to its own
+        // counter — a FOREIGN-fork span whose bytes never landed is
+        // not replaced by these bytes and stays retained until its
+        // own delivery is decided (the blanket delete released
+        // exactly that danger: a late foreign flip could overwrite a
+        // closed row with no evidence left to gate it).
+        {
+          const k = `${write.kind}:${write.id}`;
+          const retainedShip = this.presumedSpans.get(k);
+          if (retainedShip !== undefined) {
+            const left = retainedShip.filter(
+              (p) => !(p.peer === peer && p.through <= t),
+            );
+            if (left.length === 0) this.presumedSpans.delete(k);
+            else this.presumedSpans.set(k, left);
+          }
+        }
       } else if (
         sameFork &&
         write.attemptFork === this.staging &&
@@ -999,6 +1112,10 @@ export class SyncClient {
               gen: prev.gen,
               text: write.text,
               orderInsert: true,
+              // The pushThrough evidence record is the PLACEMENT's own
+              // span: the push op is all it ever authored (round 23,
+              // thread 4851849514 — placement may decide it).
+              carriesText: false,
               decideAt: gd,
             }),
           );
@@ -1122,7 +1239,7 @@ export class SyncClient {
           write.activeAttempt.gen === this.connGen;
         if (debtRealSend || debtSelfLanded) {
           write.debt = undefined;
-          this.presumedSpans.delete(key);
+          this.pruneResolvedRetained(key);
         }
       }
       // Round-17: the retained-span consultation runs BEFORE the
@@ -1139,11 +1256,13 @@ export class SyncClient {
       // must be judged against the retained span first, or the
       // settle closes it silently — the exact strand the conversion
       // exists to prevent.
-      const retainedBefore = this.presumedSpans.get(key);
-      const undeliveredBefore =
-        retainedBefore !== undefined && this.presumptionOwed(key, retainedBefore);
-      if (retainedBefore !== undefined && !undeliveredBefore)
-        this.presumedSpans.delete(key);
+      // Round 23 (thread 4851849508): PRUNE, not blanket-delete —
+      // `pruneResolvedRetained` already retires every span whose own
+      // bytes are decided and keeps the rest owed; the old unconditional
+      // delete destroyed the other spans' evidence here.
+      const hadRetained = this.presumedSpans.has(key);
+      const owedBefore = this.pruneResolvedRetained(key);
+      const undeliveredBefore = owedBefore.length > 0;
       // PR #21 round 21 (thread 4845406575): one shared coverage
       // predicate for the ghost verdict AND the overwrite-risk gate
       // below — a covered ghost's span is IN the doc, so it is not a
@@ -1168,7 +1287,7 @@ export class SyncClient {
         ghostVerdict = {
           settled: ghostVerdict.settled,
           presumedLost: true,
-          presumed: retainedBefore,
+          presumed: owedBefore[0],
         };
       }
       // Round-17 (thread 4835438329): the presumption is a KEY-level
@@ -1182,7 +1301,7 @@ export class SyncClient {
         ghostVerdict.presumed === undefined &&
         !ghostVerdict.presumedLost
       ) {
-        const retained = this.presumedSpans.get(key);
+        const retained = this.pruneResolvedRetained(key);
         // Round-17 (thread 4835445978): LAMPORT coverage is NOT
         // delivery of the owed bytes. A span covers a range when the
         // doc contains an op at that counter OR any LATER one — a
@@ -1195,12 +1314,12 @@ export class SyncClient {
         // span's op content is unknown to the doc (a value the doc
         // never held — conservatively publish: silence + absent means
         // unproven).
-        const owed = retained !== undefined && this.presumptionOwed(key, retained);
-        if (retained !== undefined && owed) {
+        const owed = retained;
+        if (owed.length > 0) {
           ghostVerdict = {
             settled: true,
             presumedLost: true,
-            presumed: retained,
+            presumed: owed[0],
           };
         }
       }
@@ -1217,7 +1336,18 @@ export class SyncClient {
       // must clear the gate too: an unsynced row closed by a real
       // send's coverage keeps the key's span published otherwise,
       // dead-locking sibling rows' dead-bytes closes forever.
-      if (ghostVerdict.presumed) this.presumedSpans.set(key, ghostVerdict.presumed);
+      if (
+        ghostVerdict.presumed &&
+        !(this.presumedSpans.get(key) ?? []).some(
+          (p) =>
+            p.peer === ghostVerdict.presumed!.peer &&
+            p.through === ghostVerdict.presumed!.through,
+        )
+      )
+        this.presumedSpans.set(key, [
+          ...(this.presumedSpans.get(key) ?? []),
+          ghostVerdict.presumed,
+        ]);
       // Round 22 (thread 4851142181): a published presumption resolves
       // on its OWN delivery evidence, at any settle — not only inside
       // a coverage close (whose extra gates can leave a delivered,
@@ -1227,8 +1357,8 @@ export class SyncClient {
       const spanResolved =
         ghostVerdict.presumed === undefined &&
         spanHere !== undefined &&
-        this.spanDelivered(key, spanHere);
-      if (spanResolved) this.presumedSpans.delete(key);
+        spanHere.length > 0 &&
+        this.pruneResolvedRetained(key).length === 0;
       // PR #21 round 19 (Major): a ghost whose BYTES DIFFER from the
       // content this row would close on gates EVERY close, coverage
       // included — a foreign-fork covering frame does not physically
@@ -1348,13 +1478,13 @@ export class SyncClient {
           // real re-send's contribution (both below and in the debt
           // arm above) — never on the rewrite's coverage alone.
           if (bytesLanded && !ghostVerdict.presumedLost)
-            this.presumedSpans.delete(key);
+            this.pruneResolvedRetained(key);
           if (
             (write.state === "unsynced" || write.debt !== undefined) &&
             !this.syncedInDoc(write) &&
-            retainedBefore !== undefined &&
+            hadRetained &&
             !undeliveredBefore &&
-            this.presumedSpans.get(key) === undefined
+            (this.presumedSpans.get(key) ?? []).length === 0
           ) {
             // Round-20 correction arm: an UNSYNCED row whose OWED
             // presumption was UNDELIVERED at this settle's entry and is
@@ -1553,39 +1683,65 @@ export class SyncClient {
     // close forever. Catch-up stamping already made the window
     // reachable (decideAt) for every ghost alive at a catch-up.
     const now = Date.now();
-    if (
-      g.every(
-        (s) =>
-          covered(s) ||
-          (!this.catchupPending &&
-            s.decideAt !== undefined &&
-            now >= s.decideAt),
-      )
-    ) {
-      const presumed = g.find((s) => !covered(s));
-      if (presumed !== undefined) {
-        // Round-17: the presumption's ghost carries the row's INTENT
-        // (ghosts are built from the superseded row), so the
-        // delivery judgment can ask the content question even when
-        // the row closed in the same settle.
-        this.presumedSpans.set(key, presumed);
+    // PR #21 round 23 (thread 4851849508, Major): retirement is
+    // PER-RECORD, not key-wide. The old `every()` gate demanded that
+    // EVERY span be decided before ANY could retire — so a rolling
+    // same-generation replacement (each new push mint carries a fresh
+    // quiet window) held the older dead spans' retirement hostage
+    // forever: their presumption was never published, and the row
+    // closed silently while those bytes could still land. Each record
+    // now decides its own fate on its own evidence — coverage, or its
+    // own window elapsed; UNDECIDED records stay live ghosts, and the
+    // settle's overwrite-risk gate keeps consulting them.
+    const retired: GhostRecord[] = [];
+    const live = g.filter((s) => {
+      const decided =
+        covered(s) ||
+        (!this.catchupPending && s.decideAt !== undefined && now >= s.decideAt);
+      if (decided) retired.push(s);
+      return !decided;
+    });
+    if (retired.length === 0) return { settled: false, presumedLost: false };
+    // PR #21 round 23: EVERY uncovered retired span survives as a
+    // retention, not just the first. A key can accumulate several
+    // unacknowledged sends (an unread create, then a rewrite whose
+    // send also died); the old single-slot `set` OVERWROTE the first
+    // retention with the second, so the lost span could still land at
+    // a higher fold rank with no evidence anywhere gating a close.
+    // Retentions merge per key until each span's own bytes are
+    // decided (pruneResolvedRetained).
+    const uncovered = retired.filter((s) => !covered(s));
+    if (live.length === 0) this.ghosts.delete(key);
+    else this.ghosts.set(key, live);
+    if (uncovered.length > 0) {
+      // Round-17: the presumption's ghost carries the row's INTENT
+      // (ghosts are built from the superseded row), so the
+      // delivery judgment can ask the content question even when
+      // the row closed in the same settle.
+      const prior = this.presumedSpans.get(key) ?? [];
+      const merged = [...prior];
+      for (const s of uncovered) {
+        if (
+          !merged.some(
+            (m) => m.peer === s.peer && m.through === s.through && m.gen === s.gen,
+          )
+        )
+          merged.push(s);
       }
-      this.ghosts.delete(key);
-      return {
-        settled: true,
-        // At least one record retired WITHOUT coverage evidence ⇒ the
-        // quiet-window presumption decided it.
-        // KEY-level honesty: once a send under this key was presumed
-        // lost and never proven delivered, no settle under the key
-        // may close a row silently — a late frame can still flip the
-        // doc. The presumption ends with DELIVERY evidence (the span
-        // covered by a real send, see the settle's retire) or the
-        // user's discard/Retry.
-        presumedLost: g.some((s) => !covered(s)),
-        presumed,
-      };
+      this.presumedSpans.set(key, merged);
     }
-    return { settled: false, presumedLost: false };
+    return {
+      // KEY-level honesty: once a send under this key was presumed
+      // lost and never proven delivered, no settle under the key
+      // may close a row silently — a late frame can still flip the
+      // doc. The presumption ends with DELIVERY evidence (the span
+      // covered by a real send, see the settle's retire) or the
+      // user's discard/Retry. `settled` reports the ghost LIST being
+      // empty; the overwrite-risk gate still consults live records.
+      settled: live.length === 0,
+      presumedLost: uncovered.length > 0,
+      presumed: uncovered[0],
+    };
   }
 
   /**
@@ -1899,6 +2055,20 @@ export class SyncClient {
     return !this.spanDelivered(key, s);
   }
 
+  /**
+   * Drop every RETAINED span whose own bytes are decided and return
+   * those still owed (round 23, thread 4851849508: the presumption is
+   * per-SPAN now — retiring one span must not delete the others).
+   */
+  private pruneResolvedRetained(key: string): GhostRecord[] {
+    const retained = this.presumedSpans.get(key);
+    if (retained === undefined || retained.length === 0) return [];
+    const owed = retained.filter((p) => this.presumptionOwed(key, p));
+    if (owed.length === 0) this.presumedSpans.delete(key);
+    else if (owed.length !== retained.length) this.presumedSpans.set(key, owed);
+    return owed;
+  }
+
   /** Did a send mark's OWN bytes reach the syncing doc — its span
    *  covered (the doc holds that counter or a later one from the same
    *  fork), or the doc content at the key equals what the span carried
@@ -1907,7 +2077,7 @@ export class SyncClient {
   private spanDelivered(key: string, s: GhostRecord): boolean {
     if (this.docCovered(s)) return true;
     const [kind, id] = key.split(":") as ["projects" | "sessions", string];
-    if (s.orderInsert) {
+    if (s.orderInsert && s.carriesText === false) {
       // The span's OWN obligation is the placement: later rewrites of
       // the entry text do not retroactively change what the dead frame
       // owed, so a placed id IS the ack of those bytes even though the
@@ -1950,9 +2120,10 @@ export class SyncClient {
     const presumed = this.presumedSpans.get(key);
     if (
       presumed !== undefined &&
-      s.peer === presumed.peer &&
-      s.through === presumed.through &&
-      this.presumptionOwed(key, presumed)
+      presumed.some(
+        (p) =>
+          p.peer === s.peer && p.through === s.through && this.presumptionOwed(key, p),
+      )
     )
       return false;
     return (

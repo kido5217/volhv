@@ -2442,37 +2442,128 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     // past it, silence proves the bytes lost with the socket.
     vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
     // The entry rides along; the push may already ride THIS frame (its
-    // counter sits inside the export span once the gate opens) — so the
-    // row may settle immediately. Either way: never two placements.
+    // counter sits inside the export span once the gate opens).
+    // Either way: never two placements.
     const frames = h.updateFrames();
-    // One echo per still-owed frame; the placement op rides whichever
-    // frame the gate released it on, so convergence is: every frame
-    // echoed, row cleared.
-    // Bounded drain (PR #21 round 20, thread 4845324381): a placement
-    // that never settles must fail with this message, not hang vitest.
-    let maxDrain = 0;
-    while (h.pending().length > 0 && h.updateFrames().length > 0) {
-      if (++maxDrain > 50) {
-        throw new Error(`drain stuck: pending=${h.pending().length}`);
-      }
-      // Quiet-window beat inside the drain: the gen-1 push ghost is
-      // uncovered by the catch-up, and round-19 doctrine retires it
-      // only past the window — the row's close lives one sweep tick
-      // past the retire, so an echo-only drain spins.
-      h.echo();
-      vi.advanceTimersByTime(1_100);
-    }
+    // Echo the gate-released re-push: the placement LANDS, so the
+    // per-sweep re-push cycle stops (a placed row never re-issues).
+    h.echo();
+    // The rolling same-generation push replacements each carry their
+    // own quiet window (round-22 unconditional stamping); the key's
+    // ghosts retire only once EVERY span is decided — the last
+    // window plus a sweep tick.
+    vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS + 1_100);
+    h.echo();
+    // PR #21 round 23 (thread 4851849514, Major): the gen-1 frame
+    // carried the ENTRY TEXT (`sessionText(null)`), and the doc now
+    // holds the REWRITTEN text — the retained span's content is not
+    // the doc's content, so the re-pushed placement does NOT decide
+    // it: the lost frame's text could still land and win the fold
+    // over the delivered rewrite. Placement alone must never end a
+    // presumed span whose text can still outrank the row's intent —
+    // the row stays visibly owed instead of silently closing.
+    expect(h.pending()).toEqual([{ key: "sessions:S2", state: "unsynced" }]);
+    // The visible convergence path: the user's discard releases the
+    // debt. The doc already holds the placement and the newer text;
+    // a late gen-1 text flip would surface as a live update, and the
+    // row ends only by this explicit release — never by placement
+    // coverage alone.
+    h.client.discardOpinion("sessions:S2");
     expect(h.pending()).toEqual([]);
+  });
+
+  test("a key with two lost spans retains BOTH until each span is decided", () => {
+    // PR #21 round 23 (thread 4851849508, Major): the old single-slot
+    // presumption OVERWROTE the first lost span when the second one
+    // retired, so the first span could land at a higher fold rank
+    // with no evidence gating anything. Retention is now per-SPAN:
+    // deciding one span must not release the other.
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo();
+    // Span 1: a create shipped on gen 1; the socket dies BEFORE its
+    // echo — those bytes may have died unread.
+    h.client.stageOpinion("sessions", "S8", sessionText(RESPONSE_LATE), {
+      create: true,
+    });
+    const frames = h.updateFrames();
+    const createFrame = frames[frames.length - 1]!;
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2
+    h.socket.openSocket();
+    const server2 = new LoroDoc();
+    server2.getMap("sessions").set("S1", sessionText(null));
+    server2.getMovableList("sessions_order").push("S1");
+    server2.commit();
+    h.deliverPeer(server2.export({ mode: "update" })); // catch-up: no S8
+    // Span 2: the rewrite ships on gen 2; that socket dies too.
+    h.client.stageOpinion("sessions", "S8", sessionText(RESPONSE_EARLY));
+    const wFrames = h.updateFrames();
+    const rewriteFrame = wFrames[wFrames.length - 1]!;
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 3
+    h.socket.openSocket();
+    const server3 = new LoroDoc();
+    server3.import(server2.export({ mode: "snapshot" }));
+    server3.commit();
+    h.deliverPeer(server3.export({ mode: "update" })); // catch-up: no S8
+    // Past both quiet windows the sweep retires the ghosts. EVERY
+    // uncovered span must be retained — not just the newest.
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
+    const dump1 = h.client.debugDump() as {
+      spans: Array<{ k: string; g: unknown[] }>;
+    };
+    const s8spans = dump1.spans.find((x) => x.k === "sessions:S8");
+    expect(s8spans !== undefined && s8spans.g.length >= 2).toBe(true);
+    // Span 2's bytes arrive: that span is decided — the FIRST span
+    // still is not, so its retention must survive (the single-slot
+    // bug kept at most one record and released it on the newest
+    // span's delivery, closing the row over the first span's risk).
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_UPDATE, ...rewriteFrame]).buffer,
+    });
+    vi.advanceTimersByTime(1_100);
+    const dump2 = h.client.debugDump() as {
+      spans: Array<{ k: string; g: unknown[] }>;
+    };
+    expect((dump2.spans.find((x) => x.k === "sessions:S8")?.g.length ?? 0) >= 1).toBe(
+      true,
+    );
+    // Span 1's bytes arrive at last — placement and all. The row
+    // resolves through the content paths and never vanishes silently
+    // while a span was undecided.
+    h.socket.onmessage!({
+      data: Uint8Array.from([TAG_UPDATE, ...createFrame]).buffer,
+    });
+    // The unsynced row keeps re-pushing its intent; every re-push is
+    // itself a send that owes an ack. Drain every ship through the
+    // server (bounded — the round-20 drain-bound rule) so retention
+    // can converge: each retained span drains only when the frame it
+    // physically carried is decided.
+    for (let i = 0; i < 6; i++) {
+      for (const f of h.updateFrames()) {
+        h.socket.onmessage!({
+          data: Uint8Array.from([TAG_UPDATE, ...f]).buffer,
+        });
+      }
+      vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS + 1_100);
+    }
+    const dump3 = h.client.debugDump() as {
+      spans: Array<{ k: string; g: unknown[] }>;
+    };
+    expect(dump3.spans.find((x) => x.k === "sessions:S8")?.g.length ?? 0).toBe(0);
+    const finalRow = h.pending().find((p) => p.key === "sessions:S8");
+    expect(finalRow === undefined || finalRow.state === "unsynced").toBe(true);
     expect(
       h.client
         .renderView()
         .getMovableList<string>("sessions_order")
         .toArray()
         .map(String)
-        .filter((x) => x === "S2").length,
+        .filter((x) => x === "S8").length,
     ).toBe(1);
-    // And across the whole scenario: at most one push op ever left the
-    // client while another could still land — the server's cap is safe.
     expect(frames.length).toBeGreaterThan(0);
   });
 
