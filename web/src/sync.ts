@@ -416,7 +416,16 @@ export class SyncClient {
       this.ghosts.set(
         key,
         g.concat(
-          prev.sent.map((r) => ({ ...r, text: prev.text, orderInsert: prev.orderInsert })),
+          prev.sent.map((r) => ({
+            ...r,
+            // Round 23 doctrine, applied here (thread 4852700810
+            // family): the ghost carries the span's OWN shipped
+            // bytes when known — `prev.text` is the superseded
+            // row intent, not what this record physically
+            // carried. Same rule as the send- and catch-up mints.
+            text: r.sentText ?? prev.text,
+            orderInsert: prev.orderInsert,
+          })),
         ),
       );
     }
@@ -882,7 +891,7 @@ export class SyncClient {
           // delivery judgment then compares B against B and releases
           // a span whose bytes never landed (measured: the residual
           // retention of the two-lost-spans witness).
-          this.ghosts.set(`${write.kind}:${write.id}`, [
+          const fresh: GhostRecord[] = [
             ...write.sent.map((x) => ({
               ...x,
               text: x.sentText ?? write.text,
@@ -901,6 +910,24 @@ export class SyncClient {
               carriesText: write.forkCarriesText === true,
               decideAt: gd,
             },
+          ];
+          // PR #21 round 25 (thread 4852700810, Major): MERGE, never
+          // replace. Per-record retirement can leave one span retained
+          // while a SECOND live ghost still ages its own window — and
+          // ghosts can also hold records moved here by the stage path
+          // (line 416's concat), which no live `write.sent` re-carries.
+          // A blind `set()` of this ship's records silently dropped
+          // them: settlement stopped seeing a span whose bytes could
+          // still land at a higher fold rank. Existing records this
+          // ship re-mints (same peer+through) are replaced by their
+          // freshly-stamped copies; every other live ghost survives.
+          const existing = this.ghosts.get(`${write.kind}:${write.id}`) ?? [];
+          const reminted = new Set(
+            fresh.map((r) => `${r.peer}:${r.through}`),
+          );
+          this.ghosts.set(`${write.kind}:${write.id}`, [
+            ...existing.filter((r) => !reminted.has(`${r.peer}:${r.through}`)),
+            ...fresh,
           ]);
         } else {
           // PR #21 round 19 (Major): when the contribution rides a FRESH

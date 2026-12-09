@@ -2472,6 +2472,75 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     expect(h.pending()).toEqual([]);
   });
 
+  test("a ship under a live presumption merges the live ghost list", () => {
+    // PR #21 round 25 (thread 4852700810, Major): the send path under a
+    // live presumption used `ghosts.set()` with only THIS write's send
+    // records — silently dropping live ghosts the stage path had moved
+    // in (a superseded obligation that no live `write.sent` re-carries).
+    // Settlement then could not see a span whose bytes may still land.
+    const h = harness();
+    h.client.start();
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(null), { create: true });
+    h.echo();
+    h.client.stageOpinion("sessions", "S8", sessionText(RESPONSE_LATE), {
+      create: true,
+    });
+    h.updateFrames();
+    h.socket.close();
+    vi.advanceTimersByTime(500); // gen 2
+    h.socket.openSocket();
+    const server2 = new LoroDoc();
+    server2.getMap("sessions").set("S1", sessionText(null));
+    server2.getMovableList("sessions_order").push("S1");
+    server2.commit();
+    h.deliverPeer(server2.export({ mode: "update" })); // catch-up: no S8
+    // The dead send's window expires: the span is retained under the
+    // presumption, and the row surfaces.
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
+    // The user edits the row. The stage path moves the superseded
+    // record into the LIVE ghost list; the EARLY write then ships
+    // under the presumption. The ship's ghost update must MERGE — the
+    // superseded record stays live. Capture exactly what the stage
+    // added (identity diff — the sweep churns other ghosts too).
+    type Dump = {
+      ghosts: Array<{ k: string; g: Array<{ p: string; th: number }> }>;
+    };
+    const keyOf = (d: unknown) =>
+      new Set(
+        (
+          (d as Dump).ghosts.find((x) => x.k === "sessions:S8")?.g ?? []
+        ).map((r) => `${r.p}:${r.th}`),
+      );
+    const before = keyOf(h.client.debugDump());
+    h.client.stageOpinion("sessions", "S8", sessionText(RESPONSE_EARLY));
+    const added = [
+      ...keyOf(h.client.debugDump()),
+    ].filter((x) => !before.has(x));
+    expect(added.length).toBeGreaterThan(0);
+    // Pump the ship path until the EARLY write actually ships under
+    // the presumption (its stamp is the ghost-list update under test).
+    let shipped = false;
+    for (let i = 0; i < 6 && !shipped; i++) {
+      h.updateFrames();
+      vi.advanceTimersByTime(1_100);
+      const rows = (h.client.debugDump() as unknown as {
+        pending: Array<{ k: string; at?: { p: string; th: number } }>;
+      }).pending;
+      const row = rows.find((p) => p.k === "sessions:S8");
+      shipped = row?.at !== undefined && !added.includes(`${row.at.p}:${row.at.th}`);
+    }
+    expect(shipped).toBe(true);
+    const live = keyOf(h.client.debugDump());
+    for (const rec of added) {
+      expect(live.has(rec)).toBe(true);
+    }
+    // And the row stays visible while that live ghost disagrees with
+    // the doc: coverage of the newer intent must not close it over the
+    // superseded span's open risk.
+    expect(h.pending().some((p) => p.key === "sessions:S8")).toBe(true);
+  });
+
   test("a key with two lost spans retains BOTH until each span is decided", () => {
     // PR #21 round 23 (thread 4851849508, Major): the old single-slot
     // presumption OVERWROTE the first lost span when the second one
@@ -2490,6 +2559,17 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     });
     const frames = h.updateFrames();
     const createFrame = frames[frames.length - 1]!;
+    // Span identities captured AT THE SHIP (thread 4852700822):
+    // the (peer, through) the frame physically carried.
+    type ShipDump = {
+      pending: Array<{ k: string; sent: Array<{ p: string; th: number }> }>;
+    };
+    const shipOf = (d: unknown) => {
+      const row = (d as ShipDump).pending.find((p) => p.k === "sessions:S8");
+      const s = row?.sent.at(-1);
+      return s ? `${s.p}:${s.th}` : "";
+    };
+    const createShip = shipOf(h.client.debugDump());
     h.socket.close();
     vi.advanceTimersByTime(500); // gen 2
     h.socket.openSocket();
@@ -2502,6 +2582,7 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     h.client.stageOpinion("sessions", "S8", sessionText(RESPONSE_EARLY));
     const wFrames = h.updateFrames();
     const rewriteFrame = wFrames[wFrames.length - 1]!;
+    const rewriteShip = shipOf(h.client.debugDump());
     h.socket.close();
     vi.advanceTimersByTime(500); // gen 3
     h.socket.openSocket();
@@ -2512,11 +2593,15 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     // Past both quiet windows the sweep retires the ghosts. EVERY
     // uncovered span must be retained — not just the newest.
     vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
-    const dump1 = h.client.debugDump() as {
-      spans: Array<{ k: string; g: unknown[] }>;
+    type SpanDump = {
+      spans: Array<{ k: string; g: Array<{ p: string; th: number; cv: boolean }> }>;
     };
-    const s8spans = dump1.spans.find((x) => x.k === "sessions:S8");
-    expect(s8spans !== undefined && s8spans.g.length >= 2).toBe(true);
+    const spansOf = (d: unknown) =>
+      (d as SpanDump).spans.find((x) => x.k === "sessions:S8")?.g ?? [];
+    const g1 = spansOf(h.client.debugDump());
+    // BOTH spans — by IDENTITY, not just a count.
+    expect(g1.some((r) => `${r.p}:${r.th}` === createShip)).toBe(true);
+    expect(g1.some((r) => `${r.p}:${r.th}` === rewriteShip)).toBe(true);
     // The row is VISIBLE while any span is undecided (thread
     // 4851849508 follow-up): pending or unsynced, never silently gone.
     expect(h.pending().some((p) => p.key === "sessions:S8")).toBe(true);
@@ -2524,44 +2609,66 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     // still is not, so its retention must survive (the single-slot
     // bug kept at most one record and released it on the newest
     // span's delivery, closing the row over the first span's risk).
+    h.server.import(rewriteFrame);
     h.socket.onmessage!({
       data: Uint8Array.from([TAG_UPDATE, ...rewriteFrame]).buffer,
     });
     vi.advanceTimersByTime(1_100);
-    const dump2 = h.client.debugDump() as {
-      spans: Array<{ k: string; g: unknown[] }>;
-    };
-    expect((dump2.spans.find((x) => x.k === "sessions:S8")?.g.length ?? 0) >= 1).toBe(
-      true,
-    );
+    const g2 = spansOf(h.client.debugDump());
+    // Identity-level (thread 4852700822): the DELIVERED rewrite record
+    // is pruned, and the original create record survives UNCOVERED.
+    expect(g2.some((r) => `${r.p}:${r.th}` === rewriteShip)).toBe(false);
+    expect(g2.some((r) => `${r.p}:${r.th}` === createShip && !r.cv)).toBe(true);
     // One span decided, one still uncovered: the row stays visible —
     // the rewrite's delivery must not close it over span 1's risk.
     expect(h.pending().some((p) => p.key === "sessions:S8")).toBe(true);
     // Span 1's bytes arrive at last — placement and all. The row
     // resolves through the content paths and never vanishes silently
     // while a span was undecided.
+    h.server.import(createFrame);
     h.socket.onmessage!({
       data: Uint8Array.from([TAG_UPDATE, ...createFrame]).buffer,
     });
     // The unsynced row keeps re-pushing its intent; every re-push is
     // itself a send that owes an ack. Drain every ship through the
-    // server (bounded — the round-20 drain-bound rule) so retention
-    // can converge: each retained span drains only when the frame it
-    // physically carried is decided.
+    // SERVER (bounded — the round-20 drain-bound rule): import into
+    // the fake server in send order, then relay/echo it back, so
+    // convergence is proven on the authority, not only in staging
+    // (thread 4852700829). Each retained span drains only when the
+    // frame it physically carried is decided.
     for (let i = 0; i < 6; i++) {
       for (const f of h.updateFrames()) {
+        h.server.import(f);
         h.socket.onmessage!({
           data: Uint8Array.from([TAG_UPDATE, ...f]).buffer,
         });
       }
       vi.advanceTimersByTime(OPINION_PENDING_TIMEOUT_MS + 1_100);
     }
-    const dump3 = h.client.debugDump() as {
-      spans: Array<{ k: string; g: unknown[] }>;
-    };
-    expect(dump3.spans.find((x) => x.k === "sessions:S8")?.g.length ?? 0).toBe(0);
-    const finalRow = h.pending().find((p) => p.key === "sessions:S8");
-    expect(finalRow === undefined || finalRow.state === "unsynced").toBe(true);
+    h.server.commit();
+    expect(spansOf(h.client.debugDump()).length).toBe(0);
+    // The row CLOSES — strictly, no unsynced acceptance.
+    expect(h.pending().find((p) => p.key === "sessions:S8")).toBeUndefined();
+    // And the final content holds on the fake server AND the client's
+    // committed doc: intent text, exactly one placement each side.
+    expect(h.server.getMap<string>("sessions").get("S8")).toBe(
+      sessionText(RESPONSE_EARLY),
+    );
+    expect(h.client.doc.getMap<string>("sessions").get("S8")).toBe(
+      sessionText(RESPONSE_EARLY),
+    );
+    expect(
+      h.server
+        .getMovableList<string>("sessions_order")
+        .toArray()
+        .filter((x) => x === "S8").length,
+    ).toBe(1);
+    expect(
+      h.client.doc
+        .getMovableList<string>("sessions_order")
+        .toArray()
+        .filter((x) => x === "S8").length,
+    ).toBe(1);
     expect(
       h.client
         .renderView()
