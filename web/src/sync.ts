@@ -88,6 +88,19 @@ export type GhostRecord = {
    * obligation. Undefined (legacy mint) = text-bearing (conservative).
    */
   carriesText?: boolean;
+  /**
+   * PR #21 round 26 (thread 4859593321): the LAMPORT rank of this
+   * span's entry-text set op at the key (resolved from the staging
+   * fork at the ship — `forkOpRank`). Loro folds concurrent map writes
+   * by Lamport timestamp, so a late landing of this span can only
+   * change the key while some rank ≤ this one can still win the fold.
+   * `spanDelivered` retires a RETAINED span whose bytes the doc
+   * already holds once the doc's max rank strictly exceeds this one —
+   * the landing is then provably value-inert. Undefined (push-only
+   * spans, unresolvable changes, legacy mints) = no rank exit;
+   * coverage and the placement arm remain.
+   */
+  lamport?: number;
 };
 
 export interface PendingOpinion {
@@ -126,6 +139,15 @@ export interface PendingOpinion {
    * never cleared by that row's echo.
    */
   stagedFrom?: number;
+  /**
+   * PR #21 round 26 (thread 4859593321): the staging counter of the
+   * row's LAST entry-text set op on the current fork (the set is the
+   * first op `applyStaged` authors, at `stagedFrom + 1`). sendStaged
+   * resolves it through `forkOpRank` into the op's Lamport rank — the
+   * fold comparator the retained-span retirement consults. Cleared on
+   * a re-fork until the fresh fork authors a new set.
+   */
+  textOpCounter?: number;
   /**
    * The ORDER PUSH op's position (fork peer + counter; the push is the
    * row's last applied op where it was authored). The stamp pass
@@ -210,6 +232,9 @@ type SentMark = {
   decideAt?: number;
   carriesText?: boolean;
   sentText?: string;
+  /** PR #21 round 26 (thread 4859593321): Lamport rank of the row's
+   *  entry-text set op the span carries (see `GhostRecord.lamport`). */
+  lamport?: number;
 };
 
 /** Shape of GET /debug/context?parent=<id> (design D6). */
@@ -403,12 +428,27 @@ export class SyncClient {
     // doc → no-op settle while B's bytes may still land).
     const sameObligation =
       prev !== undefined && prev.text === text && prev.orderInsert === orderInsert;
-    if (prev !== undefined && prev.sent.length > 0) {
+    if (prev !== undefined && prev.sent.length > 0 && !sameObligation) {
       // A rewrite drops prev's records (an old echo must not clear it),
       // but un-acked ones still owe: their bytes can land and echo after
       // this rewrite settles against the doc. Carry them as a ghost until
       // the doc proves coverage.
+      // PR #21 round 26 (thread 4859593302): ONLY an obligation CHANGE
+      // discards records — under `sameObligation` the records ride on in
+      // `write.sent` (below), and a live send is by definition not a
+      // ghost (round-19: "a live attempt lives in `sent`/`activeAttempt`,
+      // never in this map"). Ghosting a still-live record minted a second
+      // copy of the span whose verdict could diverge from the live one.
       const g = this.ghosts.get(key) ?? [];
+      // PR #21 round 26 (thread 4859593302): a ghost is a DISCARDED span
+      // and must carry a decision window. `ghostOutcome`'s window arm
+      // requires `decideAt` and `stampGhostGrace` only stamps records of a
+      // DEAD generation, so an unstamped same-generation discard had NO
+      // exit: it never aged out and held the settle's overwrite-risk gate
+      // for the life of the connection. Every other mint site (the
+      // ship-path strays, the push-evidence advance) stamps the window;
+      // this mint inherits an already-stamped deadline when present.
+      const gd = Date.now() + GHOST_GRACE_MS;
       // Ghosts carry the SUPERSEDED obligation, not just the mark: an
       // echo that lands the rewriting row's own text/order makes the
       // ghost moot regardless of its watermark (LWW — the ghost's ops
@@ -425,6 +465,7 @@ export class SyncClient {
             // carried. Same rule as the send- and catch-up mints.
             text: r.sentText ?? prev.text,
             orderInsert: prev.orderInsert,
+            decideAt: r.decideAt ?? gd,
           })),
         ),
       );
@@ -525,7 +566,7 @@ export class SyncClient {
         k,
         state: w.state,
         at: w.activeAttempt && { p: w.activeAttempt.peer, th: w.activeAttempt.through, g: w.activeAttempt.gen },
-        sent: w.sent.map((x) => ({ p: x.peer, th: x.through, g: x.gen })),
+        sent: w.sent.map((x) => ({ p: x.peer, th: x.through, g: x.gen, lm: x.lamport })),
         debt: w.debt && { p: w.debt.peer, th: w.debt.through, g: w.debt.gen },
         rh: w.retryHeld === true,
       })),
@@ -540,6 +581,8 @@ export class SyncClient {
             g: x.gen,
             ct: x.carriesText,
             st: x.sentText,
+            lm: x.lamport,
+            oi: x.orderInsert,
             cv: (vvd.get(x.peer) ?? 0) >= x.through,
           })),
         }));
@@ -607,8 +650,17 @@ export class SyncClient {
     // above the doc floor decides what its future frames carry. A
     // fresh fork starts empty; on the same fork any text-set is
     // sticky (the span covers every staged counter since the floor).
-    if (write.stagedFork !== this.staging) write.forkCarriesText = false;
-    if (textOp) write.forkCarriesText = true;
+    if (write.stagedFork !== this.staging) {
+      write.forkCarriesText = false;
+      write.textOpCounter = undefined;
+    }
+    if (textOp) {
+      write.forkCarriesText = true;
+      // PR #21 round 26 (thread 4859593321): the set is the FIRST op
+      // this call authors. Loro counters start at 0, so the next op
+      // sits AT the floor (the own-peer op count), not above it.
+      write.textOpCounter = floor;
+    }
     write.stagedFork = this.staging;
     write.stagedPeer = peer;
     write.stagedFrom = floor;
@@ -883,6 +935,29 @@ export class SyncClient {
         // after a flip converted the debt into a send attempt.
         if (this.presumedSpans.has(`${write.kind}:${write.id}`)) {
           const gd = Date.now() + GHOST_GRACE_MS;
+          // PR #21 round 26 (thread 4859593339, Minor): EVERY live
+          // record this frame does not restamp becomes a ghost here —
+          // not just the old `sent` stamps. The same-fork attempt
+          // ADVANCE (below) moves `activeAttempt` to a strictly later
+          // span without touching `sent`, and re-forking mints fresh
+          // peers: a ship under a presumption whose own stamped span
+          // is superseded by the next frame would otherwise vanish
+          // silently — the presumption kept gating while nothing
+          // tracked those bytes any more.
+          const records: SentMark[] = [...write.sent];
+          const a = write.activeAttempt;
+          if (
+            a !== undefined &&
+            !write.sent.some((r) => r.peer === a.peer && r.through === a.through)
+          ) {
+            records.push({
+              peer: a.peer,
+              through: a.through,
+              gen: a.gen,
+              carriesText: true,
+              sentText: write.stagingText,
+            });
+          }
           // Round 23 (thread 4851849508): `text` is the span's
           // CONTENT SNAPSHOT — what the frame physically carried,
           // attributed per record (`sentText` from the ship), never
@@ -892,7 +967,7 @@ export class SyncClient {
           // a span whose bytes never landed (measured: the residual
           // retention of the two-lost-spans witness).
           const fresh: GhostRecord[] = [
-            ...write.sent.map((x) => ({
+            ...records.map((x) => ({
               ...x,
               text: x.sentText ?? write.text,
               orderInsert: write.orderInsert,
@@ -908,6 +983,7 @@ export class SyncClient {
               orderInsert: write.orderInsert,
               sentText: write.stagingText,
               carriesText: write.forkCarriesText === true,
+              lamport: this.forkOpRank(peer, write.textOpCounter),
               decideAt: gd,
             },
           ];
@@ -925,8 +1001,27 @@ export class SyncClient {
           const reminted = new Set(
             fresh.map((r) => `${r.peer}:${r.through}`),
           );
+          // PR #21 round 26 (thread 4859593302, Minor): coalesce copies
+          // of the SAME span (`peer:through`) before the merge — if a
+          // timed copy of a span exists, a lingering undated copy of it
+          // would survive its window expiry and hold the settle gate
+          // forever (an undated same-generation record has no exit).
+          // The timed copy's verdict governs the span; distinct endpoints
+          // keep their own ghosts untouched.
+          const timedSpans = new Set(
+            [...existing, ...fresh]
+              .filter((r) => r.decideAt !== undefined)
+              .map((r) => `${r.peer}:${r.through}`),
+          );
           this.ghosts.set(`${write.kind}:${write.id}`, [
-            ...existing.filter((r) => !reminted.has(`${r.peer}:${r.through}`)),
+            ...existing.filter(
+              (r) =>
+                !reminted.has(`${r.peer}:${r.through}`) &&
+                !(
+                  r.decideAt === undefined &&
+                  timedSpans.has(`${r.peer}:${r.through}`)
+                ),
+            ),
             ...fresh,
           ]);
         } else {
@@ -987,6 +1082,10 @@ export class SyncClient {
             // physically held at ship — the span's content snapshot
             // for later ghost attribution.
             sentText: write.stagingText,
+            // PR #21 round 26 (thread 4859593321): the Lamport rank of
+            // the row's entry-set op on this fork — the fold comparator
+            // the retained-span rank-ceiling retirement consults.
+            lamport: this.forkOpRank(peer, write.textOpCounter),
           },
         ];
         // Round 22 (thread 4851110308): the pending→unsynced timeout
@@ -1081,6 +1180,40 @@ export class SyncClient {
       // inherited no-op restage after the coverage must not resurrect
       // a delivered obligation onto an unrelated frame.
       if (write.activeAttempt?.peer === peer && !this.docCovered(write.activeAttempt)) {
+        // PR #21 round 26 (thread 4859593339, Minor): the advance
+        // REPLACES the attempt's tracked span. When the superseded
+        // attempt is not one of this row's `sent` stamps (it was
+        // minted by an earlier advance, or the stamp predates it),
+        // those bytes would otherwise vanish untracked — the
+        // presumption keeps gating while nothing consults them. A
+        // same-fork supersession may be a no-op restage carrying no
+        // op, so the discarded span enters the ghost model with its
+        // window, exactly as every other discard.
+        const a = write.activeAttempt;
+        if (
+          a.through !== through &&
+          !write.sent.some((r) => r.peer === peer && r.through === a.through) &&
+          (this.ghosts.get(`${write.kind}:${write.id}`) ?? []).every(
+            (g) => !(g.peer === peer && g.through === a.through),
+          )
+        ) {
+          this.ghosts.set(`${write.kind}:${write.id}`, [
+            ...(this.ghosts.get(`${write.kind}:${write.id}`) ?? []),
+            {
+              peer,
+              through: a.through,
+              gen: a.gen,
+              // Round-23 attribution doctrine: the span's OWN shipped
+              // content, never the row's current intent.
+              text: write.stagingText ?? write.text,
+              orderInsert: write.orderInsert,
+              carriesText: write.forkCarriesText === true,
+              sentText: write.stagingText,
+              lamport: this.forkOpRank(peer, write.textOpCounter),
+              decideAt: Date.now() + GHOST_GRACE_MS,
+            },
+          ]);
+        }
         write.activeAttempt = { peer, through, gen: this.connGen };
       }
       // The push's own watermark attaches only when THIS fork's push op
@@ -2049,20 +2182,6 @@ export class SyncClient {
   }
 
   /**
-   * Does the syncing doc hold the presumed span's CONTENT? The
-   * presumption belongs to a KEY; the frame it covered carried the
-   * lane entries as they were on the authoring fork. Coverage by
-   * LAMPORT ORDER (`vv >= through`) is no evidence those bytes
-   * arrived — a later op at the same counter range from any peer
-   * satisfies it. This is the content question: the doc's current
-   * lane entries are a superset of nothing knowable post-hoc, so the
-   * judgment is the observable one — did the presumed frame's write
-   * reach the doc, i.e. does the doc now hold the value the row
-   * carried (`write.text` for the row the presumption was born on).
-   * Called from the settle, which has the row.
-   */
-
-  /**
    * Is a retained PRESUMPTION still OWED? (Round 17, thread
    * 4835445978.) LAMPORT coverage (`vv >= through`) is no evidence of
    * delivery — any causally-later op at the same key makes the doc's
@@ -2098,13 +2217,27 @@ export class SyncClient {
 
   /** Did a send mark's OWN bytes reach the syncing doc — its span
    *  covered (the doc holds that counter or a later one from the same
-   *  fork), or the doc content at the key equals what the span carried
-   *  (a landed frame whose ack was lost — the r17 "ack gap")? Row
-   *  state is irrelevant: only the span's own delivery decides it. */
+   *  fork)? Row state is irrelevant: only the span's own delivery
+   *  decides it.
+   *
+   *  PR #21 round 26 (thread 4859593321, Major): CONTENT EQUALITY IS
+   *  NOT delivery evidence for a text-bearing span. A peer (or the
+   *  row's own re-issue on a re-fork) can author the SAME TEXT at a
+   *  LOWER Lamport rank than the owed span: Loro folds concurrent map
+   *  writes by Lamport timestamp, and a matching value does not
+   *  identify the op that wrote it (loro.dev version deep dive). The
+   *  old `doc.get(id) === s.text` arm retired the retention on that
+   *  foreign write, ungated the close, and a late landing of the
+   *  higher-ranked span then overwrote the correction under a deleted
+   *  row — the silent intent loss every retire-gate exists to
+   *  prevent. The span's exits are now: its OWN coverage, the
+   *  push-only placement arm, and the RANK-CEILING arm (below) —
+   *  value-identical bytes plus a fold ceiling that dominates the
+   *  span's set-op rank, which makes any late landing inert. */
   private spanDelivered(key: string, s: GhostRecord): boolean {
     if (this.docCovered(s)) return true;
-    const [kind, id] = key.split(":") as ["projects" | "sessions", string];
     if (s.orderInsert && s.carriesText === false) {
+      const [kind, id] = key.split(":") as ["projects" | "sessions", string];
       // The span's OWN obligation is the placement: later rewrites of
       // the entry text do not retroactively change what the dead frame
       // owed, so a placed id IS the ack of those bytes even though the
@@ -2117,7 +2250,79 @@ export class SyncClient {
       );
       return list.toArray().map(String).includes(id);
     }
-    return this.doc.getMap(kind).get(id) === s.text;
+    // PR #21 round 26 (thread 4859593321, Major): the RANK-CEILING
+    // exit — the sound form of the retired content-equality arm. Two
+    // facts TOGETHER decide the span without its own coverage:
+    //   (a) the doc already holds the span's exact bytes at the key,
+    //       so a late landing re-writes at most the value that is
+    //       already there — fold-idempotent for the winner; and
+    //   (b) the doc's max Lamport rank reaches the span's set-op rank,
+    //       so every op any client authors from a fork of THIS doc —
+    //       every correction the row (or anyone) can still issue —
+    //       ranks STRICTLY above the span and wins the fold.
+    // Content equality ALONE (the arm this replaces) provided
+    // neither: a foreign equal write at a LOWER rank retired the
+    // retention, the row closed, and the higher-ranked span then
+    // overwrote every later correction under a deleted row — the
+    // silent intent loss the retention exists to prevent.
+    if (s.carriesText !== true || s.lamport === undefined) return false;
+    const [kind, id] = key.split(":") as ["projects" | "sessions", string];
+    if (this.doc.getMap(kind).get(id) !== (s.sentText ?? s.text)) {
+      return false;
+    }
+    const ceiling = this.docMaxRank();
+    if (ceiling === undefined || ceiling < s.lamport) return false;
+    if (!s.orderInsert) return true;
+    // A push+text span owes BOTH obligations: the ceiling exit above
+    // retires the text half (value-identical, fold-dominated); the
+    // placement half decides exactly as the push-only arm does.
+    const list = this.doc.getMovableList<string>(
+      kind === "projects" ? "projects_order" : "sessions_order",
+    );
+    return list.toArray().map(String).includes(id);
+  }
+
+  /** The LAMPORT rank of one of the staging fork's own ops — the
+   *  comparator Loro uses to fold concurrent map writes (higher
+   *  Lamport wins; ties break on peer identity). Resolved from the
+   *  fork's committed history at the ship (the stamp pass runs after
+   *  the staging export, which flushes the commit). Undefined when
+   *  the counter is unknown or the change cannot be resolved — the
+   *  span then keeps the conservative coverage-only exit.
+   *  PR #21 round 26 (thread 4859593321). */
+  private forkOpRank(
+    peer: PeerID,
+    counter: number | undefined,
+  ): number | undefined {
+    if (counter === undefined) return undefined;
+    try {
+      const ch = this.staging.getChangeAt({ peer, counter });
+      return ch.lamport + (counter - ch.counter);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The highest LAMPORT rank present in the syncing doc. Every op
+   *  authored from a fork of THIS doc (any later correction, this
+   *  lane's or another client's) ranks STRICTLY above it: the Lamport
+   *  clock is monotone along causality, and the max-rank op of any
+   *  history always sits on its frontier, so the scan is one
+   *  `getChangeAt` per frontier entry. Undefined for an empty doc or
+   *  an unresolvable frontier op (PR #21 round 26, thread
+   *  4859593321). */
+  private docMaxRank(): number | undefined {
+    let max: number | undefined;
+    for (const id of this.doc.frontiers()) {
+      try {
+        const ch = this.doc.getChangeAt(id);
+        const rank = ch.lamport + (id.counter - ch.counter);
+        if (max === undefined || rank > max) max = rank;
+      } catch {
+        return undefined;
+      }
+    }
+    return max;
   }
 
   private docCovered(s: { peer: PeerID; through: number }): boolean {

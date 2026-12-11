@@ -1536,7 +1536,9 @@ describe("review round-5 witnesses", () => {
     expect(h.updateFrames().length).toBeGreaterThan(framesBefore); // the correction
     h.deliverWire(framesBefore);
     let guard = 0;
-    while (h.pending().length > 0 && guard++ < 32) h.echo();
+    while (h.pending().length > 0 && guard++ < 32) {
+      h.echo();
+    }
     expect(h.pending()).toEqual([]);
     expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
     expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
@@ -2521,17 +2523,29 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     // Pump the ship path until the EARLY write actually ships under
     // the presumption (its stamp is the ghost-list update under test).
     let shipped = false;
+    // PR #21 round 26 (thread 4859593339, Minor): capture the ship's
+    // OWN stamp when it ships, so the merge assertion covers the
+    // record this ship mints — a ship that skipped minting its own
+    // ghost record passed the `added`-only check. The stamp is the
+    // row's `sent` record (`activeAttempt` may sit on a later
+    // same-fork advance span, which coverage decides, not a ghost).
+    let shipAt = "";
     for (let i = 0; i < 6 && !shipped; i++) {
       h.updateFrames();
       vi.advanceTimersByTime(1_100);
       const rows = (h.client.debugDump() as unknown as {
-        pending: Array<{ k: string; at?: { p: string; th: number } }>;
+        pending: Array<{ k: string; sent?: Array<{ p: string; th: number }> }>;
       }).pending;
       const row = rows.find((p) => p.k === "sessions:S8");
-      shipped = row?.at !== undefined && !added.includes(`${row.at.p}:${row.at.th}`);
+      const stamp = row?.sent?.[row.sent.length - 1];
+      if (stamp !== undefined && !added.includes(`${stamp.p}:${stamp.th}`)) {
+        shipped = true;
+        shipAt = `${stamp.p}:${stamp.th}`;
+      }
     }
     expect(shipped).toBe(true);
     const live = keyOf(h.client.debugDump());
+    expect(live.has(shipAt)).toBe(true); // the ship minted its own record
     for (const rec of added) {
       expect(live.has(rec)).toBe(true);
     }
@@ -2539,6 +2553,136 @@ describe("round-8: per-row evidence, in-flight creates, catch-up-gated ghosts, t
     // the doc: coverage of the newer intent must not close it over the
     // superseded span's open risk.
     expect(h.pending().some((p) => p.key === "sessions:S8")).toBe(true);
+  });
+
+  test("a same-connection rewrite ghosts the discarded span WITH a decision window", () => {
+    // PR #21 round 26 (thread 4859593302, Minor): the stage path moved
+    // the rewrite-dropped send record into the ghost model WITHOUT a
+    // deadline. A ghost is by definition a DISCARDED span (round-19:
+    // "a live attempt lives in `sent`/`activeAttempt`, never in this
+    // map"), and an unstamped SAME-generation record has no exit —
+    // `ghostOutcome`'s window arm requires `decideAt` and
+    // `stampGhostGrace` only reaches dead generations — so the copy
+    // stayed live forever, holding the settle's overwrite-risk gate
+    // until the connection changed. The discard must mint with a
+    // window (every other mint site does) and age out like any ghost.
+    const h = harness();
+    h.client.start(); // gen 1 — this connection NEVER changes
+    h.socket.openSocket();
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // join catch-up
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_EARLY), {
+      create: true,
+    });
+    h.updateFrames(); // on the wire, never delivered: the span is owed
+    type Dump = {
+      ghosts: Array<{
+        k: string;
+        g: Array<{ p: string; th: number; d?: number }>;
+      }>;
+    };
+    const ghostsOf = () =>
+      (h.client.debugDump() as unknown as Dump).ghosts.find(
+        (x) => x.k === "sessions:S1",
+      )?.g ?? [];
+    // The rewrite CHANGES the obligation: the EARLY span is discarded
+    // into the ghost model on the LIVE connection.
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE));
+    const discarded = ghostsOf();
+    expect(discarded.length).toBeGreaterThan(0);
+    // Pre-fix: `d` was undefined — a same-generation discard with no
+    // window never ages out (no coverage arrives, no generation change).
+    expect(discarded.every((r) => r.d !== undefined)).toBe(true);
+    const earlyId = `${discarded[0]!.p}:${discarded[0]!.th}`;
+    // The window is an EXIT: past it the discarded span retires into
+    // the presumption model instead of sitting on the gate for the
+    // life of the connection.
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
+    expect(ghostsOf().some((r) => `${r.p}:${r.th}` === earlyId)).toBe(false);
+    expect(h.pending().some((p) => p.key === "sessions:S1")).toBe(true);
+  });
+
+  test("a foreign write of the owed span's text does not retire the span", () => {
+    // PR #21 round 26 (thread 4859593321, Major): the delivery
+    // judgment for a RETAINED span accepted CONTENT EQUALITY at the
+    // key. A different peer authoring the SAME TEXT at a LOWER Lamport
+    // rank matched `s.text`, retired the retention, and ungated the
+    // close: the client corrected over the foreign write and deleted
+    // the row; the late landing of the original higher-ranked span
+    // then overwrote the correction with no pending state anywhere.
+    // Loro folds concurrent map writes by Lamport timestamp — matching
+    // text does not identify the operation that wrote it. Coverage of
+    // the span's own counters is the exit.
+    const h = harness();
+    h.client.start(); // gen 1
+    h.socket.openSocket();
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_EARLY), {
+      create: true,
+    });
+    h.echo(); // EARLY landed (F1 c1-c2); staging re-forks (F1)
+    // Pad F1 so B's Lamport rank OUTRANKS the gen-2 rewrite, the
+    // foreign write, and the correction reforked after it (the rank
+    // must be deterministic; ranks land 4/5/6 vs B at 7, final
+    // correction at 8).
+    h.client.stageOpinion("sessions", "K1", sessionText(null), { create: true });
+    h.client.stageOpinion("sessions", "K2", sessionText(null), { create: true });
+    h.client.stageOpinion("sessions", "S1", sessionText(RESPONSE_LATE)); // B @ F1 c5
+    const bFrame = h.updateFrames().slice(-1)[0]!; // UNREAD by the server
+    h.client.discardOpinion("sessions:K1");
+    h.client.discardOpinion("sessions:K2");
+    h.socket.close(); // dies before any rewrite ships
+    vi.advanceTimersByTime(500);
+    h.socket.openSocket(); // gen 2
+    h.deliverPeer(h.server.export({ mode: "snapshot" })); // EARLY only, no B
+    // The rewrite A is authored and ACKNOWLEDGED on gen 2 (rank 4).
+    h.client.stageOpinion("sessions", "S1", sessionText(null)); // A @ F2
+    h.echo();
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    // B's window expires: retained and OWED, the row surfaces (the doc
+    // holds A, not B's text — no content match anywhere).
+    vi.advanceTimersByTime(GHOST_GRACE_MS + 1_100);
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // A DIFFERENT peer now writes B's EXACT text at a lower rank
+    // (forking the current doc: rank 5 — above A, below B at 7).
+    const foreign = h.client.doc.fork();
+    foreign.getMap("sessions").set("S1", sessionText(RESPONSE_LATE));
+    foreign.commit();
+    h.deliverPeer(
+      foreign.export({
+        mode: "update",
+        from: h.client.doc.frontiersToVV(h.client.doc.frontiers()),
+      }),
+    );
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(
+      sessionText(RESPONSE_LATE),
+    );
+    // The doc now MATCHES the owed span's bytes — that is not delivery
+    // evidence. The span can still land and outrank any correction, so
+    // the row stays owed and visible while it can still overwrite the
+    // intent. Pre-fix: the match retired the retention, the correction
+    // (rank 6) shipped, closed on its echo, and the row vanished.
+    for (let i = 0; i < 4; i++) {
+      vi.advanceTimersByTime(1_100); // sweep: the owed row corrects
+      h.echo(); // the correction's echo = ack
+    }
+    expect(h.pending()).toEqual([{ key: "sessions:S1", state: "unsynced" }]);
+    // B lands: its span's OWN coverage resolves the presumption, the
+    // fold moves the doc to B (rank 7 > correction's 6), and the lane
+    // auto-corrects causally after B (rank 8) to the user's intent.
+    h.server.import(bFrame);
+    const framesBefore = h.updateFrames().length;
+    h.deliverPeer(bFrame);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(
+      sessionText(RESPONSE_LATE),
+    );
+    let guard = 0;
+    while (h.pending().length > 0 && guard++ < 32) {
+      vi.advanceTimersByTime(1_100);
+      h.echo();
+    }
+    expect(h.pending()).toEqual([]);
+    expect(h.client.doc.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.server.getMap("sessions").get("S1")).toBe(sessionText(null));
+    expect(h.updateFrames().length).toBeGreaterThan(framesBefore);
   });
 
   test("a key with two lost spans retains BOTH until each span is decided", () => {
