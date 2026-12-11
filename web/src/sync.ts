@@ -954,8 +954,18 @@ export class SyncClient {
               peer: a.peer,
               through: a.through,
               gen: a.gen,
+              // Gate round-27 (Low): NO text/rank attribution — the
+              // site cannot prove what that span physically carried
+              // (the row's CURRENT staging state is not its snapshot).
+              // `carriesText: true` is the conservative polarity: the
+              // push-only placement arm never retires it, and with no
+              // `sentText`/`lamport` the rank-ceiling arm cannot fire
+              // either — the span exits on its own coverage or its
+              // window, never on attribution it cannot prove. Any
+              // span that DID carry a row op is stamped into `sent`
+              // and never reaches this arm; the guard makes that
+              // invariant structural instead of accidental.
               carriesText: true,
-              sentText: write.stagingText,
             });
           }
           // Round 23 (thread 4851849508): `text` is the span's
@@ -1203,13 +1213,20 @@ export class SyncClient {
               peer,
               through: a.through,
               gen: a.gen,
-              // Round-23 attribution doctrine: the span's OWN shipped
-              // content, never the row's current intent.
-              text: write.stagingText ?? write.text,
+              // Gate round-27 (Low): the supersession site holds no
+              // snapshot of what the superseded span physically
+              // carried — round-23 attribution doctrine means this
+              // span must get NO text/rank claim it cannot prove.
+              // `text` takes the row's intent (the overwrite-risk gate
+              // then compares equal and HOLDS: conservative), while
+              // absent `sentText`/`lamport` keep the rank-ceiling arm
+              // off it and `carriesText: true` keeps the push-only
+              // placement arm off it: coverage or the window decide.
+              // A span that carried a row op is stamped into `sent`
+              // and never reaches this arm — now structurally so.
+              text: write.text,
               orderInsert: write.orderInsert,
-              carriesText: write.forkCarriesText === true,
-              sentText: write.stagingText,
-              lamport: this.forkOpRank(peer, write.textOpCounter),
+              carriesText: true,
               decideAt: Date.now() + GHOST_GRACE_MS,
             },
           ]);
