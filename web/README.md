@@ -11,7 +11,7 @@ walking skeleton proving the sync plane end to end.
 pnpm install     # node deps (loro-crdt pinned to LORO_PAIR_VERSION)
 pnpm dev         # Vite on :5173, proxying /ws /turn /blocks to 127.0.0.1:8765
 pnpm test        # vitest: cross-language decode guard + sync module units
-pnpm build       # typecheck + dist/ (served by `volhv serve`)
+pnpm build       # tsc + vite build + chunk-split proof + dist byte-scan (served by `volhv serve`)
 ```
 
 The server side of the loop is `cargo run -p server -- serve` from the repo
@@ -52,3 +52,40 @@ Run the server and open **two** browser tabs at `http://127.0.0.1:8765/`.
 5. **Mid-stream join** — start a long prompt in tab A, open tab B after
    the stream began. Tab B shows the partial text already streamed, then
    keeps growing (ephemeral `encode_all` on join).
+
+## Rich render — headless coverage & the browser-only edge (design D7)
+
+The render pipeline (`src/render/`) keeps a coverage split honest: what
+vitest proves headlessly vs what ships as stub-contract + manual check.
+
+**Proven headless in vitest (real engines, no stubs):** the sanitize gate
+and both profiles end to end; the unified pipeline routing, raw-HTML
+flattening, KaTeX, GFM, directives; `chart` fences on real vega-lite ->
+vega -> SVG including the rejecting-loader and expression-egress legs;
+`dot` fences on real @viz-js/viz; `svg` fences fully.
+
+**Stub-contract + manual browser line (jsdom cannot run them):** the
+mermaid HAPPY path — mermaid measures text through
+`SVGTextElement.getComputedTextLength`, which jsdom does not implement
+(probed; shims do not reach it). The engine interface, the
+`initialize` pins, the `%%{init}%%`/foreignObject output guard, and the
+invalid-fence fallback run against a contract stub — except the invalid
+leg, which uses the real engine (it rejects before measurement).
+
+**Manual offline-LAN verification (run before merging a rich-render
+change; isolated host, server + browser on one machine, NIC unplugged):**
+
+1. Submit prompts eliciting EVERY fence class: `mermaid`, `chart`
+   (vega-lite), `svg`, `dot` — each paints; none shows a `fallback`
+   state it shouldn't.
+2. Submit a markdown `![x](http://example.invalid/x.png)` and an `svg`
+   fence containing `<image href="http://example.invalid/x.png"/>` and a
+   `fill="url(http://example.invalid/#p)"` paint URL. Browser Network
+   tab: ZERO requests leave the origin (the sanitizer strips them;
+   nothing fetches).
+3. Watch the Network tab on a FRESH load of a fence-free page: zero
+   requests for `mermaid-*.js` / `chart-*.js` / `svg-*.js` / `dot-*.js`
+   — the chunk-level proof of lazy loading (the vitest import spy
+   covers the same claim at module level).
+4. A mermaid diagram with a `%%{init: {'htmlLabels': true}}%%` first
+   line lands in `fallback` with "HTML-label directive rejected".

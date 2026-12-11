@@ -163,7 +163,7 @@
 
 ## 6. Gates and disclosure
 
-- [ ] 6.1 `pnpm -C web test`, `pnpm -C web build` (tsc + scan-dist)
+- [x] 6.1 `pnpm -C web test`, `pnpm -C web build` (tsc + scan-dist)
       green; `openspec validate rich-render --strict` green;
       `nix flake check` unaffected.
 - [ ] 6.2 Record the D7 coverage edge honestly: list which engine
