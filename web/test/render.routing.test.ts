@@ -305,3 +305,64 @@ describe("the message-level guard (degrade)", () => {
     expect(other.querySelector("[data-render-class='markdown']")).not.toBeNull();
   });
 });
+
+describe("in-flight render sharing (CodeRabbit nitpick)", () => {
+  test("two identical open fences share ONE engine run; both fill", async () => {
+    let opens = 0;
+    let release = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    registerRenderer("mermaid", async () => ({
+      render: async (_s: string, el: HTMLElement) => {
+        opens++;
+        await gate;
+        const probe = document.createElement("div");
+        probe.innerHTML = BENIGN_SVG;
+        el.replaceChildren(probe);
+      },
+    }));
+    const el = document.createElement("div");
+    renderMessage(el, "```mermaid\ngraph TD;\n```\n\n```mermaid\ngraph TD;\n```");
+    const placeholders = Array.from(el.querySelectorAll<HTMLElement>("[data-render-class='mermaid']"));
+    expect(placeholders).toHaveLength(2);
+    await vi.waitFor(() => expect(opens).toBe(1)); // ONE engine call for both
+    release();
+    await vi.waitFor(() =>
+      expect(placeholders.every((p) => p.dataset.renderState === "rendered")).toBe(true),
+    );
+    expect(opens).toBe(1);
+  });
+
+  test("a shared failed run lands BOTH nodes in fallback (negative shared)", async () => {
+    let opens = 0;
+    registerRenderer("mermaid", async () => ({
+      render: async (_s: string, _el: HTMLElement) => {
+        opens++;
+        await Promise.resolve();
+        throw new Error("stub refused twice-at-once");
+      },
+    }));
+    const el = document.createElement("div");
+    renderMessage(el, "```mermaid\ngraph TD;\n```\n\n```mermaid\ngraph TD;\n```");
+    await settle();
+    const placeholders = Array.from(el.querySelectorAll<HTMLElement>("[data-render-class='mermaid']"));
+    expect(placeholders.every((p) => p.dataset.renderState === "fallback")).toBe(true);
+    expect(opens).toBe(1);
+  });
+
+  test("distinct sources do NOT share: two engines, two renders", async () => {
+    let opens = 0;
+    registerRenderer("mermaid", async () => ({
+      render: async (s: string, el: HTMLElement) => {
+        opens++;
+        void s;
+        const probe = document.createElement("div");
+        probe.innerHTML = BENIGN_SVG;
+        el.replaceChildren(probe);
+      },
+    }));
+    const el = document.createElement("div");
+    renderMessage(el, "```mermaid\ngraph TD;\n```\n\n```mermaid\ngraph LR;\n```");
+    await settle();
+    expect(opens).toBe(2);
+  });
+});

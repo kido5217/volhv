@@ -53,27 +53,36 @@ setBuiltinLoaders({
 });
 
 export interface PipelineOptions {
-  /** The text arrived through display-side fence repair, which closed a
-   * still-open final fence. When that fence is a routed one, ITS
-   * placeholder carries data-render-state="streaming" (nested included —
-   * the enclosing block stays `rendered`); the hydrator's selector skips
-   * streaming, so no engine ever renders partial source (D2/D5). */
-  repaired?: boolean;
+  /** The text is the in-flight streaming copy: run display-side fence
+   * repair and, when the scan finds an unterminated routed fence, ITS
+   * placeholder carries data-render-state="streaming" wherever it sits
+   * (nested included — the enclosing block stays `rendered`, D5); the
+   * hydrator's selector skips streaming, so no engine ever renders
+   * partial source (D2/D5). */
+  streaming?: boolean;
+  /** Internal: source offset pinning the streaming fence, set by
+   * pipelineToHtml from the repair scanner; never caller-supplied. */
+  openOffset?: number | null;
 }
 
 interface Stamped {
   data?: { hProperties?: Record<string, string | number | boolean> };
 }
 
-/** Last `code` node in document order — the one fence repair closes. */
-function lastCodeNode(tree: Root | Parent): Code | null {
+/** The `code` node that BEGINS at exactly `off` (the scanner's open-fence
+ * offset), or null when the parse placed no code node there — the case
+ * where an html/other container swallowed the open fence (639: the repair
+ * suffix inside a raw-HTML block). "Last code node" is deliberately NOT
+ * the selector: an earlier closed fence or a closer-phantom block would
+ * be picked instead and either freeze a finished fence in `streaming` or
+ * hydrate a partial one (639/645). */
+function codeNodeAtOffset(tree: Root | Parent, off: number): Code | null {
   let found: Code | null = null;
-  const offset = (n: { position?: { start?: { offset?: number } } }): number =>
-    n.position?.start?.offset ?? 0;
   const walk = (n: Parent): void => {
     for (const child of n.children) {
+      if (found !== null) return;
       if (child.type === "code") {
-        if (found === null || offset(child) >= offset(found)) found = child as Code;
+        if (child.position?.start?.offset === off) found = child as Code;
       } else if ("children" in child) {
         walk(child as Parent);
       }
@@ -113,7 +122,13 @@ function normalizedLang(lang: string | null | undefined): string {
 }
 
 const router: Plugin<[PipelineOptions?], Root> = (opts) => (tree) => {
-  let streaming: Code | null = opts?.repaired === true ? lastCodeNode(tree) : null;
+  // The streaming fence is pinned by SOURCE OFFSET (the scanner's
+  // open-fence position), not by "last code node": a swallowed or
+  // phantom-swallowed suffix must leave an earlier CLOSED fence
+  // hydrating, and a deeper-container open fence still streams even
+  // when repair couldn't close it (639/645).
+  let streaming: Code | null =
+    opts?.openOffset != null ? codeNodeAtOffset(tree, opts.openOffset) : null;
   if (streaming !== null && !isRegisteredLang(normalizedLang(streaming.lang))) streaming = null;
   streamingNode = streaming;
   for (const node of tree.children) {
@@ -210,14 +225,15 @@ function buildPipeline(opts: PipelineOptions) {
  * shared-pipeline failure: the caller's message-level guard degrades the
  * message (D2), so keep this function honest — throw loudly. */
 export function pipelineToHtml(text: string, opts: PipelineOptions = {}): string {
-  // D5 repair pre-pass: append the missing closing fence to the DISPLAY
-  // copy only; `repaired` then reflects whether a closer was truly added,
-  // so a pane whose last fence already closed hydrates instead of
-  // streaming forever.
-  const rep = opts.repaired === true ? repairOpenFence(text) : { text, opened: false };
+  // D5 repair pre-pass (streaming copies only): append the missing closing
+  // fence to the DISPLAY copy; independently, the scanner's open-fence
+  // offset pins the streaming stamp to the exact parsed node — repair
+  // success is display hygiene, detection is the safety property.
+  const streaming = opts.streaming === true;
+  const rep = streaming ? repairOpenFence(text) : { text, opened: false, openOffset: null as number | null };
   streamingNode = null; // one message at a time; cleared before AND after
   try {
-    const file = buildPipeline({ ...opts, repaired: rep.opened }).processSync({ value: rep.text });
+    const file = buildPipeline({ streaming, openOffset: rep.openOffset }).processSync({ value: rep.text });
     return sanitizeHtml(String(file));
   } finally {
     streamingNode = null;

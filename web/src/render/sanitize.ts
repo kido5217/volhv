@@ -15,11 +15,39 @@
 import DOMPurify from "dompurify";
 import type { Config } from "dompurify";
 
+// Vectors pruned under every profile: SMIL animators mutate attributes
+// AFTER sanitize, foreignObject smuggles HTML, embed/object are plugin
+// vectors. (Shared by both profiles since htmlProfile now admits the svg
+// namespace for KaTeX.)
+const SVG_VECTORS: string[] = [
+  "script",
+  "foreignObject",
+  "animate",
+  "animateTransform",
+  "animateMotion",
+  "set",
+  "embed",
+  "object",
+];
+
 // htmlProfile: DOMPurify's RAW default allows HTML, SVG and MathML (its own
 // readme) — the html USE_PROFILE is what excludes the foreign namespaces
 // from the Markdown/KaTeX surface; "defaults keep MathML off" is false.
+// svg:true joins html:true because KaTeX's `output:"html"` draws radical,
+// arrow and hat notation as inline `<svg><path d>` (probed 0.16.47): under
+// html-only those elements are stripped and the formula silently loses its
+// notation. This re-admits the svg NAMESPACE to the sanitizer, not to the
+// model: raw model HTML never reaches this profile (block html is dropped
+// wholesale by mdast-util-to-hast, memory — the real-input probe shows the
+// empty-<p> result), so the only svg producer on this path is KaTeX itself.
 const HTML_CONFIG: Config = {
-  USE_PROFILES: { html: true },
+  USE_PROFILES: { html: true, svg: true, svgFilters: true },
+  // Belt for the widened namespace: the same vectors the svgProfile forbids
+  // (SMIL mutates attributes post-sanitize; foreignObject smuggles HTML).
+  // <use> is deliberately NOT re-admitted here (KaTeX emits none; probe:
+  // svg descendants are `path` only): DOMPurify drops it natively under the
+  // svg profile and the sanitizer test pins that for this profile.
+  FORBID_TAGS: SVG_VECTORS,
 };
 
 // svgProfile: SVG-only surface; FORBID prunes vectors the profile still
@@ -36,16 +64,7 @@ const SVG_CONFIG: Config = {
   // data: href is render-dead by the emptiness predicate, and only internal
   // #fragment targets can remain (inert by spec).
   ADD_TAGS: ["use"],
-  FORBID_TAGS: [
-    "script",
-    "foreignObject",
-    "animate",
-    "animateTransform",
-    "animateMotion",
-    "set",
-    "embed",
-    "object",
-  ],
+  FORBID_TAGS: SVG_VECTORS,
 };
 
 // ---- the shared fetch-channel scrub --------------------------------------
@@ -93,12 +112,48 @@ const SRCSET_ATTRS = new Set(["srcset", "imagesrcset"]);
 // fragments/relative paths deliberately do NOT match (they survive);
 // `javascript:` matches so the belt rides alongside DOMPurify's own check.
 const FETCHABLE_SCHEME = /(?:^|[\s"'(=,])(?:https?|ftp|file|blob|view-source|javascript)\s*:/i;
-// Protocol-relative: "//host.tld" — requires a dot so JS comments (`a//b`)
-// and path noise don't trip inside values.
-const PROTOCOL_RELATIVE = /(?:^|[\s"'(=,])\/\/[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+/i;
+// Protocol-relative. A dot is NOT required: `//intranet` resolves to
+// another host just as well as `//example.com` (dotless hosts and short
+// intranet names are exactly where this leaks). The boundary class keeps
+// in-path doubles (`a//b`) from tripping: `//` must start the value or
+// follow whitespace/quote/paren/comma.
+const PROTOCOL_RELATIVE = /(?:^|[\s"'(=,])\/\/[a-z0-9]/i;
+
+// A URL parser removes ASCII tabs and newlines ANYWHERE in a URL and trims
+// C0 controls at the ends (WHATWG basic URL parse): "http\t://evil.invalid"
+// fetches evil.invalid. Detection must see what the parser resolves.
+function stripUrlWhitespace(value: string): string {
+  return value.replace(/[\t\n\r]/g, "").replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "");
+}
+
+// CSS ident escapes: `\68 ttp` IS `http` to any CSS parser. Detection
+// decodes them (leniently — an over-decode can only add detections, and
+// scrubbing removes whole url() tokens / statements, never re-inserts
+// decoded text) before matching.
+function decodeCssEscapes(value: string): string {
+  if (!value.includes("\\")) return value;
+  return value.replace(
+    /\\(?:([0-9a-fA-F]{1,6})[ \t\n\r]?|(.))/g,
+    (whole: string, hex: string | undefined, ch: string | undefined) => {
+      if (hex !== undefined) {
+        const cp = parseInt(hex, 16);
+        if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff) return "\uFFFD";
+        return String.fromCodePoint(cp);
+      }
+      return ch ?? whole;
+    },
+  );
+}
 
 function hasFetchableUrl(value: string): boolean {
-  return FETCHABLE_SCHEME.test(value) || PROTOCOL_RELATIVE.test(value);
+  const bare = stripUrlWhitespace(value);
+  const decoded = decodeCssEscapes(bare);
+  return (
+    FETCHABLE_SCHEME.test(bare) ||
+    PROTOCOL_RELATIVE.test(bare) ||
+    FETCHABLE_SCHEME.test(decoded) ||
+    PROTOCOL_RELATIVE.test(decoded)
+  );
 }
 
 const URL_TOKEN = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")]*))\s*\)/gi;
@@ -176,6 +231,8 @@ function scrubAttr(el: Element, name: string, value: string): void {
   if (!URL_ATTRS.has(lower)) return; // inert attribute bearing URL-ish text
   // The single exception: htmlProfile anchors keep their href — but never a
   // javascript: one (DOMPurify drops those natively; this is the belt).
+  // Anchor ACTIVATION is a user gesture, not render-path egress (accepted
+  // posture, module header); svgProfile <a> keeps nothing (flag).
   const isJavascript = /^\s*javascript\s*:/i.test(value);
   if (!isJavascript && allowHtmlAnchorHref && lower === "href" && el.tagName === "A") return;
   el.removeAttribute(name);

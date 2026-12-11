@@ -34,7 +34,7 @@ export function renderMessage(el: HTMLElement, text: string, opts: RenderMessage
   try {
     let html = opts.memo === true ? htmlMemo.get(text) : undefined;
     if (html === undefined) {
-      html = pipelineToHtml(text, { repaired: opts.repair === true });
+      html = pipelineToHtml(text, { streaming: opts.repair === true });
       if (opts.memo === true) htmlMemo.set(text, html);
     }
     el.removeAttribute("data-render-state"); // a stale degraded must not linger

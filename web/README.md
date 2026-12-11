@@ -75,13 +75,48 @@ leg, which uses the real engine (it rejects before measurement).
 **Manual offline-LAN verification (run before merging a rich-render
 change; isolated host, server + browser on one machine, NIC unplugged):**
 
-1. Submit prompts eliciting EVERY fence class: `mermaid`, `chart`
-   (vega-lite), `svg`, `dot` — each paints; none shows a `fallback`
-   state it shouldn't.
+The fixtures below render with NO working provider: prompts commit and
+echo through the same `renderMessage` path (main.ts), so pasting a
+complete fence into the prompt box exercises rendering with the NIC
+unplugged. Paste each into a prompt card and submit:
+
+1. EVERY fence class paints (paste the fenced block verbatim):
+
+   ````text
+   ```mermaid
+   graph TD; a-->b
+   ```
+   ````
+
+   ````text
+   ```chart
+   {"data":{"values":[{"x":1,"y":2},{"x":2,"y":3}]},"mark":"point","encoding":{"x":{"field":"x","type":"quantitative"},"y":{"field":"y","type":"quantitative"}}}
+   ```
+   ````
+
+   ````text
+   ```svg
+   <svg width="40" height="40"><rect width="40" height="40" fill="#0a5"/></svg>
+   ```
+   ````
+
+   ````text
+   ```dot
+   digraph G { a -> b }
+   ```
+   ````
+
+   None shows a `fallback` state it shouldn't.
 2. Submit a markdown `![x](http://example.invalid/x.png)` and an `svg`
    fence containing `<image href="http://example.invalid/x.png"/>` and a
-   `fill="url(http://example.invalid/#p)"` paint URL. Browser Network
-   tab: ZERO requests leave the origin (the sanitizer strips them;
+   `fill="url(http://example.invalid/#p)"` paint URL. ALSO a mermaid
+   fence whose first content line is
+   ` A@{ img: "http://example.invalid/p.png", label: "x", h: 60 }`
+   (flowchart asset images fetch inside the engine, before any output
+   gate exists — the network-denial guard must land it in `fallback`).
+   Browser Network tab with EVERY request type enabled (Fetch/XHR **and
+   Img** and Other — image loads are not fetches): ZERO requests leave
+   the origin (the sanitizer strips them; the render-path denial throws;
    nothing fetches).
 3. Watch the Network tab on a FRESH load of a fence-free page: zero
    requests for `mermaid-*.js` / `chart-*.js` / `svg-*.js` / `dot-*.js`
@@ -89,3 +124,5 @@ change; isolated host, server + browser on one machine, NIC unplugged):**
    covers the same claim at module level).
 4. A mermaid diagram with a `%%{init: {'htmlLabels': true}}%%` first
    line lands in `fallback` with "HTML-label directive rejected".
+5. Math notation renders: `$\sqrt{x}$` and `$\overrightarrow{AB}$` show
+   the radical/arrow (KaTeX inline SVG survives the html profile).

@@ -24,3 +24,36 @@ test("real engine: syntactically broken graph flows falls back, nothing inserted
   // both `id` and `d<id>` transients).
   expect(document.body.querySelector('[id*="volhv-mmd"]')).toBeNull();
 });
+
+// CodeRabbit 7669: a flowchart node's `@{ img: … }` runs `new Image().src`
+// INSIDE mermaid.render (pinned 12.4.1 imageSquare) — before any output
+// gate could run. The network-denial guard closes that channel during the
+// engine call; in jsdom it fires deterministically at construction, even
+// earlier than any fetch or decode would.
+
+import { withNetworkDenial } from "../src/render/netdeny";
+
+test("netdeny mechanism: Image/fetch/XHR all denied inside, restored after", async () => {
+  const RealImage = window.Image;
+  const RealXhr = window.XMLHttpRequest;
+  const RealFetch = globalThis.fetch;
+  await withNetworkDenial(async () => {
+    expect(() => new Image()).toThrow(/denied/);
+    expect(() => new XMLHttpRequest()).toThrow(/denied/);
+    await expect((globalThis.fetch as unknown as (u: string) => Promise<Response>)("http://evil.invalid/x")).rejects.toThrow(/denied/);
+  });
+  expect(window.Image).toBe(RealImage);
+  expect(window.XMLHttpRequest).toBe(RealXhr);
+  expect(globalThis.fetch).toBe(RealFetch);
+  // restored Image really constructs (no leaked patch)
+  expect(new Image()).toBeInstanceOf(RealImage);
+});
+
+test("real engine: image-node diagram lands in fallback via the denial guard", async () => {
+  const el = document.createElement("div");
+  await expect(
+    render('flowchart LR\n A@{ img: "https://evil.invalid/p.png", label: "x", h: 60 }', el),
+  ).rejects.toThrow(/denied/i);
+  expect(el.childElementCount).toBe(0);
+  expect(document.body.querySelector('[id*="volhv-mmd"]')).toBeNull();
+});

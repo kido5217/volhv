@@ -23,7 +23,10 @@
 // Acknowledged settled edge: a graphic whose only survivor is <title>/<desc>
 // text is content-full by the text clause and renders near-invisibly — the
 // spec's "no text" criterion agrees; not a fallback. Whitespace residue
-// from a formatted fence survives sanitize and does NOT count.
+// from a formatted fence survives sanitize and does NOT count. A tree that
+// exceeds the total-work budget (recursive `use` fan-out) THROWS
+// EmptinessBudgetError — insertGraphic turns that into the same visible
+// fallback as emptiness.
 
 const PAINT_GEOMETRY = new Set([
   "path",
@@ -55,15 +58,36 @@ interface Walk {
   readonly scope: Element;
   // ids of use targets currently being resolved up this chain
   readonly chain: ReadonlySet<string>;
+  // TOTAL-work budget, mutable and shared across the one isContentEmpty
+  // call. Chain-scoped cycle detection does NOT bound repeated
+  // resolution: n_k referencing n_(k-1) twice re-walks the whole (k-1)
+  // subgraph each time — an empty 16-deep doubling chain costs ~393k
+  // steps (probe) and would freeze the first render synchronously. The
+  // budget is the hard stop; exhaustion throws so insertGraphic lands the
+  // visible fallback (D2: no blank silence, no page freeze). Generous
+  // enough that ordinary reused-symbol graphics never approach it.
+  readonly budget: { left: number };
 }
 
-/** Is `root` (a sanitized graphic element) wholly content-empty? */
+/** Budget exhausted: `isContentEmpty` throws this instead of answering. */
+export class EmptinessBudgetError extends Error {
+  constructor() {
+    super("emptiness check exceeded its work budget");
+  }
+}
+
+const WORK_BUDGET = 20000;
+
+/** Is `root` (a sanitized graphic element) wholly content-empty?
+ * Throws EmptinessBudgetError when the tree demands more than the
+ * shared work budget (adversarially recursive `use` graphs). */
 export function isContentEmpty(root: Element): boolean {
   const scope = (typeof root.closest === "function" ? root.closest("svg") : null) ?? root;
-  return !paintable(root, { root, scope, chain: new Set() }, true);
+  return !paintable(root, { root, scope, chain: new Set(), budget: { left: WORK_BUDGET } }, true);
 }
 
 function paintable(el: Element, walk: Walk, isUseTarget: boolean): boolean {
+  if (--walk.budget.left <= 0) throw new EmptinessBudgetError();
   const tag = el.tagName;
   if (SILENT.has(tag)) return false;
   if (!isUseTarget && NON_RENDERING.has(tag)) return false;

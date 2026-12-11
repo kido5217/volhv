@@ -4,7 +4,7 @@
 // swap the placeholder's content. A wholly content-empty result throws
 // RenderFallback with the sanitizer reason — never a blank region.
 
-import { isContentEmpty } from "./emptiness";
+import { EmptinessBudgetError, isContentEmpty } from "./emptiness";
 import { sanitizeSvg } from "./sanitize";
 import { RenderFallback } from "./types";
 
@@ -14,7 +14,16 @@ export function insertGraphic(el: HTMLElement, rawSvg: string): void {
   const probe = document.createElement("div");
   probe.innerHTML = clean;
   const graphic = probe.firstElementChild;
-  if (graphic === null || isContentEmpty(graphic)) {
+  let empty: boolean;
+  try {
+    empty = graphic === null || isContentEmpty(graphic);
+  } catch (e) {
+    if (e instanceof EmptinessBudgetError) {
+      throw new RenderFallback("graphic too complex to evaluate — shown as source");
+    }
+    throw e;
+  }
+  if (empty) {
     throw new RenderFallback("graphic content removed by the sanitizer");
   }
   el.replaceChildren(probe);

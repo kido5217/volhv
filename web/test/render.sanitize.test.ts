@@ -353,3 +353,96 @@ describe("positive controls survive untouched", () => {
     expect(isContentEmpty(root)).toBe(false);
   });
 });
+
+describe("CodeRabbit round fixes: URL normalization, escapes, KaTeX notation", () => {
+  test("protocol-relative URL with a DOTLESS host is stripped (7716)", () => {
+    expect(sanitizeHtml('<img src="//intranet/p.png">')).not.toContain("intranet");
+    expect(sanitizeHtml('<embed src="//intranet/x">')).not.toContain("intranet");
+    // htmlProfile anchor exception stays as designed: activation is a user
+    // gesture, kept for dotted AND dotless hosts (spec posture).
+    expect(sanitizeHtml('<a href="//intranet/p">x</a>')).toContain('href="//intranet/p"');
+    // positive controls: same-origin relative paths keep working
+    expect(sanitizeHtml('<img src="/local/x.png" alt="l">')).toContain('src="/local/x.png"');
+  });
+
+  test("ASCII tabs inside a URL cannot smuggle it past the check (7729)", () => {
+    // URL parsers remove tabs/newlines ANYWHERE before resolving: the
+    // detector must see what the parser resolves.
+    const smuggled = sanitizeSvg('<svg><image href="https://ea\x09vil.invalid/p" width="9" height="9"/></svg>');
+    expect(smuggled).not.toMatch(/vil\.invalid/);
+    expect(smuggled).not.toMatch(/https?:/);
+    // a fragment paint reference still survives (positive control)
+    expect(sanitizeSvg('<svg><rect width="9" height="9" fill="url(#p)"/></svg>')).toContain('fill="url(#p)"');
+  });
+
+  test("CSS ident escapes cannot smuggle a url() scheme (7722)", () => {
+    // \\68 ttp:// is http:// to any CSS parser (and jsdom's style sheet
+    // proves the parse decodes it); the scrub is literal-side, so
+    // detection decodes first.
+    const esc = sanitizeSvg('<svg><rect width="9" height="9" style="background-image:url(\\68 ttp://evil.example/x)"/></svg>');
+    expect(esc).not.toMatch(/evil\.example/);
+    // case 2: escaped colon
+    const esc2 = sanitizeSvg('<svg><rect width="9" height="9" style="background-image:url(http\\3a //evil.example/y)"/></svg>');
+    expect(esc2).not.toMatch(/evil\.example/);
+    // positive control: escaped FRAGMENT reference survives
+    const frag = sanitizeSvg('<svg><rect width="9" height="9" fill="url(#\x32 3)"/></svg>');
+    expect(frag).toMatch(/url\(#/);
+  });
+
+  test("KaTeX radical/arrow notation survives the html profile (7705)", () => {
+    // The pipeline-sanitized shape of \\sqrt{x}: an inline <svg><path d>.
+    // Under the old html-only profile these were stripped SILENTLY.
+    const katexMarkup =
+      '<span class="katex"><span class="mord sqrt"><svg class="svg-align" viewBox="0 0 3 1" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg" width="0.833em" height="1em"><path class="hide-tail" d="M95 63l-4 4c-30 27-51 57-64 90l-4-2C36 124 66 92 95 63z"></path></svg>x</span></span>';
+    const clean = sanitizeHtml(katexMarkup);
+    expect(clean).toContain("<svg");
+    expect(clean).toContain("<path");
+    expect(clean).toContain('d="M95 63');
+  });
+
+  test("the widened html profile still strips every svg egress vector", () => {
+    // raw <svg> in MODEL text is inert anyway (block html is dropped by
+    // the bridge); at the profile level the forbidden vectors die:
+    for (const v of ["foreignObject", "animate", "set", "embed", "object", "script"]) {
+      expect(sanitizeHtml(`<svg><${v}></${v}><rect width="9" height="9"/></svg>`), v).not.toContain(v);
+    }
+    // <use> is NOT re-admitted under the html profile (KaTeX emits none):
+    expect(sanitizeHtml('<svg><use href="#i"/><rect width="9" height="9"/></svg>')).not.toContain("use");
+    // and the svgProfile's own <use> survival is untouched (regression)
+    expect(sanitizeSvg('<svg><use href="#i"/></svg>')).toContain("<use");
+  });
+});
+
+describe("emptiness work budget (CodeRabbit 7630)", () => {
+  test("recursive use fan-out throws the budget error, not a freeze", () => {
+    // n_k references n_(k-1) TWICE: chain-scoped cycle detection cannot
+    // bound the re-walk (2^20 steps measured pre-fix at depth 20).
+    const parts: string[] = [];
+    for (let i = 0; i < 20; i++)
+      parts.push(`<g id="n${i}">${i === 0 ? "" : `<use href="#n${i - 1}"/><use href="#n${i - 1}"/>`}</g>`);
+    const host = document.createElement("div");
+    host.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg">${parts.join("")}<use href="#n19"/></svg>`;
+    expect(() => isContentEmpty(host.firstElementChild!)).toThrow(/budget/);
+  });
+
+  test("insertGraphic turns budget exhaustion into the visible fallback", async () => {
+    const { insertGraphic } = await import("../src/render/graphic");
+    const parts: string[] = [];
+    for (let i = 0; i < 20; i++)
+      parts.push(`<g id="n${i}">${i === 0 ? "" : `<use href="#n${i - 1}"/><use href="#n${i - 1}"/>`}</g>`);
+    const el = document.createElement("div");
+    expect(() =>
+      insertGraphic(el, `<svg xmlns="http://www.w3.org/2000/svg">${parts.join("")}<use href="#n19"/></svg>`),
+    ).toThrow(/too complex/);
+    expect(el.childElementCount).toBe(0); // nothing blank inserted
+  });
+
+  test("ordinary repeated use of a paintable symbol stays well under budget", () => {
+    const src =
+      '<svg xmlns="http://www.w3.org/2000/svg"><defs><symbol id="s"><circle cx="2" cy="2" r="2"/></symbol></defs>' +
+      Array.from({ length: 200 }, () => '<use href="#s" x="0"/>').join("") +
+      "</svg>";
+    const root = parse(src);
+    expect(isContentEmpty(root)).toBe(false);
+  });
+});

@@ -54,20 +54,37 @@ export async function render(source: string, el: HTMLElement): Promise<void> {
 
   // Per-render witness of any URL the spec asked the loader to fetch.
   // vega's async call surface — sanitize → load, plus the http/file
-  // channels — is fully implemented: every channel refuses AND records
-  // (sanitize passes through so `load` is where the data path is
-  // funnelled). The `*Async` variants are absent from the vega loader
-  // surface (the typed `Loader` is exactly load/sanitize/http/file) —
-  // nothing on the pinned surface calls them, and calling a missing
-  // method throws (fail-closed), opening no fetch channel.
+  // channels — is fully implemented: every channel refuses AND records.
+  // `sanitize` is NOT a pass-through: SVG image rendering runs every
+  // image URL through `loader.sanitize` and assigns the returned href to
+  // an Image src (pinned vega-loader/src/loader.js — "Sanitize and load a
+  // URL"; ImageLoader in the SVG renderer), so an `image` mark bypasses
+  // `load`/`http`/`file` entirely and sanitize is the ONLY gate in front
+  // of the request. It must reject, not filter (vega consumes the promise
+  // value directly; returning null throws inside vega).
+  // The `*Async` variants are absent from the vega loader surface (the
+  // typed `Loader` is exactly load/sanitize/http/file) — nothing on the
+  // pinned surface calls them, and calling a missing method throws
+  // (fail-closed), opening no fetch channel.
   let egress: string | undefined;
   const refuse = (href: string): never => {
     egress ??= String(href);
     throw new Error(`data URLs are not allowed: ${href}`);
   };
+  // Same-origin relatives, #fragments and data: pass; absolute and
+  // protocol-relative URLs are what an image mark would fetch.
+  const isLocalRef = (href: string): boolean =>
+    href === "" ||
+    href.startsWith("#") ||
+    /^data:/i.test(href) ||
+    !/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(href);
   const noEgress: vega.Loader = {
     load: async (href: string) => refuse(href),
-    sanitize: async (uri: string) => ({ href: uri }),
+    sanitize: async (uri: string) => {
+      const href = String(uri);
+      if (!isLocalRef(href)) refuse(href);
+      return { href };
+    },
     http: () => refuse("(http channel)"),
     file: () => refuse("(file channel)"),
   };
@@ -85,10 +102,14 @@ export async function render(source: string, el: HTMLElement): Promise<void> {
 
   try {
     await view.runAsync();
+    // SVG export can itself initiate image loading, and vega catches
+    // loader rejections internally — so the witness is re-checked AFTER
+    // toSVG, before a single node is inserted.
+    const svg = await view.toSVG();
     if (egress !== undefined) {
       throw new RenderFallback(`chart: data URLs are not allowed: ${egress}`);
     }
-    insertGraphic(el, await view.toSVG());
+    insertGraphic(el, svg);
   } catch (e) {
     if (e instanceof RenderFallback) throw e;
     throw new RenderFallback(`chart: ${firstLine(e)}`);

@@ -50,21 +50,67 @@ for (const f of textFiles) {
 }
 
 // 2. Generic fetchable-URL detector (task 4.5): every absolute
-//    http(s):// URL, and every protocol-relative //host/ path seen at a
-//    string/call boundary (quote, backtick — a template literal is
-//    fetchable too — paren, `=`, or whitespace — the shapes
-//    a URL argument actually starts with; a bare `//x.y/` in minified JS
-//    is usually a division followed by a comment, which no loader can
-//    ever fetch). Each accepted string is pinned exactly, with its
-//    reason; anything unlisted fails the build.
+//    http(s):// URL, and every protocol-relative //host path — including
+//    dotless hosts (`//localhost/x` resolves on every LAN), optional
+//    :ports, and host-only URLs with no path. The boundary rule: `//`
+//    must not be preceded by a word/URL char, so a bare `//x.y/` in
+//    minified JS (division then comment: `a//comment`) can't trip, while
+//    any string/call boundary (quote, backtick — a template literal is
+//    fetchable too — paren, colon, comma, whitespace) does. Each accepted
+//    string is pinned exactly, with its reason; anything unlisted fails
+//    the build.
 const ABS_URL = /https?:\/\/[^\s"'`)<>\\]{4,120}/g;
-const REL_URL = /["'`(\s=]\/\/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\/[^\s"'`)<>\\]{0,80}/g;
+// Host chars exclude quotes/parens/brackets/whitespace/backslash (URL
+// terminators in code); the dot is NOT required — `//intranet` is exactly
+// as fetchable as `//intranet.com`: on the LAN deployment `//intranet`
+// resolves through OS/DNS search domains and leaves the machine. A
+// preceding COLON is not a boundary: `https://…` is the ABS_URL
+// detector's job (its allowlist holds the exact strings; re-matching a
+// mid-string tail would invent `//host/…` rows for already-adjudicated
+// absolute URLs). Ports and the (optional) path are in scope:
+// `//example.com:8443/x` and host-only `//localhost` are as fetchable as
+// anything path-carrying.
+//
+// The minified-JS noise of dotless hosts — comment bodies, regex
+// literals (`/\/\//g`) — is handled STRUCTURALLY, not by narrowing hosts
+// fail-open: stripJsComments consumes whole tokens (strings and regex
+// literals included) so a `//` INSIDE a string can never masquerade as a
+// comment opener and a real URL string survives detection; regex-literal
+// bodies are slash-blanked (matchers never fetch). What still survives
+// and is NOT a host — POV-Ray object names (`//mist` in viz-js's style
+// strings), CSS comment remnants in theme templates (`//stroke:`) — is
+// excluded by HOST REALITY: a dotless protocol-relative URL is only
+// ever fetchable if the "host" is a valid DNS name; anything else
+// (punctuation, underscores, colons, invalid label chars) resolves
+// nowhere and fetches nothing, while every real-world name form
+// (`//intranet`, `//localhost:8443/x`, …) stays fully detected. The
+// shapes are pinned in the self-test at the bottom.
+const REL_CHAR = "[^\\s\"'`()<>\\[\\]{}\\\\$\\u3000\\uff08\\uff09/]";
+const REL_PATH = "[^\\s\"'`()<>\\[\\]{}\\\\$\\u3000\\uff08\\uff09]*";
+const REL_URL = new RegExp(
+  `(?:^|[^A-Za-z0-9+.:-])\\/\\/${REL_CHAR}+(?::\\d{1,5})?(?:\\/${REL_PATH})?`,
+  "gi",
+);
+const ABS_URL_TAIL = /https?:\/{2,}/gi;
+// DNS-safe forms: any dotted host, or a dotless name that is a valid
+// single DNS label (RFC1123 letters/digits/hyphen).
+const FETCHABLE_HOST = /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*\.?$/;
 
 const ALLOWED = new Map(
   Object.entries({
     // XML/Namespace constants: identifiers that merely use URL syntax;
     // nothing in the pipeline resolves them over the network.
     "http:///org/eclipse/emf/ecore/util/ExtendedMetaData": "XML namespace constant",
+    // Vendor style-string remnants: POV-Ray scene object names in the
+    // viz-js bundle and a commented-out CSS line in mermaid's theme
+    // template. All three live in strings the pipeline never renders or
+    // fetches (scene text / style text); `//mist`/`//gnd`/`//stroke:`
+    // are host-SHAPED (a bare label resolves via LAN search domains),
+    // so they are allowlisted-by-adjudication, not exempted by shape —
+    // the same posture as the vendor comment links above.
+    "//mist": "viz-js POV-Ray scene object name (style string, never fetched)",
+    "//gnd": "viz-js POV-Ray scene object name (style string, never fetched)",
+    "//stroke:": "mermaid theme template CSS comment text (style string, never fetched)",
     "http://www.eclipse.org/elk/ElkGraph": "XML namespace constant",
     "http://www.eclipse.org/emf/2002/Ecore": "XML namespace constant",
     "http://www.eclipse.org/emf/2003/XMLType": "XML namespace constant",
@@ -124,12 +170,120 @@ const ALLOWED = new Map(
   }),
 );
 
-function scanText(file, source) {
-  const found = [
-    ...source.matchAll(ABS_URL),
-    ...source.matchAll(REL_URL),
-  ].map((m) => m[0].replace(/^["'`(\s=]/, ""));
-  for (const url of found) {
+// Token-aware comment stripper: removes // and /* */ comment BODIES while
+// preserving string literals and regex-literal text, so a `//` inside a
+// string ("1 // 2") can never masquerade as a comment opener and a real
+// URL string survives detection. Regex literals are kept verbatim (their
+// text can contain `//` that no code ever fetches; the inert-host rule
+// below plus the self-test pin the residual shapes).
+const REGEX_OK_AFTER = new Set(["", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^", "/"]);
+function stripJsComments(src) {
+  let out = "";
+  let i = 0;
+  let prev = ""; // last significant char outside strings/comments
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    if (c === "/" && src[i + 1] === "/") {
+      while (i < n && src[i] !== "\n") i += 1;
+      continue; // drop the comment, keep the newline
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      i = end === -1 ? n : end + 2;
+      out += " ";
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") {
+      out += c;
+      i += 1;
+      while (i < n) {
+        if (src[i] === "\\") {
+          out += src.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        if (src[i] === c) {
+          out += c;
+          i += 1;
+          break;
+        }
+        if (c !== "`" && src[i] === "\n") {
+          out += "\n";
+          i += 1;
+          break; // unterminated-string safety: don't eat the file
+        }
+        out += src[i];
+        i += 1;
+      }
+      prev = c;
+      continue;
+    }
+    if (c === "/" && REGEX_OK_AFTER.has(prev)) {
+      // regex literal? scan for a closing unescaped /
+      let j = i + 1;
+      let cls = false;
+      let ok = false;
+      while (j < n) {
+        const d = src[j];
+        if (d === "\\") {
+          j += 2;
+          continue;
+        }
+        if (d === "\n") break;
+        if (d === "[") cls = true;
+        else if (d === "]") cls = false;
+        else if (d === "/" && !cls) {
+          ok = true;
+          break;
+        }
+        j += 1;
+      }
+      if (ok) {
+        // Regex-literal BODIES are matchers, never fetch targets: blank
+        // their slashes (`/\/\//g` -> `/____/g`) so escaped-slash noise
+        // can't form `//`. String literals keep their text — string URLs
+        // ARE fetchable and stay detected.
+        const body = src.slice(i, j + 1);
+        out += "/" + body.slice(1, -1).replace(/(?<!\\)\//g, "_").replace(/\\\//g, "\\") + "/";
+        j += 1;
+        while (j < n && /[a-z]/i.test(src[j])) out += src[j++];
+        i = j;
+        prev = "/";
+        continue;
+      }
+    }
+    out += c;
+    if (!/\s/.test(c)) prev = c;
+    i += 1;
+  }
+  return out;
+}
+
+function relHost(url) {
+  const rest = url.slice(2);
+  const cut = rest.search(/[/?:]/);
+  return cut === -1 ? rest : rest.slice(0, cut);
+}
+
+function scanText(file, raw) {
+  const source = stripJsComments(raw);
+  const found = [...source.matchAll(ABS_URL)].map((m) => m[0]);
+  // Blank ABSOLUTE forms before the REL pass (the ABS detector has
+  // already adjudicated them; malformed empty-authority `http:///x` is
+  // un-fetchable but its `//x` tail must not invent a protocol-relative
+  // row for text the ABS pass saw whole).
+  const relSource = source
+    .replace(ABS_URL, " ABS ")
+    .replace(/https?:\/{2,}/gi, " ABS ");
+  const rels = [...relSource.matchAll(REL_URL)].map((m) =>
+    m[0].replace(/^[^A-Za-z0-9+.-]|^:/, ""),
+  );
+  for (const url of [...found, ...rels]) {
+    // A protocol-relative URL is fetchable only if its host is a real
+    // DNS name; punctuation-shaped dotless strings (`//$`, object names
+    // like `//mist`) resolve nowhere. See the detector header comment.
+    if (!url.includes(":") && !FETCHABLE_HOST.test(relHost(url))) continue;
     if (ALLOWED.has(url)) continue;
     console.error(
       `scan-dist: ${file}: fetchable URL not on the allowlist: ${url.slice(0, 100)}`,
@@ -140,6 +294,69 @@ function scanText(file, source) {
 
 for (const f of textFiles) {
   scanText(f, readFileSync(f, "utf8"));
+}
+
+// ---- detector self-test (fail closed, CodeRabbit 623) ---------------------
+// The shapes the dotless/port/host-only widening exists to catch, pinned
+// against BOTH regressions: silent misses (fail open) and the comment/
+// string noise the naive matcher used to drown in. A miss here fails the
+// build even if the shipped dist happens to be clean.
+{
+  const scan = (s) => {
+    const stripped = stripJsComments(s)
+      .replace(ABS_URL, " ABS ")
+      .replace(ABS_URL_TAIL, " ABS ");
+    return [...stripped.matchAll(REL_URL)]
+      .map((m) => m[0].replace(/^[^A-Za-z0-9+.-]|^:/, ""))
+      .filter((u) => u.includes(":") || FETCHABLE_HOST.test(relHost(u)));
+  };
+  const mustHit = [
+    ['x="//example.com:8443/x"', "//example.com:8443/x"],
+    ['fetch("//localhost/x")', "//localhost/x"],
+    ['s="//intranet"', "//intranet"],
+    ["`//evil.io/p`", "//evil.io/p"],
+    ['x="//EXAMPLE.COM/x"', "//EXAMPLE.COM/x"],
+    ["v=`//evil.host${p}`", "//evil.host"], // template-literal URL still trips
+    ['s="//evil:8443"', "//evil:8443"], // port form, dotless
+  ];
+  for (const [src, want] of mustHit) {
+    if (!scan(src).includes(want)) {
+      console.error(`scan-dist self-test: MISSED ${want} in ${src}`);
+      failed = true;
+    }
+  }
+  if (scan("a//b").length !== 0) {
+    console.error("scan-dist self-test: false positive on `a//b`");
+    failed = true;
+  }
+  if (scan('"x=http:///org/eclipse/MetaData"').length !== 0) {
+    console.error("scan-dist self-test: empty-authority ABS must not invent a REL row");
+    failed = true;
+  }
+  if (scan("COMMENT(`///`,`$`)").length !== 0) {
+    console.error("scan-dist self-test: `///` must not match");
+    failed = true;
+  }
+  if (scan('/* //comment.invalid/x */ "ok"').length !== 0) {
+    console.error("scan-dist self-test: comment body must not trip");
+    failed = true;
+  }
+  if (scan('t = "x=1 // stroke:"; s = "//$"').length !== 0) {
+    console.error("scan-dist self-test: string-internal comment-like text must not trip");
+    failed = true;
+  }
+  if (!scan('q = "1 // 2"; fetch("//caught.invalid")').includes("//caught.invalid")) {
+    console.error("scan-dist self-test: a string containing // must not blind the scan");
+    failed = true;
+  }
+  if (!scan('s = "$"; t = fetch("//evil")').includes("//evil")) {
+    console.error("scan-dist self-test: an inert host must not blind the scan");
+    failed = true;
+  }
+  if (scan('x = /\\/\\//g; y = "http://ok.example/p" // tail').length !== 0) {
+    console.error("scan-dist self-test: regex literals and allowed URLs must not trip");
+    failed = true;
+  }
 }
 
 for (const f of wasmFiles) {

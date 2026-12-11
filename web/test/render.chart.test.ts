@@ -112,3 +112,28 @@ describe("chart renderer", () => {
     expect(el2.querySelectorAll("svg").length).toBe(1);
   });
 });
+
+describe("image-mark egress (CodeRabbit 7659)", () => {
+  test("image mark with an external URL: sanitize rejects, fallback, nothing inserted", async () => {
+    const spec = JSON.stringify({
+      data: { values: [{}] },
+      mark: "image",
+      encoding: { url: { value: "https://evil.invalid/p.png" } },
+    });
+    const el = document.createElement("div");
+    await expect(render(spec, el)).rejects.toThrow(/^chart: /);
+    // the witness names the URL...
+    await expect(render(spec, el)).rejects.toThrow(/evil\.invalid/);
+    // ...and NOTHING was inserted (the toSVG-side witness check ran first),
+    // and no <image> with the hostile URL exists anywhere.
+    expect(el.querySelector("image")).toBeNull();
+    expect(el.innerHTML).not.toMatch(/evil\.invalid/);
+    expect(fetchCalls).toHaveLength(0);
+  });
+
+  test("inline-data charts are unaffected by the sanitize gate (regression)", async () => {
+    const el = document.createElement("div");
+    await render(VALID, el);
+    expect(el.querySelector("svg")).not.toBeNull();
+  });
+});

@@ -13,6 +13,7 @@
 // reaches it, so this is belt over suspenders, but the *fallback* is
 // what the spec's scenario demands — not a silent label-less render.)
 import mermaid from "mermaid";
+import { withNetworkDenial } from "../netdeny";
 import { insertGraphic } from "../graphic";
 import { RenderFallback } from "../types";
 
@@ -36,14 +37,31 @@ function engineReason(e: unknown): string {
   return line.length > 160 ? `${line.slice(0, 157)}…` : line;
 }
 
-export async function render(source: string, el: HTMLElement): Promise<void> {
+// Serialized: withNetworkDenial patches window globals for the duration of
+// the engine call, so two renders must never overlap (mermaid rendering is
+// CPU-bound anyway; the pane batches concurrent fences to one rAF).
+let renderChain: Promise<void> = Promise.resolve();
+
+export function render(source: string, el: HTMLElement): Promise<void> {
+  const attempt = renderChain.then(() => renderLocked(source, el));
+  // Keep the chain alive regardless of this attempt's outcome.
+  renderChain = attempt.catch(() => undefined);
+  return attempt;
+}
+
+async function renderLocked(source: string, el: HTMLElement): Promise<void> {
   ensureInitialized();
   // mermaid ids must be DOM-safe and unique per call (render transiently
   // mounts a container under the given id).
   const id = `volhv-mmd-${(++seq).toString(36)}-${Date.now().toString(36)}`;
   let svg: string;
   try {
-    ({ svg } = await mermaid.render(id, source));
+    // Network channels are shut for the whole engine call: a flowchart
+    // node's `@{ img: … }` runs `new Image().src` inside mermaid.render
+    // itself (pinned 12.4.1 imageSquare), so output-side gates would run
+    // strictly AFTER any egress. A denied reference rejects the render and
+    // lands the visible fallback.
+    ({ svg } = await withNetworkDenial(() => mermaid.render(id, source)));
   } catch (e) {
     // mermaid may leave its error-diagram container behind on rejection.
     for (const stale of [id, `d${id}`]) {

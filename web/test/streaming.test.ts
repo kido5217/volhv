@@ -93,10 +93,38 @@ describe("repair pre-pass (unit)", () => {
     expect(r.text.endsWith("\n> ```")).toBe(true);
   });
 
-  test("list-item open fence: the closer carries the marker prefix", () => {
+  test("list-item open fence: the closer uses continuation indent, not the marker", () => {
+    // CodeRabbit 695: a line repeating `- ` OPENS A NEW LIST ITEM
+    // (pinned-parser probe: the marker closer produced item two holding an
+    // empty code block, leaving the fence open for hydration). Spaces
+    // continue the item, so the closer must be marker-blanked.
     const r = repairOpenFence("- ```mermaid\n- graph TD;");
     expect(r.opened).toBe(true);
-    expect(r.text.endsWith("\n- ```")).toBe(true);
+    expect(r.text.endsWith("\n  ```")).toBe(true);
+  });
+
+  test("container-like lines inside an open fence are literal content (688)", () => {
+    // "> ```" mid-fence is fence text, not a closer (pinned parser keeps it
+    // inside the code value) — so the fence is OPEN and stays streaming.
+    const r = repairOpenFence("```mermaid\ngraph TD;\n> ```");
+    expect(r.opened).toBe(true);
+    expect(r.openOffset).toBe(0);
+  });
+
+  test("a tilde fence's info string may contain backticks; the scanner knows (680)", () => {
+    // Only the fence's own character is banned from its info. A tilde-in-
+    // tilde-info line is content (CommonMark) — remark-parse agrees.
+    const tilde = repairOpenFence("~~~mermaid foo\ngraph TD;\n~more~ tail");
+    expect(tilde.opened).toBe(true);
+    expect(tilde.openOffset).toBe(0);
+    expect(repairOpenFence("~~~mermaid foo~bar\nx").openOffset).toBeNull(); // tilde in tilde-info: content
+  });
+
+  test("openOffset points at the open fence, even with earlier closed fences (639)", () => {
+    const first = "```mermaid\ngraph TD; a-->b\n```\n\n<div>\n";
+    const r = repairOpenFence(first + "```mermaid\ngraph LR;");
+    expect(r.opened).toBe(true);
+    expect(r.openOffset).toBe(first.length); // the SECOND opener (the first closed)
   });
 
   test("tilde fences pair with tildes; longer closers satisfy", () => {
@@ -166,6 +194,45 @@ describe("streaming pane (renderMessage + repair)", () => {
     expect(ph(el).dataset.renderState).toBe("hydrating");
     await settle(el);
     expect(renderCalls).toBe(1);
+  });
+
+  test("closed fence before an html-swallowed open suffix: closed hydrates, earlier-fence freeze impossible (639)", async () => {
+    // The repair suffix lands inside a raw-HTML block; the parse has NO
+    // code node at the scanner's offset. The EARLIER CLOSED fence must
+    // hydrate normally — not freeze in `streaming` (the old "last code
+    // node" selector picked it and skipped it until commit).
+    const el = document.createElement("div");
+    renderMessage(el, "```mermaid\ngraph TD; a-->b\n```\n\n<div>\n```mermaid\ngraph LR;", { repair: true });
+    const first = el.querySelectorAll<HTMLElement>("[data-render-class='mermaid']")[0];
+    expect(first.dataset.renderState).toBe("hydrating");
+    await vi.waitFor(() => expect(renderCalls).toBeGreaterThan(0)); // engine RAN on the closed fence
+    expect(first.dataset.renderState).toBe("rendered");
+  });
+
+  test("list-indented open fence: streaming wins even when the closer parses as a phantom block (645)", () => {
+    // remark parses the appended closer as a sibling empty code block;
+    // offset selection pins `streaming` to the REAL open fence, so the
+    // partial mermaid source is visible as code and NO engine runs.
+    const el = document.createElement("div");
+    renderMessage(el, "- item\n\n  ```mermaid\n  graph TD;", { repair: true });
+    const routed = el.querySelector<HTMLElement>("[data-render-class='mermaid']")!;
+    expect(routed.dataset.renderState).toBe("streaming");
+    expect(routed.textContent).toContain("graph TD;");
+    expect(renderCalls).toBe(0);
+  });
+
+  test("four-space fence is a CLOSED indented fence — hydrates complete content (645 claim)", async () => {
+    // Pinned-parser truth (probe): "- item\n\n    ```mermaid\n    graph TD;"
+    // parses as a COMPLETE mermaid code block (fence at 2 spaces of the
+    // list item's content indent); the reviewer's "unterminated fence
+    // hydrates" scenario does not exist for this shape. It is the same
+    // closed-fence shape a committed message can contain — hydration is
+    // correct here. The 645 safety property (an OPEN routed fence never
+    // hydrates despite repair artifacts) is pinned by the 2-space test.
+    const el = document.createElement("div");
+    renderMessage(el, "- item\n\n    ```mermaid\n    graph TD;", { repair: true });
+    const routed = el.querySelector<HTMLElement>("[data-render-class='mermaid']")!;
+    await vi.waitFor(() => expect(routed.dataset.renderState).toBe("rendered"));
   });
 
   test("a repaired pane never leaves fenced text as a raw paragraph", () => {
