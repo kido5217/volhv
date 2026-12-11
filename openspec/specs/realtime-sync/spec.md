@@ -32,16 +32,20 @@ After a successful handshake, the server SHALL send document data sufficient to 
 - **WHEN** a peer declares a version vector missing only the most recent changes
 - **THEN** the server sends updates covering the missing range (and no less), and the peer's state matches the server's
 
-### Requirement: Replicas receive live updates and send none
-After catch-up, the server SHALL push every subsequent locally-produced document update to every connected, version-matched peer. The endpoint SHALL NOT accept document updates from peers: a frame carrying one SHALL be treated as a protocol violation and close that connection.
+### Requirement: Replicas receive live updates and send gated opinions
+After catch-up, the server SHALL push every subsequent locally-produced document update to every connected, version-matched peer. Peers SHALL NOT be granted free document write access: an update frame from a peer is accepted only through the opinion write-back lane's container gate, and any update the gate rejects as touching a non-opinion container SHALL be treated as a protocol violation closing that connection.
 
 #### Scenario: Live update reaches all peers
 - **WHEN** the server commits a document update while two peers are connected
 - **THEN** both peers receive the update and their document states match the server's
 
 #### Scenario: Peer-sent update frame rejected
-- **WHEN** a connected peer sends a frame carrying a document update
+- **WHEN** a connected peer sends a frame carrying a document update that touches block order, block parents, or any container outside the opinion allow-list
 - **THEN** the server applies nothing and closes that peer's connection
+
+#### Scenario: Gate-accepted opinion update reaches peers
+- **WHEN** a connected peer sends a frame carrying a document update confined to opinion containers and schema-valid
+- **THEN** the server persists and relays it to every connected peer and no connection is closed
 
 ### Requirement: Turn failures during a peer's gap are replayed at join
 The server SHALL record each turn-failure notification (design D6 code `3`) in memory as it broadcasts it, keeping at least the 32 most recent distinct prompt ids, and SHALL replay every recorded failure as a code `3` frame to each peer that completes the handshake, immediately after that peer's catch-up update frame. The replay window is bounded and in-memory: a server restart clears it, and no failure notification is promised beyond the window.
