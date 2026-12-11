@@ -22,6 +22,13 @@ import { reasonOf } from "./types";
 
 export const graphicCache = new BoundedMap<string>(64);
 
+// Negative marker stored for FAILED engine attempts (deterministic given
+// lang+source). Without it a committed broken fence re-ran its engine and
+// strobed its note on every ~100 ms rebuild — D5 names this exact harm,
+// and the spec forbids an unchanged block re-running its renderer.
+// Chunk-LOAD failures are deliberately not cached (transient network).
+const NEGATIVE = "\u0000fb\u0000";
+
 /** Sweep `root` for hydrating placeholders and fill them. Fire-and-forget
  * at the call site: each placeholder resolves independently, and one
  * throwing renderer cannot blank anything (the source <pre> is already
@@ -38,12 +45,34 @@ async function hydrateOne(node: HTMLElement): Promise<void> {
   const cached = graphicCache.get(key);
   if (cached !== undefined) {
     // Sync fast path (runs before any await): an unchanged diagram
-    // re-inserted by a rebuild never flashes its source <pre>.
+    // re-inserted by a rebuild never flashes its source <pre> — and a
+    // known-broken fence lands straight in `fallback` without touching
+    // an engine.
+    if (cached.startsWith(NEGATIVE)) {
+      node.dataset.renderState = "fallback";
+      const note = document.createElement("p");
+      note.className = "render-note";
+      note.textContent = cached.slice(NEGATIVE.length);
+      node.append(note);
+      return;
+    }
     fillFromCache(node, cached);
     return;
   }
+  let mod: Pick<import("./types").RendererModule, "render">;
   try {
-    const mod = await loadRenderer(lang);
+    mod = await loadRenderer(lang);
+  } catch (e) {
+    // Chunk load failed (offline, 404): transient — never negatively
+    // cached, the next render tries the import again.
+    node.dataset.renderState = "fallback";
+    const note = document.createElement("p");
+    note.className = "render-note";
+    note.textContent = reasonOf(e);
+    node.append(note);
+    return;
+  }
+  try {
     await mod.render(source, node);
     // No isConnected gate: cards hydrate while detached during build and
     // are appended right after (main.ts), so a connection check here
@@ -53,6 +82,8 @@ async function hydrateOne(node: HTMLElement): Promise<void> {
     graphicCache.set(key, node.innerHTML);
     node.dataset.renderState = "rendered";
   } catch (e) {
+    // Deterministic failure for this lang+source: remember it.
+    graphicCache.set(key, NEGATIVE + reasonOf(e));
     node.dataset.renderState = "fallback";
     const note = document.createElement("p");
     note.className = "render-note";

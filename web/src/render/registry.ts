@@ -13,9 +13,12 @@ export type RenderedLang = (typeof RENDERED_LANGS)[number];
 // be there for Vite to split them into per-renderer chunks).
 const loaders = new Map<string, RendererLoader>();
 
-// One loaded module per lang: a loader call happens at most once per lang
-// per page load, so `rendererImportCount` counts real chunk fetches.
+// One loaded module per lang, plus an in-flight memo: concurrent first
+// loads of the same lang (two mermaid fences in one message) share ONE
+// loader call, so `rendererImportCount` counts real chunk fetches, not
+// placeholder counts.
 const loaded = new Map<string, RendererLoader | Pick<import("./types").RendererModule, "render">>();
+const loading = new Map<string, Promise<Pick<import("./types").RendererModule, "render">>>();
 
 let importCount = 0;
 
@@ -28,6 +31,7 @@ export function registerRenderer(lang: string, loader: RendererLoader | null): v
   if (loader === null) loaders.delete(lang);
   else loaders.set(lang, loader);
   loaded.delete(lang);
+  loading.delete(lang);
 }
 
 export function rendererImportCount(): number {
@@ -48,10 +52,22 @@ export async function loadRenderer(lang: string): Promise<Pick<import("./types")
   if (memo !== undefined && "render" in memo) return memo as Pick<import("./types").RendererModule, "render">;
   const loader = loaders.get(lang);
   if (loader === undefined) throw new Error(`no renderer registered for "${lang}"`);
+  const inflight = loading.get(lang);
+  if (inflight !== undefined) return inflight;
   importCount++;
-  const mod = await loader();
-  loaded.set(lang, mod);
-  return mod;
+  const p = loader().then(
+    (mod) => {
+      loading.delete(lang);
+      loaded.set(lang, mod);
+      return mod;
+    },
+    (e: unknown) => {
+      loading.delete(lang); // a failed chunk load may be retried next render
+      throw e;
+    },
+  );
+  loading.set(lang, p);
+  return p;
 }
 
 /** pipeline.ts wires the four built-in langs (called once at module load). */

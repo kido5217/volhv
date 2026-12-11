@@ -51,13 +51,14 @@ for (const f of textFiles) {
 
 // 2. Generic fetchable-URL detector (task 4.5): every absolute
 //    http(s):// URL, and every protocol-relative //host/ path seen at a
-//    string/call boundary (quote, paren, `=`, or whitespace — the shapes
+//    string/call boundary (quote, backtick — a template literal is
+//    fetchable too — paren, `=`, or whitespace — the shapes
 //    a URL argument actually starts with; a bare `//x.y/` in minified JS
 //    is usually a division followed by a comment, which no loader can
 //    ever fetch). Each accepted string is pinned exactly, with its
 //    reason; anything unlisted fails the build.
 const ABS_URL = /https?:\/\/[^\s"'`)<>\\]{4,120}/g;
-const REL_URL = /["'(\s=]\/\/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\/[^\s"'`)<>\\]{0,80}/g;
+const REL_URL = /["'`(\s=]\/\/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\/[^\s"'`)<>\\]{0,80}/g;
 
 const ALLOWED = new Map(
   Object.entries({

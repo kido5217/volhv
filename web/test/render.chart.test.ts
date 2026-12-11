@@ -2,8 +2,9 @@
 // Task 4.2: the chart fence renders real vega-lite -> vega -> SVG
 // headlessly (no stub — the SVG path works in jsdom), and every egress
 // channel ends in a named fallback with zero network attempts.
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { render } from "../src/render/renderers/chart";
+import { renderMessage } from "../src/render/index";
 
 const VALID = JSON.stringify({
   data: { values: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 5 }] },
@@ -75,6 +76,28 @@ describe("chart renderer", () => {
     await expect(render(spec, document.createElement("div"))).rejects.toThrow(
       /Unrecognized function: fetch/,
     );
+    expect(fetchCalls).toEqual([]);
+  });
+
+  test("pipeline landing (task 4.2 Check): data.url spec lands as chart/fallback in the DOM, zero fetches", async () => {
+    // The named Check asks for the DOM landing, not just the throw: the
+    // placeholder must carry class `chart` + state `fallback` with the
+    // reason visible, and nothing may have hit the network.
+    const spec = JSON.stringify({
+      data: { url: "http://evil.invalid/pipeline.json", format: { type: "json" } },
+      mark: "bar",
+      encoding: { x: { field: "a", type: "quantitative" } },
+    });
+    const el = document.createElement("div");
+    renderMessage(el, "```chart\n" + spec + "\n```");
+    await vi.waitFor(() =>
+      expect(
+        el.querySelector<HTMLElement>('[data-render-class="chart"]')?.dataset.renderState,
+      ).toBe("fallback"),
+    );
+    const ph = el.querySelector<HTMLElement>('[data-render-class="chart"]')!;
+    expect(ph.querySelector(".render-note")?.textContent).toContain("evil.invalid/pipeline.json");
+    expect(ph.querySelector("pre code")?.textContent).toContain("evil.invalid/pipeline.json"); // source stays visible
     expect(fetchCalls).toEqual([]);
   });
 

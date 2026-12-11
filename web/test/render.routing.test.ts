@@ -250,6 +250,45 @@ describe("the hydrator's state ladder", () => {
     expect(classes).toEqual(["markdown", "mermaid", "chart", "markdown"]);
     expect(el.querySelectorAll('[data-render-state="degraded"]').length).toBe(0);
   });
+
+  test("a failed fence is negatively cached: rebuilds never re-run the engine (D5)", async () => {
+    // Review F1: main.ts rebuilds committed cards every sync tick (~100 ms
+    // while any turn streams). A failed fence that re-ran on each rebuild
+    // would re-execute the engine and strobe its note at ~10 Hz.
+    const renderFn = vi.fn(async (_s: string, _el: HTMLElement): Promise<void> => {
+      throw new Error("engine rejected the source");
+    });
+    registerRenderer("chart", async () => ({ render: renderFn }));
+    const src = '```chart\n{"broken": true, "case": "neg-cache"}\n```';
+
+    const el1 = document.createElement("div");
+    renderMessage(el1, src);
+    await vi.waitFor(() =>
+      expect(
+        el1.querySelector<HTMLElement>('[data-render-class="chart"]')?.dataset.renderState,
+      ).toBe("fallback"),
+    );
+    expect(renderFn).toHaveBeenCalledTimes(1);
+
+    // Rebuild, same text, fresh container (what onChange does per tick).
+    const el2 = document.createElement("div");
+    renderMessage(el2, src);
+    await vi.waitFor(() =>
+      expect(
+        el2.querySelector<HTMLElement>('[data-render-class="chart"]')?.dataset.renderState,
+      ).toBe("fallback"),
+    );
+    expect(renderFn).toHaveBeenCalledTimes(1); // zero re-runs, zero flashes
+    expect(el2.querySelector(".render-note")?.textContent).toBe("engine rejected the source");
+
+    // The hit is on the SYNC fast path: renderMessage alone (fire-and-
+    // forget hydrator included) already lands fallback before any await.
+    const el3 = document.createElement("div");
+    renderMessage(el3, src);
+    expect(
+      el3.querySelector<HTMLElement>('[data-render-class="chart"]')?.dataset.renderState,
+    ).toBe("fallback");
+  });
 });
 
 describe("the message-level guard (degrade)", () => {

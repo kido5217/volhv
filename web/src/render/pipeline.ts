@@ -8,11 +8,15 @@
 // engines live HERE (setBuiltinLoaders below) so Vite splits each engine
 // into its own self-hosted chunk; the main bundle carries only the thunks.
 //
-// Stamping rides mdast `data.hProperties` — mdast-util-to-hast's patch
-// step copies it onto the converted element for custom handlers too (read
-// in the pinned mdast-util-to-hast source), so stamps survive the bridge
-// without per-handler plumbing. A routed fence's placeholder shape is
-// built here (D2): the stamp on the fenced node decides streaming vs
+// Stamping rides mdast `data.hProperties`. NOTE (read in the pinned
+// mdast-util-to-hast@13.2.2 source): applyData runs only inside the BUILT-IN
+// handlers — a custom handler receives the raw node and must merge
+// data.hProperties itself (codeHandler does; the element handlers set their
+// own props). Stamps survive the bridge for code fences only via that
+// explicit merge, not by any generic patch step.
+//
+// The placeholder shape for a routed fence is built here (D2): the stamp on
+// the fenced node decides streaming vs
 // hydrating. Every top-level block carries data-render-class
 // (`markdown` / `code` / registered lang) + data-render-state; a routed
 // fence nested in a list item or blockquote gets its own placeholder
