@@ -1,10 +1,58 @@
-// `mermaid` fence renderer (design D3): initialize(strict, no startOnLoad,
-// htmlLabels:false) → render → engine-output guard → svgProfile sanitize →
-// DOM. Implemented in task 4.1.
+// `mermaid` fence renderer (design D3): one-time initialize with the site
+// pins, per-fence render, engine-output guard, then the shared gate.
+//
+// The config pins (securityLevel strict, htmlLabels false) are necessary
+// but NOT sufficient: mermaid deep-merges per-diagram %%{init}%%/front-
+// matter directives OVER the site config and its directive sanitize()
+// scrubs entities only — model text can flip htmlLabels back on for its
+// own fence (verified on the pinned 12.4.1 bundle). The load-bearing
+// guard is therefore mechanism-independent: inspect the ENGINE OUTPUT
+// for `<foreignObject` before sanitize and fall back when found — html
+// labels always materialize as foreignObject, whichever route set them.
+// (Memory #574; the svgProfile also strips any foreignObject that ever
+// reaches it, so this is belt over suspenders, but the *fallback* is
+// what the spec's scenario demands — not a silent label-less render.)
+import mermaid from "mermaid";
+import { insertGraphic } from "../graphic";
 import { RenderFallback } from "../types";
 
+let initialized = false;
+let seq = 0;
+
+function ensureInitialized(): void {
+  if (initialized) return;
+  mermaid.initialize({
+    startOnLoad: false,
+    securityLevel: "strict",
+    htmlLabels: false,
+  });
+  initialized = true;
+}
+
+/** First line of an engine error, capped — the visible fallback reason. */
+function engineReason(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  const line = msg.split("\n")[0] ?? msg;
+  return line.length > 160 ? `${line.slice(0, 157)}…` : line;
+}
+
 export async function render(source: string, el: HTMLElement): Promise<void> {
-  void source;
-  void el;
-  throw new RenderFallback("mermaid renderer not yet implemented (task 4.1)");
+  ensureInitialized();
+  // mermaid ids must be DOM-safe and unique per call (render transiently
+  // mounts a container under the given id).
+  const id = `volhv-mmd-${(++seq).toString(36)}-${Date.now().toString(36)}`;
+  let svg: string;
+  try {
+    ({ svg } = await mermaid.render(id, source));
+  } catch (e) {
+    // mermaid may leave its error-diagram container behind on rejection.
+    for (const stale of [id, `d${id}`]) {
+      document.getElementById(stale)?.remove();
+    }
+    throw new RenderFallback(`mermaid: ${engineReason(e)}`);
+  }
+  if (svg.includes("<foreignObject")) {
+    throw new RenderFallback("HTML-label directive rejected");
+  }
+  insertGraphic(el, svg);
 }
