@@ -56,10 +56,10 @@ export async function render(source: string, el: HTMLElement): Promise<void> {
   // vega's async call surface — sanitize → load, plus the http/file
   // channels — is fully implemented: every channel refuses AND records
   // (sanitize passes through so `load` is where the data path is
-  // funnelled). The legacy `*Async` variants of the vega-5 loader
-  // surface are absent — nothing on the pinned 6.x surface calls them,
-  // and calling a missing method would throw (fail-closed), opening no
-  // fetch channel.
+  // funnelled). The `*Async` variants are absent from the vega loader
+  // surface (the typed `Loader` is exactly load/sanitize/http/file) —
+  // nothing on the pinned surface calls them, and calling a missing
+  // method throws (fail-closed), opening no fetch channel.
   let egress: string | undefined;
   const refuse = (href: string): never => {
     egress ??= String(href);
