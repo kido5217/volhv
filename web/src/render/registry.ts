@@ -34,6 +34,12 @@ export function rendererImportCount(): number {
   return importCount;
 }
 
+/** Test seam (D7): zero the chunk-fetch counter (registerRenderer per
+ * test resets loaders but not the cumulative count). */
+export function resetRendererImportCount(): void {
+  importCount = 0;
+}
+
 /** Load the renderer module for `lang`, counting and memoizing loader calls.
  * Throws for unregistered langs (the hydrator only calls it for stamped
  * placeholders whose class IS registered). */

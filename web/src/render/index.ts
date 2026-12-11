@@ -48,7 +48,7 @@ export function renderMessage(el: HTMLElement, text: string, opts: RenderMessage
   void hydrateGraphics(el);
 }
 
-export { registerRenderer, rendererImportCount, isRegisteredLang } from "./registry";
+export { registerRenderer, rendererImportCount, resetRendererImportCount, isRegisteredLang } from "./registry";
 export { graphicCache } from "./hydrate";
 // Test seams (D7): both caches are module-level singletons by design; tests
 // clear them to isolate cases.

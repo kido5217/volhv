@@ -35,6 +35,7 @@ import type { Element as HastElement, Text as HastText } from "hast";
 import "katex/dist/katex.min.css";
 
 import { isRegisteredLang, setBuiltinLoaders } from "./registry";
+import { repairOpenFence } from "./repair";
 import { sanitizeHtml } from "./sanitize";
 
 // The renderer chunk boundary (design D3): one dynamic import per engine.
@@ -89,11 +90,18 @@ function stamp(node: Stamped, cls: string, state: string): void {
 
 /** D2 block-granular stamping: every top-level node carries
  * data-render-class/data-render-state; a repaired open fence, when routed,
- * is marked `streaming` wherever it sits (the enclosing block does NOT —
- * its prose renders normally, D5). */
+ * is marked `streaming` wherever it sits — nested included (the enclosing
+ * block stays `rendered`, D5). Nested placeholders are built by
+ * `codeHandler` at the bridge, which consults `streamingNode`: the router
+ * (an mdast transform) runs before the bridge (remark-rehype) in the same
+ * synchronous `processSync`, one message at a time, so a module slot is
+ * the honest channel (no concurrent pipeline runs exist). */
+let streamingNode: Code | null = null;
+
 const router: Plugin<[PipelineOptions?], Root> = (opts) => (tree) => {
   let streaming: Code | null = opts?.repaired === true ? lastCodeNode(tree) : null;
   if (streaming !== null && !isRegisteredLang(streaming.lang)) streaming = null;
+  streamingNode = streaming;
   for (const node of tree.children) {
     if (node.type === "code") {
       const code = node as Code & Stamped;
@@ -150,8 +158,8 @@ function codeHandler(_state: unknown, node: Code): HastElement {
   const raw = typeof node.lang === "string" ? node.lang.trim().toLowerCase() : "";
   const lang = raw === "" ? null : raw;
   if (lang !== null && isRegisteredLang(lang)) {
-    const stamped = (node.data?.hProperties?.["data-render-state"] as string | undefined) ?? "hydrating";
-    return fencePlaceholder(lang, stamped, node.value);
+    const state = node === streamingNode ? "streaming" : "hydrating";
+    return fencePlaceholder(lang, state, node.value);
   }
   const codeEl =
     lang === null ? el("code", {}, [textNode(node.value)]) : el("code", { className: [`language-${lang}`] }, [textNode(node.value)]);
@@ -187,6 +195,16 @@ function buildPipeline(opts: PipelineOptions) {
  * shared-pipeline failure: the caller's message-level guard degrades the
  * message (D2), so keep this function honest — throw loudly. */
 export function pipelineToHtml(text: string, opts: PipelineOptions = {}): string {
-  const file = buildPipeline(opts).processSync({ value: text });
-  return sanitizeHtml(String(file));
+  // D5 repair pre-pass: append the missing closing fence to the DISPLAY
+  // copy only; `repaired` then reflects whether a closer was truly added,
+  // so a pane whose last fence already closed hydrates instead of
+  // streaming forever.
+  const rep = opts.repaired === true ? repairOpenFence(text) : { text, opened: false };
+  streamingNode = null; // one message at a time; cleared before AND after
+  try {
+    const file = buildPipeline({ ...opts, repaired: rep.opened }).processSync({ value: rep.text });
+    return sanitizeHtml(String(file));
+  } finally {
+    streamingNode = null;
+  }
 }

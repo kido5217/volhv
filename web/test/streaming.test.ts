@@ -1,0 +1,248 @@
+// @vitest-environment jsdom
+// Task 5.1: streaming integration — fence-repair pre-pass (incl. the
+// nested blockquote case with the `streaming` stamp and zero engine
+// imports across batches), the per-fence-source engine cache surviving
+// element replacement, the committed-path memo (zero pipeline stage
+// re-runs on unchanged rebuilds), rAF coalescing of the transient pane,
+// and the un-repaired stored bytes.
+import { beforeEach, describe, expect, test, vi } from "vitest";
+
+// Pipeline-stage spy: count every parse invocation (the memo test asserts
+// ZERO after a memo hit) while passing everything else through.
+const stage = vi.hoisted(() => ({ parseCount: 0 }));
+
+vi.mock("remark-parse", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("remark-parse")>();
+  const real = actual.default;
+  return {
+    ...actual,
+    default: function (this: { parser?: unknown }, ...args: unknown[]) {
+      const result = (real as (...a: unknown[]) => unknown).apply(this, args);
+      const self = this;
+      if (result === undefined && typeof self?.parser === "function") {
+        const realParser = self.parser as (...a: unknown[]) => unknown;
+        self.parser = function (...pargs: unknown[]) {
+          stage.parseCount++;
+          return realParser.apply(self, pargs);
+        };
+      }
+      return result;
+    },
+  };
+});
+
+import {
+  graphicCache,
+  htmlMemo,
+  registerRenderer,
+  renderMessage,
+  rendererImportCount,
+  resetRendererImportCount,
+} from "../src/render/index";
+import { paneRefreshCount, resetPaneCounters, schedulePane } from "../src/pane";
+import { repairOpenFence } from "../src/render/repair";
+
+const BENIGN = '<svg xmlns="http://www.w3.org/2000/svg"><text>ok</text></svg>';
+
+let renderCalls = 0;
+
+beforeEach(() => {
+  graphicCache.clear();
+  htmlMemo.clear();
+  resetPaneCounters();
+  resetRendererImportCount();
+  renderCalls = 0;
+  stage.parseCount = 0;
+  registerRenderer("mermaid", async () => ({
+    render: async (_s: string, el: HTMLElement) => {
+      renderCalls++;
+      const probe = document.createElement("div");
+      probe.innerHTML = BENIGN;
+      el.replaceChildren(probe);
+    },
+  }));
+});
+
+async function settle(el: HTMLElement): Promise<void> {
+  await vi.waitFor(() => {
+    for (const ph of el.querySelectorAll<HTMLElement>("[data-render-class='mermaid']")) {
+      expect(ph.dataset.renderState).toBe("rendered");
+    }
+  });
+}
+
+function ph(el: HTMLElement): HTMLElement {
+  const p = el.querySelector<HTMLElement>("[data-render-class='mermaid']");
+  expect(p).not.toBeNull();
+  return p!;
+}
+
+describe("repair pre-pass (unit)", () => {
+  test("open fence gets a closer; closed text is untouched", () => {
+    const open = repairOpenFence("```mermaid\ngraph TD;\na");
+    expect(open.opened).toBe(true);
+    expect(open.text).toBe("```mermaid\ngraph TD;\na\n```");
+    const closed = repairOpenFence("```mermaid\ngraph TD;\n```\n");
+    expect(closed.opened).toBe(false);
+    expect(closed.text).toBe("```mermaid\ngraph TD;\n```\n");
+  });
+
+  test("blockquote-nested open fence: the closer carries the > prefix", () => {
+    const r = repairOpenFence("> intro\n> ```mermaid\n> graph TD;");
+    expect(r.opened).toBe(true);
+    expect(r.text.endsWith("\n> ```")).toBe(true);
+  });
+
+  test("list-item open fence: the closer carries the marker prefix", () => {
+    const r = repairOpenFence("- ```mermaid\n- graph TD;");
+    expect(r.opened).toBe(true);
+    expect(r.text.endsWith("\n- ```")).toBe(true);
+  });
+
+  test("tilde fences pair with tildes; longer closers satisfy", () => {
+    expect(repairOpenFence("~~~mermaid\ngraph").opened).toBe(true);
+    expect(repairOpenFence("```mermaid\nx\n````").opened).toBe(false);
+    expect(repairOpenFence("~~~\nx\n```").opened).toBe(true); // ``` is content inside ~~~
+  });
+
+  test("backtick-in-info opener is content, not a fence", () => {
+    expect(repairOpenFence("```a`b").opened).toBe(false);
+  });
+});
+
+describe("streaming pane (renderMessage + repair)", () => {
+  test("partial fence shows streaming code, closes into rendered", async () => {
+    const el = document.createElement("div");
+    renderMessage(el, "intro\n\n```mermaid\ngraph TD;\na-->b", { repair: true });
+    const p = ph(el);
+    expect(p.dataset.renderState).toBe("streaming");
+    expect(p.querySelector("pre code")?.textContent).toContain("graph TD;");
+    expect(renderCalls).toBe(0);
+    // Same text, now closed (the commit-time shape, un-repaired):
+    const el2 = document.createElement("div");
+    renderMessage(el2, "intro\n\n```mermaid\ngraph TD;\na-->b\n```");
+    await settle(el2);
+    expect(ph(el2).dataset.renderState).toBe("rendered");
+  });
+
+  test("open mermaid fence INSIDE a blockquote: nested placeholder streams, blockquote stays rendered markdown, zero imports", async () => {
+    const batches = [
+      "> think\n> ```mermaid\n> gr",
+      "> think\n> ```mermaid\n> graph TD;",
+      "> think\n> ```mermaid\n> graph TD;\n> a-->b",
+    ];
+    for (const text of batches) {
+      const el = document.createElement("div");
+      renderMessage(el, text, { repair: true });
+      const p = ph(el);
+      expect(p.dataset.renderState).toBe("streaming");
+      const bq = el.querySelector("blockquote")!;
+      expect(bq.getAttribute("data-render-class")).toBe("markdown");
+      expect(bq.getAttribute("data-render-state")).toBe("rendered");
+    }
+    expect(rendererImportCount()).toBe(0);
+    expect(renderCalls).toBe(0);
+    // Close: flips to hydrating -> rendered.
+    const el = document.createElement("div");
+    renderMessage(el, batches[2] + "\n> ```");
+    expect(ph(el).dataset.renderState).toBe("hydrating");
+    await settle(el);
+    expect(renderCalls).toBe(1);
+  });
+
+  test("a repaired pane never leaves fenced text as a raw paragraph", () => {
+    const el = document.createElement("div");
+    renderMessage(el, "```mermaid\ngraph TD;", { repair: true });
+    expect(el.querySelector("p")?.textContent).toBeUndefined();
+    expect(el.textContent).not.toContain("```");
+  });
+
+  test("per-fence-source cache survives element replacement: 3 repaints keep the call count at 1", async () => {
+    const closed = "```mermaid\ngraph TD;\na-->b;\n```";
+    const el = document.createElement("div");
+    renderMessage(el, closed);
+    await settle(el);
+    expect(renderCalls).toBe(1);
+    // Three further repaints with sibling text growing: new elements
+    // every time, same fence source -> cache fills, engine never re-runs.
+    for (let i = 1; i <= 3; i++) {
+      const next = document.createElement("div");
+      renderMessage(next, closed + "\n\nsibling " + "x".repeat(i));
+      await settle(next);
+      expect(ph(next).dataset.renderState).toBe("rendered");
+    }
+    expect(renderCalls).toBe(1);
+    expect(rendererImportCount()).toBe(1);
+  });
+});
+
+describe("committed path (memo + single render)", () => {
+  test("rebuild with unchanged text: zero pipeline stages, memoized HTML re-inserted", async () => {
+    const text = "# Title\n\nsome prose\n\n```mermaid\ngraph TD;\n```";
+    const el = document.createElement("div");
+    renderMessage(el, text, { memo: true });
+    const afterFirst = stage.parseCount;
+    expect(afterFirst).toBe(1);
+    await settle(el);
+    const el2 = document.createElement("div");
+    renderMessage(el2, text, { memo: true });
+    expect(stage.parseCount).toBe(afterFirst); // zero stage re-runs
+    // memoized HTML is the PRE-hydration shape, filled synchronously from
+    // the engine cache: it is already rendered without a new engine call.
+    expect(ph(el2).dataset.renderState).toBe("rendered");
+    expect(renderCalls).toBe(1);
+  });
+
+  test("changed text renders exactly once", async () => {
+    const el = document.createElement("div");
+    renderMessage(el, "one", { memo: true });
+    const el2 = document.createElement("div");
+    renderMessage(el2, "two", { memo: true });
+    expect(stage.parseCount).toBe(2);
+  });
+
+  test("stored bytes are never repaired: the input string is byte-identical after a repaired render", () => {
+    const original = "```mermaid\ngraph TD;\nunclosed";
+    const el = document.createElement("div");
+    renderMessage(el, original, { repair: true });
+    expect(original).toBe("```mermaid\ngraph TD;\nunclosed");
+    // And the memo never ingests repaired bytes: a repaired pane render
+    // stores nothing at all (no memo on the transient path).
+    expect(htmlMemo.size).toBe(0);
+  });
+});
+
+describe("rAF coalescing (pane.ts)", () => {
+  test("three synchronous schedulePane calls in one frame -> one refresh, latest text", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => frames.push(cb) && 1);
+    try {
+      const el = document.createElement("div");
+      schedulePane(el, "a");
+      schedulePane(el, "ab");
+      schedulePane(el, "abc");
+      expect(frames.length).toBe(1);
+      frames[0](0);
+      expect(paneRefreshCount()).toBe(1);
+      expect(el.textContent).toContain("abc");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("a replaced pane element still receives the pending text", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => frames.push(cb) && 1);
+    try {
+      const stale = document.createElement("div");
+      schedulePane(stale, "old");
+      const fresh = document.createElement("div");
+      schedulePane(fresh, "new"); // the rebuild swapped the element
+      frames[0](0);
+      expect(stale.textContent).toBe("");
+      expect(fresh.textContent).toContain("new");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

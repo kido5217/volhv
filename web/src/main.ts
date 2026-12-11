@@ -28,6 +28,7 @@ import {
   type SessionEntry,
 } from "./sessions";
 import { renderMessage } from "./render";
+import { schedulePane } from "./pane";
 import { wireSpaceActivation } from "./spaceActivation";
 import { ulid } from "./ulid";
 import {
@@ -196,12 +197,14 @@ function liveCard(partial: string): HTMLElement {
   const label = document.createElement("span");
   label.className = "kind";
   label.textContent = "streaming";
-  // The transient pane: repair pre-pass for the open fence (task 5.1
-  // lands the pre-pass itself; the flag already routes the streaming
-  // stamp), no memo — the text moves every batch (design D5).
+  // The transient pane (design D5): pipeline render at most once per
+  // frame, latest text winning (pane.ts); repair closes an open final
+  // fence on the display copy only; no memo — the text moves every batch.
+  // Until the first flush, the plain partial text is the honest floor.
   const text = document.createElement("div");
   text.className = "block-text";
-  renderMessage(text, partial, { repair: true });
+  text.textContent = partial;
+  schedulePane(text, partial);
   const dot = document.createElement("span");
   dot.className = "pulse";
   card.append(label, text, dot);

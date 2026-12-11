@@ -139,7 +139,7 @@
 
 ## 5. Streaming integration
 
-- [ ] 5.1 Transient pane renders through the pipeline each batch with
+- [x] 5.1 Transient pane renders through the pipeline each batch with
       rAF coalescing; fence-repair pre-pass marks the open final
       fence, nested case included — ephemeral text ending inside an
       open `mermaid` fence in a blockquote leaves the nested
