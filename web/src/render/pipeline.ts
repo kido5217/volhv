@@ -102,15 +102,26 @@ function stamp(node: Stamped, cls: string, state: string): void {
  * the honest channel (no concurrent pipeline runs exist). */
 let streamingNode: Code | null = null;
 
+/** One normalization point for fence langs (review R3 observation): the
+ * router's routing decision and the stamped class must agree with the
+ * bridge codeHandler, which lowercases/trims. Without this, a still-open
+ * ` ```Mermaid ` fence in a streaming message would slip the `streaming`
+ * stamp yet build a `hydrating` placeholder — an engine rendering partial
+ * source, which the spec forbids. */
+function normalizedLang(lang: string | null | undefined): string {
+  return typeof lang === "string" ? lang.trim().toLowerCase() : "";
+}
+
 const router: Plugin<[PipelineOptions?], Root> = (opts) => (tree) => {
   let streaming: Code | null = opts?.repaired === true ? lastCodeNode(tree) : null;
-  if (streaming !== null && !isRegisteredLang(streaming.lang)) streaming = null;
+  if (streaming !== null && !isRegisteredLang(normalizedLang(streaming.lang))) streaming = null;
   streamingNode = streaming;
   for (const node of tree.children) {
     if (node.type === "code") {
       const code = node as Code & Stamped;
-      if (isRegisteredLang(code.lang)) {
-        stamp(code, code.lang as string, streaming === code ? "streaming" : "hydrating");
+      const lang = normalizedLang(code.lang);
+      if (isRegisteredLang(lang)) {
+        stamp(code, lang, streaming === code ? "streaming" : "hydrating");
       } else {
         // Unregistered & unlabeled fences: plain code, class `code`
         // (highlight keeps or skips the language class by itself).
@@ -159,8 +170,8 @@ function fencePlaceholder(lang: string, state: string, source: string): HastElem
  * custom handlers get NO generic hProperties patch (pinned 13.2.2), so
  * this handler merges the router's stamps itself — see below. */
 function codeHandler(_state: unknown, node: Code): HastElement {
-  const raw = typeof node.lang === "string" ? node.lang.trim().toLowerCase() : "";
-  const lang = raw === "" ? null : raw;
+  const norm = normalizedLang(node.lang);
+  const lang = norm === "" ? null : norm;
   if (lang !== null && isRegisteredLang(lang)) {
     const state = node === streamingNode ? "streaming" : "hydrating";
     return fencePlaceholder(lang, state, node.value);

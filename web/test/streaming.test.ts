@@ -125,6 +125,24 @@ describe("streaming pane (renderMessage + repair)", () => {
     expect(ph(el2).dataset.renderState).toBe("rendered");
   });
 
+  test("open fence with mixed-case lang streams, never hydrates (R3 split fix)", async () => {
+    // The router used to match langs case-sensitively while the bridge
+    // normalized — an open ```Mermaid fence could build a hydrating
+    // placeholder and render PARTIAL source (spec-forbidden).
+    const el = document.createElement("div");
+    renderMessage(el, "intro\n\n```Mermaid\ngraph TD;\na--", { repair: true });
+    const p = ph(el);
+    expect(p.dataset.renderClass).toBe("mermaid"); // normalized stamp
+    expect(p.dataset.renderState).toBe("streaming");
+    expect(renderCalls).toBe(0);
+    // Closed, still mixed-case: hydrates the final source exactly once.
+    const el2 = document.createElement("div");
+    renderMessage(el2, "intro\n\n```MERMAID\ngraph TD;\na-->b\n```");
+    await settle(el2);
+    expect(ph(el2).dataset.renderState).toBe("rendered");
+    expect(renderCalls).toBe(1);
+  });
+
   test("open mermaid fence INSIDE a blockquote: nested placeholder streams, blockquote stays rendered markdown, zero imports", async () => {
     const batches = [
       "> think\n> ```mermaid\n> gr",
