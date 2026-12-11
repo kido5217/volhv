@@ -53,9 +53,12 @@ export async function render(source: string, el: HTMLElement): Promise<void> {
   }
 
   // Per-render witness of any URL the spec asked the loader to fetch.
-  // The invoked path (`load`) refuses AND records; the *Async/http/file
-  // variants of the Loader surface are deliberately absent — vega calling
-  // a missing method throws (fail-closed), opening no fetch channel.
+  // vega's async call surface — sanitize → load, plus the http/file
+  // channels — is fully implemented: every channel refuses AND records
+  // (sanitize passes through so `load` is the single choke point). The
+  // *Async variants vega-loader also exports are deliberately absent:
+  // calling a missing method throws (fail-closed), opening no fetch
+  // channel.
   let egress: string | undefined;
   const refuse = (href: string): never => {
     egress ??= String(href);

@@ -26,7 +26,10 @@ export function isRegisteredLang(lang: string | null | undefined): lang is strin
   return lang !== null && lang !== undefined && loaders.has(lang);
 }
 
-/** Test seam (D7): register/replace a lang's loader (pass null to remove). */
+/** Test seam (D7): register/replace a lang's loader (pass null to remove).
+ * Invalidates load memoization only — a seam test swapping a loader must
+ * ALSO clear `graphicCache`, or negative/positive entries made by the old
+ * loader keep serving (the routing suite's beforeEach does exactly this). */
 export function registerRenderer(lang: string, loader: RendererLoader | null): void {
   if (loader === null) loaders.delete(lang);
   else loaders.set(lang, loader);
@@ -55,14 +58,18 @@ export async function loadRenderer(lang: string): Promise<Pick<import("./types")
   const inflight = loading.get(lang);
   if (inflight !== undefined) return inflight;
   importCount++;
-  const p = loader().then(
+  const p: Promise<Pick<import("./types").RendererModule, "render">> = loader().then(
     (mod) => {
+      // Settle handlers belong to THIS load: if registerRenderer replaced
+      // the loader mid-flight (test seam), the stale settlement must not
+      // evict or shadow the newer in-flight/loaded entries.
+      if (loading.get(lang) !== p) return mod;
       loading.delete(lang);
       loaded.set(lang, mod);
       return mod;
     },
     (e: unknown) => {
-      loading.delete(lang); // a failed chunk load may be retried next render
+      if (loading.get(lang) === p) loading.delete(lang); // retryable next render
       throw e;
     },
   );

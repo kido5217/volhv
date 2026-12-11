@@ -128,7 +128,7 @@ function scanText(file, source) {
   const found = [
     ...source.matchAll(ABS_URL),
     ...source.matchAll(REL_URL),
-  ].map((m) => m[0].replace(/^["'(\s=]/, ""));
+  ].map((m) => m[0].replace(/^["'`(\s=]/, ""));
   for (const url of found) {
     if (ALLOWED.has(url)) continue;
     console.error(

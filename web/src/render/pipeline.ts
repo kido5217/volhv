@@ -156,8 +156,8 @@ function fencePlaceholder(lang: string, state: string, source: string): HastElem
  * the default conversion (children arriving already-hast is what proves
  * it). Unregistered/unlabeled fences build the same pre>code shape the
  * default would, so rehype-highlight still finds and processes them;
- * mdast-util-to-hast's patch applies the router's hProperties to whatever
- * element a handler returns. */
+ * custom handlers get NO generic hProperties patch (pinned 13.2.2), so
+ * this handler merges the router's stamps itself — see below. */
 function codeHandler(_state: unknown, node: Code): HastElement {
   const raw = typeof node.lang === "string" ? node.lang.trim().toLowerCase() : "";
   const lang = raw === "" ? null : raw;
