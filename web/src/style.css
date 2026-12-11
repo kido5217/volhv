@@ -89,6 +89,7 @@ form {
 }
 input {
   flex: 1;
+  min-width: 0;
   background: #1a2129;
   color: inherit;
   border: 1px solid #2a333d;
@@ -105,4 +106,190 @@ button {
 #form-status {
   font-size: 0.8rem;
   color: #d9b03d;
+}
+
+/* ---- sessions inspector (change 7 deletes this whole block) ---- */
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+@media (max-width: 48rem) {
+  .layout {
+    grid-template-columns: 1fr;
+  }
+}
+body {
+  max-width: 64rem;
+}
+#aside {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+#aside h2 {
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  opacity: 0.6;
+  margin: 0 0 0.4rem;
+}
+#aside section form {
+  margin-top: 0.5rem;
+  flex-wrap: wrap;
+}
+#aside section form span {
+  flex-basis: 100%;
+  font-size: 0.75rem;
+  color: #d9b03d;
+}
+.tree .row {
+  border-radius: 6px;
+  padding: 0.25rem 0.4rem;
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.4rem;
+}
+.tree .row:hover {
+  background: #1a2129;
+}
+.tree .row.selected {
+  outline: 1px solid #3d7bd9;
+}
+.tree .children {
+  flex-basis: 100%;
+  padding-left: 0.9rem;
+  display: flex;
+  flex-direction: column;
+}
+.tree .row .name {
+  font-weight: 600;
+}
+/* The selectable row's title is a NATIVE button (keyboard path to
+ * session/project selection): styled to read as a plain row label while
+ * keeping native focus/Enter/Space semantics. */
+.tree .row .title-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.tree .row.project.orphan {
+  cursor: default;
+  opacity: 0.8;
+}
+.tree .row .path {
+  font-family: ui-monospace, monospace;
+  font-size: 0.7rem;
+  opacity: 0.6;
+  overflow-wrap: anywhere;
+}
+.tree .row .tip {
+  font-size: 0.7rem;
+  opacity: 0.6;
+}
+.tree .row .marker {
+  font-size: 0.65rem;
+  border-radius: 4px;
+  padding: 0.05rem 0.3rem;
+}
+.tree .row .marker.pending {
+  background: #4a3d17;
+  color: #d9b03d;
+}
+.tree .row .marker.unsynced {
+  background: #5a2020;
+  color: #f0a0a0;
+}
+.tree .row.tomb .name,
+.tree .row.tomb .path,
+.tree .row.tomb .tip {
+  text-decoration: line-through;
+  opacity: 0.55;
+}
+.tree .row.tomb {
+  cursor: default;
+}
+.row-btn {
+  background: #2a333d;
+  font-size: 0.65rem;
+  padding: 0.15rem 0.45rem;
+}
+.row-btn.retry {
+  background: #7a5a20;
+}
+.row-btn.discard {
+  background: #7a2020;
+}
+/* Badges live in a wrapping column container (`.badges`): the old
+ * `.badge + .badge { top }` sibling-offset gave EVERY badge after the
+ * first the same offset, so a third session on one block overpainted the
+ * second — the layout must stack, not re-anchor siblings. */
+.badges {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.25rem;
+  max-width: 40%;
+}
+.badge {
+  max-width: 100%;
+  font-size: 0.65rem;
+  background: #223140;
+  border-radius: 4px;
+  padding: 0.08rem 0.35rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.badge.tomb {
+  text-decoration: line-through;
+  opacity: 0.6;
+}
+.split-btn {
+  margin-top: 0.4rem;
+  font-size: 0.65rem;
+  padding: 0.15rem 0.45rem;
+  background: #2a333d;
+}
+#context-preview {
+  border: 1px solid #2a333d;
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.8rem;
+  min-height: 3rem;
+}
+#context-preview.empty {
+  opacity: 0.55;
+}
+#context-preview.error {
+  color: #f0a0a0;
+}
+#context-preview .preview-parent,
+#context-preview .preview-truncated {
+  display: block;
+  font-size: 0.7rem;
+  opacity: 0.6;
+}
+#context-preview .preview-message {
+  border-left: 2px solid #2a333d;
+  margin: 0.4rem 0;
+  padding-left: 0.5rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.target-hint {
+  font-size: 0.75rem;
+  opacity: 0.6;
+  margin-top: 0.35rem;
 }

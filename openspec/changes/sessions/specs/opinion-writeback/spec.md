@@ -39,11 +39,11 @@ is dropped inertly and none is answered with an error frame.
   document, persisted in no log, and relayed to no peer
 
 ### Requirement: Peer document updates are accepted only within opinion containers
-A frame whose import fully applies but changes any container outside
-the opinion allow-list (project and session entries and their display
-orders) — mixed frames included, the whole frame is the unit — SHALL
-be a protocol violation closing the connection with nothing applied or
-relayed. Fully-applied updates confined to opinion containers SHALL
+A frame whose import fully applies but has an observable effect on any
+container outside the opinion allow-list SHALL be a protocol violation
+closing the connection with nothing applied or relayed. A fully-applied
+operation with no observable effect takes the merge-loser posture (see
+scenario). Fully-applied updates confined to opinion containers SHALL
 proceed to schema validation.
 
 #### Scenario: Content-container write severed
@@ -59,9 +59,25 @@ proceed to schema validation.
 
 #### Scenario: Mixed update applies nothing
 - **WHEN** a single update touches both an opinion container and a
-  non-opinion container
+  non-opinion container with observable effect on the latter
 - **THEN** it is severed whole, as a content-container write, with no
   partial application anywhere
+
+#### Scenario: Zero-effect touch of a non-opinion container follows the merge-loser posture
+- **WHEN** a fully-applied frame's only effect outside the allow-list
+  is an operation that is zero-effect against the state it merges into
+  (a write of the value that state already carries)
+- **THEN** the frame is indistinguishable from a merge loser at the
+  public surface, proceeds to schema validation, and a schema-valid
+  frame is persisted and relayed — taking exactly a lane merge loser's
+  posture: the recorded operation reproduces that already-accepted
+  value wherever the log replays against the concurrent accepted write,
+  and it holds no power over any later fold beyond its own (lamport,
+  peer) fold rank — the same bound a persisted loser (which this spec
+  mandates persisting) carries: fold outcomes are identical to the
+  record-free history whenever every third write ranks strictly above
+  the recorded operation in Loro's (lamport, peer) order, and only a
+  concurrent lower-ranked write can lose to it
 
 ### Requirement: Entry schema validation rejects by shape only
 For gate-accepted updates, every created or modified entity entry SHALL

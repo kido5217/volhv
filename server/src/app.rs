@@ -10,7 +10,7 @@ use crate::provider::{CompletionMeta, ProviderError, ProviderEvent, SharedProvid
 use crate::store::{Block, BlockDraft, BlockId, BlockKind, BlockStore, StoreError};
 use crate::sync;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{self, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -69,12 +69,27 @@ impl AppState {
         }
     }
 
-    /// Boot the doc service over `store` and wire the provider.
+    /// Boot the doc service over `store` and wire the provider (no
+    /// declared project roots: the opinion lane then accepts no NEW
+    /// project path — see `with_settings`).
     pub async fn open(
         store: Arc<BlockStore>,
         provider: SharedProvider,
     ) -> Result<Self, StoreError> {
-        let service = Arc::new(DocService::open(store.clone()).await?);
+        Self::with_project_roots(store, provider, Vec::new()).await
+    }
+
+    /// `open` with resolved `[projects] roots` (sessions change D1/D3):
+    /// production boot (`serve`) passes `settings.projects.roots`; the
+    /// opinion lane validates project paths against exactly this list.
+    pub async fn with_project_roots(
+        store: Arc<BlockStore>,
+        provider: SharedProvider,
+        project_roots: Vec<std::path::PathBuf>,
+    ) -> Result<Self, StoreError> {
+        let mut service = DocService::open(store.clone()).await?;
+        service.with_project_roots(project_roots);
+        let service = Arc::new(service);
         let (shutdown, _shutdown_anchor) = tokio::sync::watch::channel(false);
         Ok(Self {
             service,
@@ -126,6 +141,7 @@ impl AppState {
             .route("/turn", post(post_turn))
             .route("/blocks", get(get_blocks))
             .route("/blocks/{id}", get(get_block))
+            .route("/debug/context", get(debug_context))
             .with_state(self.clone())
             .merge(sync::router(self.clone()));
         let Some(dist) = web_dist.filter(|d| d.join("index.html").is_file()) else {
@@ -339,8 +355,8 @@ async fn run_turn(state: Arc<AppState>, prompt_id: String) {
     // — provider never called, nothing committed, ephemeral cleared,
     // code-3 broadcast; the committed prompt rides on as an off-path
     // orphan, exactly like a provider-side turn failure.
-    let messages = match context::assemble(&state.store, &prompt_id).await {
-        Ok(messages) => messages,
+    let assembly = match context::assemble(&state.store, &prompt_id).await {
+        Ok(assembly) => assembly,
         Err(e) => {
             tracing::warn!(target: "volhv", prompt_id = %prompt_id, error = %e,
                 "context assembly failed");
@@ -351,6 +367,13 @@ async fn run_turn(state: Arc<AppState>, prompt_id: String) {
             return;
         }
     };
+    // The truncation marker is formatted HERE, at request build — the
+    // assembler returns the drop count as data so `/debug/context` can
+    // report the same assembly without the marker (sessions change D7).
+    let mut messages = assembly.messages;
+    if let Some(dropped) = assembly.dropped {
+        messages.insert(0, context::truncation_marker(dropped));
+    }
     // One monotonic clock (design D3): from generate to first Delta (the
     // provider's own work, pre-stream waits included) and to Done. The
     // provider contributes no timestamps.
@@ -521,6 +544,57 @@ async fn get_blocks(State(state): State<Arc<AppState>>) -> Response {
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     Json(out).into_response()
+}
+
+// ------------------------------------------------------ GET /debug/context
+
+/// The context preview (sessions change D7): run the SAME assembler a real
+/// turn at `parent` runs, and answer with the messages it would send minus
+/// the request-build marker — plus the truncation counts that tell the
+/// caller whether to prefix it. Read-only by construction: the assembler
+/// is a pure store walk; no doc, no provider, no slot.
+#[derive(Deserialize)]
+struct ContextQuery {
+    parent: Option<String>,
+}
+
+async fn debug_context(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ContextQuery>,
+) -> Response {
+    let Some(parent) = q.parent.filter(|p| !p.is_empty()) else {
+        return api_error(StatusCode::NOT_FOUND, "unknown block id");
+    };
+    let assembly = match context::assemble(&state.store, &parent).await {
+        Ok(a) => a,
+        // An unknown id is the prompt-absent case (the walk found no row);
+        // every other refusal is an opaque 500 — chain pathology is not
+        // this endpoint's job to explain to a browser.
+        Err(context::ContextError::PromptAbsent(_)) => {
+            return api_error(StatusCode::NOT_FOUND, "unknown block id");
+        }
+        Err(e) => {
+            tracing::warn!(target: "volhv", parent = %parent, error = %e,
+                "context preview assembly failed");
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "context assembly failed");
+        }
+    };
+    let dropped = assembly.dropped;
+    // ChatMessage's own Serialize keeps the contractual role-first order.
+    let messages = serde_json::to_value(&assembly.messages)
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
+    let Ok(messages) = messages else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "context serialization failed",
+        );
+    };
+    Json(serde_json::json!({
+        "parent": parent,
+        "truncated": { "applied": dropped.is_some(), "dropped": dropped },
+        "messages": messages,
+    }))
+    .into_response()
 }
 
 async fn get_block(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {

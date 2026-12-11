@@ -72,6 +72,53 @@ ops (all ops already known — benign resend) ⇒ inert drop: no persist,
 no relay, no close. Touched containers outside the allow-list (mixed
 included — the whole frame is the unit) ⇒ apply nothing, close
 (preserves today's sever semantics verbatim for content writes).
+**Zero-effect operations take the merge-loser posture (contract
+decision, review rounds 11–12):** a fully-applied operation with no
+observable effect — zero-effect AGAINST THE STATE IT MERGES INTO (a
+same-value write; NOT "no effect in any causal order": the recorded
+op holds its (lamport, peer) fold rank, so a CONCURRENT write ranked
+below it can lose to it — Loro derives lamport from causal depth and
+tie-breaks by peer id, never by wall-clock, so "later in time" does
+not mean "later in fold order" — exactly as a persisted lane loser
+can; round-13 verdict, and the controlled third-write witness pins
+fold-equality for a causally-later third write), materializes
+nothing, removes nothing — is
+indistinguishable from a merge loser at Loro 1.19.1's public surface:
+`ImportStatus` reports peer counter spans, never container targets
+(op-level targets are `pub(crate)` inside loro-internal). What the
+gate CAN read is two observation channels, described separately
+because they see different things (PR #21 round 19): the DIFF-EVENT
+channel fires for insert/update ops whose value takes effect at the
+import's checkout — deletions are the one suppressed container event —
+so it reports even a TRANSIENT off-lane insertion whose net-zero pair
+leaves the final value untouched (the existing-root witness pins this)
+and an insertion that WINS a concurrent fold; what it cannot report is
+an insert the fold ERASES (its value never takes effect — measured,
+the smuggle-twin witness pins the tolerance); the DEEP-VALUE channel compares
+each root's inventory and value before/after the import, catching
+what the diff channel cannot — deletions (no event) and
+materialized-but-valueless roots (inventory moves, no diff). A
+write whose value matches the MERGE TARGET (a same-value write from an
+author whose fork held an older base — PR #21 round 20, thread
+4843202362: "same value" is measured against the target, not the
+author's page; writing the value the author's own replica already
+holds is a TRUE no-op that records nothing anywhere) and a
+fold-erased insertion are the two RECORDED op classes NEITHER channel
+reports, and they are one posture — an op with no effect at merge
+time. The true no-op has no record at all (nothing to report: no diff
+event, no value or inventory delta); a probe fork
+pre-cleared of off-allow-list content still cannot see a recorded
+target-matching op — the clear
+commits at a later Lamport and wins the fold, erasing the op from the
+probe's state too (measured, PR #21 round 11). A fold-erased insert
+likewise records its op but the fold denies it effect (measured, PR #21
+round 19). Severing either class is not implementable at the surface
+the gate reads; tolerating it is safe:
+the operation carries no state delta at merge time, its value is one
+the system already accepted, and its persisted record is behaviorally
+identical to a lane merge loser's — which the spec mandates persisting
+(#581: severing would pend the author's causal chain). The contract decision is recorded in
+the spec delta; the tested posture is the spec, not a deviation from it.
 All-clean-and-inside (the fork phase is the transport/container
 prefilter — no state-dependent checks) ⇒ take the commits guard (with
 the recovery re-check) and run the schema pass (D3) against the live

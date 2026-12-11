@@ -14,14 +14,26 @@ pub fn run(command: SettingsCommand, settings: &Settings) {
 }
 
 /// The spec's display surface: values except the key, which is reported
-/// only as present/absent.
+/// only as present/absent. Project roots are operator-declared anchors,
+/// not secrets (sessions spec: the `volhv settings` surface shows them).
 fn render(settings: &Settings) -> String {
     let key = match &settings.llm.key {
         Some(_) => "present (redacted)",
         None => "absent",
     };
+    let roots = if settings.projects.roots.is_empty() {
+        String::from("(none)")
+    } else {
+        settings
+            .projects
+            .roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     format!(
-        "llm.url = {}\nllm.model_id = {}\nllm.key = {key}\n",
+        "llm.url = {}\nllm.model_id = {}\nllm.key = {key}\nprojects.roots = {roots}\n",
         settings.llm.url, settings.llm.model_id
     )
 }
@@ -45,6 +57,7 @@ mod tests {
             server: crate::settings::ServerSettings {
                 listen: crate::settings::DEFAULT_LISTEN.into(),
             },
+            projects: crate::settings::ProjectsSettings { roots: vec![] },
         }
     }
 
@@ -92,6 +105,7 @@ mod tests {
             server: crate::settings::ServerSettings {
                 listen: crate::settings::DEFAULT_LISTEN.into(),
             },
+            projects: crate::settings::ProjectsSettings { roots: vec![] },
         };
         assert!(render(&s).contains("absent"));
     }
@@ -102,7 +116,8 @@ mod tests {
     /// unchanged; tasks 2.4).
     const GOLDEN_SHOW: &str = "llm.url = https://ai.kido.ws/v1\n\
                                llm.model_id = Qwen3.8-Flash-Next\n\
-                               llm.key = absent\n";
+                               llm.key = absent\n\
+                               projects.roots = (none)\n";
 
     #[test]
     fn golden_output_unchanged_with_and_without_log_section() {
@@ -133,6 +148,24 @@ mod tests {
             GOLDEN_SHOW,
             "[database] must not surface in show"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declared_project_roots_surface_in_show() {
+        // Sessions spec scenario "Declared roots resolve as given": the
+        // `volhv settings` surface displays them.
+        let dir = std::env::temp_dir().join(format!("volhv-roots-show-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("volhv.toml"),
+            "[projects]\nroots = [\"/srv/work\"]\n",
+        )
+        .unwrap();
+        let s = crate::settings::resolve_at(&dir, crate::settings::FileSelection::Default).unwrap();
+        let out = render(&s);
+        assert!(out.contains("projects.roots = /srv/work"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -47,6 +47,7 @@ function harness(opts: { stale?: boolean } = {}) {
   const calls: { url: string; init?: RequestInit }[] = [];
   let staleReason: string | null = null;
   let failurePrompt: string | null = null;
+  let rejectedReason: string | null = null;
   let changes = 0;
   const deps: Deps = {
     fetch: async (input, init) => {
@@ -77,6 +78,7 @@ function harness(opts: { stale?: boolean } = {}) {
       onChange: () => changes++,
       onStaleClient: (r) => (staleReason = r),
       onTurnFailure: (id) => (failurePrompt = id),
+      onOpinionRejected: (r) => (rejectedReason = r),
     },
     "ws://test/ws",
   );
@@ -89,6 +91,9 @@ function harness(opts: { stale?: boolean } = {}) {
     },
     get failurePrompt() {
       return failurePrompt;
+    },
+    get rejectedReason() {
+      return rejectedReason;
     },
     get changes() {
       return changes;
@@ -325,7 +330,12 @@ describe("read + submit wiring", () => {
         fetch: async () => new Response('{"error":"a turn is already in flight"}', { status: 409 }),
         WebSocket: () => fakeSocket() as unknown as WebSocket,
       },
-      { onChange: () => {}, onStaleClient: () => {}, onTurnFailure: () => {} },
+      {
+        onChange: () => {},
+        onStaleClient: () => {},
+        onTurnFailure: () => {},
+        onOpinionRejected: () => {},
+      },
       "ws://test/ws",
     );
     const r = (await client.submit("x", null)) as Extract<

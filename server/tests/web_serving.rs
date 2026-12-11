@@ -9,7 +9,8 @@ use axum::response::Response;
 use server::app::AppState;
 use server::provider::ScriptedProvider;
 use server::settings::{
-    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ServerSettings, Settings,
+    DEFAULT_LISTEN, DatabaseSettings, LlmSettings, LogSettings, ProjectsSettings, ServerSettings,
+    Settings,
 };
 use server::store::BlockStore;
 use std::sync::Arc;
@@ -30,6 +31,7 @@ fn db_settings(path: &std::path::Path) -> Settings {
         server: ServerSettings {
             listen: DEFAULT_LISTEN.into(),
         },
+        projects: ProjectsSettings { roots: vec![] },
     }
 }
 

@@ -83,12 +83,26 @@ pub struct ServerSettings {
     pub listen: String,
 }
 
+/// Compiled default for `[projects]` — sessions change D1/D3: an EMPTY
+/// root list means no project path is authorizable (project creation
+/// refuses; sessions stay usable). Roots are absolute paths declaring
+/// where project folders may live; existence is deliberately NOT
+/// required at resolution — the anchor is consumed by a future fs plane.
+///
+/// No `Default` impl (same discipline as `ServerSettings`): construction
+/// goes through `resolve()` so the value is always the validated one.
+#[derive(Debug)]
+pub struct ProjectsSettings {
+    pub roots: Vec<PathBuf>,
+}
+
 #[derive(Debug)]
 pub struct Settings {
     pub llm: LlmSettings,
     pub log: LogSettings,
     pub database: DatabaseSettings,
     pub server: ServerSettings,
+    pub projects: ProjectsSettings,
 }
 
 /// All violations found in one resolution pass. Messages are synthesized
@@ -217,6 +231,17 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
                 s.rest
                     .keys()
                     .map(|k| format!("unrecognized settings key: server.{k}"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
+    unknown.extend(
+        raw.projects
+            .as_ref()
+            .map(|p| {
+                p.rest
+                    .keys()
+                    .map(|k| format!("unrecognized settings key: projects.{k}"))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default(),
@@ -430,6 +455,87 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
         None => DEFAULT_LISTEN.to_string(),
     };
 
+    // [projects] — sessions change. `roots` is a list of absolute paths;
+    // an absent section, absent key, or empty list resolves to empty
+    // (startable, nothing authorizable). Messages name the dotted key
+    // and the offending index and never echo the value — the settings
+    // error channel must not print operator paths (spec req 4 posture).
+    let rawproj = raw.projects.unwrap_or_default();
+    let roots: Vec<PathBuf> = match rawproj.roots.as_ref() {
+        None => Vec::new(),
+        Some(v) => match v.as_array() {
+            None => {
+                violations.push(format!(
+                    "{display}: projects.roots: expected an array of strings"
+                ));
+                Vec::new()
+            }
+            Some(items) => {
+                let mut roots: Vec<PathBuf> = Vec::new();
+                // Normalized component sequence -> first claiming index.
+                // Collecting components collapses trailing and doubled
+                // separators and `.` segments, so "/a/b/", "/a/b" and
+                // "/a//b" are one folder for the duplicate rule.
+                let mut claimed: HashMap<PathBuf, usize> = HashMap::new();
+                for (i, item) in items.iter().enumerate() {
+                    let Some(s) = item.as_str() else {
+                        violations
+                            .push(format!("{display}: projects.roots[{i}]: expected a string"));
+                        continue;
+                    };
+                    if s.is_empty() {
+                        violations
+                            .push(format!("{display}: projects.roots[{i}]: must not be empty"));
+                        continue;
+                    }
+                    let p = Path::new(s);
+                    if !p.is_absolute() {
+                        violations.push(format!(
+                            "{display}: projects.roots[{i}]: must be an absolute path"
+                        ));
+                        continue;
+                    }
+                    // Rejected at startup, not per write: normalization
+                    // RETAINS `..` components (lexical, no filesystem
+                    // access), so a root like `/srv/work/../projects`
+                    // would match no project path ever — containment
+                    // compares component sequences, and a retained `..`
+                    // never appears in a written path. Failing here puts
+                    // the operator's typo in the load error instead of
+                    // every subsequent opinion frame.
+                    if p.components().any(|c| c == std::path::Component::ParentDir) {
+                        violations.push(format!(
+                            "{display}: projects.roots[{i}]: must not contain `..` components"
+                        ));
+                        continue;
+                    }
+                    // Bytes the project-path grammar forbids can never
+                    // match: `split_path` rejects any project path
+                    // containing `\` (Windows separator ambiguity) or NUL,
+                    // so a root holding either is inert — startup succeeds
+                    // yet no project can ever claim it. Fail at startup,
+                    // naming the index (never echoing the value).
+                    if s.contains('\\') || s.contains('\0') {
+                        violations.push(format!(
+                            "{display}: projects.roots[{i}]: must not contain `\\` or NUL bytes"
+                        ));
+                        continue;
+                    }
+                    let norm: PathBuf = p.components().collect();
+                    if let Some(j) = claimed.get(&norm) {
+                        violations.push(format!(
+                            "{display}: projects.roots[{i}]: duplicates projects.roots[{j}]"
+                        ));
+                        continue;
+                    }
+                    claimed.insert(norm.clone(), i);
+                    roots.push(norm);
+                }
+                roots
+            }
+        },
+    };
+
     if !violations.is_empty() {
         return Err(SettingsError { violations });
     }
@@ -443,6 +549,7 @@ pub(crate) fn resolve_at(cwd: &Path, selection: FileSelection) -> Result<Setting
         },
         database: DatabaseSettings { url: database_url },
         server: ServerSettings { listen },
+        projects: ProjectsSettings { roots },
     })
 }
 
@@ -702,6 +809,16 @@ struct RawFile {
     log: Option<RawLog>,
     database: Option<RawDatabase>,
     server: Option<RawServer>,
+    projects: Option<RawProjects>,
+    #[serde(flatten)]
+    rest: HashMap<String, toml::Value>,
+}
+
+/// Deliberately NOT `Debug` (same reason as `RawLlm`).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawProjects {
+    roots: Option<toml::Value>,
     #[serde(flatten)]
     rest: HashMap<String, toml::Value>,
 }
@@ -842,6 +959,7 @@ mod tests {
             server: ServerSettings {
                 listen: DEFAULT_LISTEN.into(),
             },
+            projects: ProjectsSettings { roots: vec![] },
         };
         let dbg = format!("{settings:?}");
         assert!(!dbg.contains("SENTINEL-B-value"));
@@ -1714,6 +1832,151 @@ mod tests {
             assert!(msg.contains(needle), "{needle} missing from: {msg}");
         }
         assert_eq!(e.violations.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn projects_absent_resolves_empty_and_startable() {
+        // Spec scenario "Default is empty and startable": no section, an
+        // empty roots list, and an empty section all resolve to no roots
+        // — project creation will refuse, but startup must not.
+        let dir = fixture_dir("proj-absent");
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert!(s.projects.roots.is_empty());
+        std::fs::write(dir.join("volhv.toml"), "[projects]\n").unwrap();
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert!(s.projects.roots.is_empty());
+        std::fs::write(dir.join("volhv.toml"), "[projects]\nroots = []\n").unwrap();
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert!(s.projects.roots.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declared_roots_resolve_normalized_and_need_no_existence() {
+        // Spec scenario "Declared roots resolve as given", plus the two
+        // grammar corners: trailing/doubled separators normalize away
+        // (comparison is component-wise) and no filesystem access is
+        // made — these paths do not exist on this machine.
+        let dir = with_config(
+            "proj-declared",
+            "[projects]\nroots = [\"/srv/work\", \"/srv/second/\", \"/\"]\n",
+        );
+        let s = resolve_at(&dir, FileSelection::Default).unwrap();
+        assert_eq!(
+            s.projects.roots,
+            vec![
+                PathBuf::from("/srv/work"),
+                PathBuf::from("/srv/second"),
+                PathBuf::from("/"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roots_not_an_array_fails() {
+        let dir = with_config("proj-shape", "[projects]\nroots = \"/srv/SENTINEL-PR\"\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("projects.roots: expected an array of strings"),
+            "{msg}"
+        );
+        assert!(!msg.contains("SENTINEL-PR"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_string_root_entry_names_index_without_echoing() {
+        let dir = with_config("proj-type", "[projects]\nroots = [\"/ok\", 4242]\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("projects.roots[1]: expected a string"),
+            "{msg}"
+        );
+        assert!(!msg.contains("4242"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_root_entry_fails() {
+        let dir = with_config("proj-empty", "[projects]\nroots = [\"\"]\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("projects.roots[0]: must not be empty"),
+            "{msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_root_refused_naming_index_without_echoing() {
+        // Spec scenario "Relative root refused at startup".
+        let dir = with_config("proj-rel", "[projects]\nroots = [\"work/stuff\"]\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("projects.roots[0]: must be an absolute path"),
+            "{msg}"
+        );
+        assert!(!msg.contains("work/stuff"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_component_root_refused_at_startup() {
+        // A retained `..` would match no project path ever (containment
+        // is component-wise and written paths carry no `..`), so the
+        // typo fails at load — naming the index, echoing no path.
+        let dir = with_config(
+            "proj-parent",
+            "[projects]\nroots = [\"/srv/work/../projects\"]\n",
+        );
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("projects.roots[0]: must not contain `..` components"),
+            "{msg}"
+        );
+        assert!(!msg.contains("/srv/work"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_after_normalization_refused() {
+        // "/a/b/", "/a//b" and "/a/b" name ONE folder: the later claims
+        // fail, naming both indices, echoing no path.
+        let dir = with_config(
+            "proj-dup",
+            "[projects]\nroots = [\"/a/b\", \"/a/b/\", \"/a//b\", \"/a/c\"]\n",
+        );
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("projects.roots[1]: duplicates projects.roots[0]"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("projects.roots[2]: duplicates projects.roots[0]"),
+            "{msg}"
+        );
+        assert!(!msg.contains("/a/b"), "{msg}");
+        assert_eq!(e.violations.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_key_in_projects_names_the_dotted_path() {
+        let dir = with_config("proj-typo", "[projects]\nrooots = [\"/ok\"]\n");
+        let e = resolve_at(&dir, FileSelection::Default).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("unrecognized settings key: projects.rooots"),
+            "{msg}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
