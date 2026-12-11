@@ -78,7 +78,7 @@ fn fresh_ulid() -> String {
     generator.generate().unwrap().to_string()
 }
 
-/// The block-derived message list alone (the sessions D7 reshape moved
+/// The block-derived message list alone (the sessions D6 reshape moved
 /// the truncation marker out of the assembler return — tests that do not
 /// care about the cap read the list through here).
 async fn assembled(store: &BlockStore, id: &str) -> Vec<ChatMessage> {
@@ -418,7 +418,7 @@ async fn over_cap_chain_with_a_bad_dropped_ancestor_still_refuses() {
     }
 }
 
-// ---------- sessions D7: the preview endpoint == the live request ----------
+// ---------- sessions D6: the preview endpoint == the live request ----------
 
 async fn post_turn(state: &Arc<AppState>, body: String) -> Response {
     state
@@ -686,7 +686,7 @@ async fn chain_over_the_cap_drops_the_oldest_with_a_marker() {
     let overflow = MAX_CONTEXT_MESSAGES + 8;
     let tip = chain(&store, overflow).await;
     let assembly = assemble(&store, &tip).await.unwrap();
-    // D7 reshape: the assembler returns the KEPT window plus the drop
+    // D6 reshape: the assembler returns the KEPT window plus the drop
     // count as data — the marker is the requester's prefix at request
     // build (`truncation_marker`), asserted here for its exact shape and
     // at the live-request site by the http_api witnesses.

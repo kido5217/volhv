@@ -369,7 +369,7 @@ async fn run_turn(state: Arc<AppState>, prompt_id: String) {
     };
     // The truncation marker is formatted HERE, at request build — the
     // assembler returns the drop count as data so `/debug/context` can
-    // report the same assembly without the marker (sessions change D7).
+    // report the same assembly without the marker (sessions change D6).
     let mut messages = assembly.messages;
     if let Some(dropped) = assembly.dropped {
         messages.insert(0, context::truncation_marker(dropped));
@@ -548,7 +548,7 @@ async fn get_blocks(State(state): State<Arc<AppState>>) -> Response {
 
 // ------------------------------------------------------ GET /debug/context
 
-/// The context preview (sessions change D7): run the SAME assembler a real
+/// The context preview (sessions change D6): run the SAME assembler a real
 /// turn at `parent` runs, and answer with the messages it would send minus
 /// the request-build marker — plus the truncation counts that tell the
 /// caller whether to prefix it. Read-only by construction: the assembler

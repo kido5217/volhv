@@ -556,10 +556,7 @@ async fn race_fold_erased_offlane_smuggle_verdict_matches_observation() {
     let mut rx = svc.subscribe_frames();
     svc.doc().set_peer_id(u64::MAX - 1).unwrap();
     let seed = "block-seed-000000000000aa";
-    svc.doc()
-        .get_map("parents")
-        .insert(seed, "base")
-        .unwrap();
+    svc.doc().get_map("parents").insert(seed, "base").unwrap();
     svc.doc().commit();
     let client = Rep::new();
     client
@@ -586,7 +583,10 @@ async fn race_fold_erased_offlane_smuggle_verdict_matches_observation() {
     let (frame, want) = client.stage_tracking(|doc| {
         doc.set_peer_id(1).unwrap();
         doc.get_map("sessions")
-            .insert("01SESSIONERASEDTWINAAAAAAA", session_body("Erased").as_str())
+            .insert(
+                "01SESSIONERASEDTWINAAAAAAA",
+                session_body("Erased").as_str(),
+            )
             .unwrap();
         doc.get_map("parents")
             .insert(seed, "smuggled-value")
@@ -652,7 +652,11 @@ async fn race_fold_erased_offlane_smuggle_verdict_matches_observation() {
         Some("holder-value"),
         "the fold keeps the holder's value — the smuggle changed nothing live",
     );
-    assert_eq!(deep_root(&svc.doc(), "parents"), parents_before, "root value-stable");
+    assert_eq!(
+        deep_root(&svc.doc(), "parents"),
+        parents_before,
+        "root value-stable"
+    );
     assert_ne!(
         svc.doc().state_frontiers(),
         frontiers_before,
@@ -660,7 +664,11 @@ async fn race_fold_erased_offlane_smuggle_verdict_matches_observation() {
          recorded — persistence, not invisibility, is the tolerance)"
     );
     let got = drain_updates(&mut rx);
-    assert_eq!(got.len(), 1, "the tolerated frame relays like any applied one");
+    assert_eq!(
+        got.len(),
+        1,
+        "the tolerated frame relays like any applied one"
+    );
     assert_eq!(got[0], frame[..], "relay is byte-exact");
 }
 
@@ -2410,8 +2418,7 @@ mod ws {
         // delta-driven, so a frozen delta accrues exactly zero tokens —
         // the burst boundary depends on nothing but the frame count.
         let epoch = std::time::Instant::now();
-        let clock: Arc<dyn (Fn() -> std::time::Instant) + Send + Sync> =
-            Arc::new(move || epoch);
+        let clock: Arc<dyn (Fn() -> std::time::Instant) + Send + Sync> = Arc::new(move || epoch);
         let (addr, server) = serve_clocked(&dir, Some(clock)).await;
         let (mut a, a_doc) = join(addr).await;
         // PR #21 round 19 (Minor): the clean peer joins BEFORE the
@@ -2433,10 +2440,7 @@ mod ws {
         // frames already queued through the gate.
         let (b_frame, b_want) = rep_b.stage_tracking(|doc| {
             doc.get_map("sessions")
-                .insert(
-                    "01SESSIONCTRLSPAREDAAAAAA",
-                    session_body("CtrlSpared"),
-                )
+                .insert("01SESSIONCTRLSPAREDAAAAAA", session_body("CtrlSpared"))
                 .unwrap();
         });
         let mut b_sent = false;
@@ -2598,10 +2602,7 @@ mod ws {
         // silent socket breaches the deadline.
         let (b2_frame, b2_want) = rep_b.stage_tracking(|doc| {
             doc.get_map("sessions")
-                .insert(
-                    "01SESSIONCTRLSPAREDAAAAAB",
-                    session_body("CtrlSpared2"),
-                )
+                .insert("01SESSIONCTRLSPAREDAAAAAB", session_body("CtrlSpared2"))
                 .unwrap();
         });
         let mut f = vec![TAG_UPDATE];
@@ -2631,9 +2632,10 @@ mod ws {
                             .doc
                             .frontiers_to_vv(&rep_b.doc.state_frontiers())
                             .unwrap_or_default();
-                        if b2_want.iter().all(|id| {
-                            vv.get(&id.peer).is_some_and(|c| *c > id.counter)
-                        }) {
+                        if b2_want
+                            .iter()
+                            .all(|id| vv.get(&id.peer).is_some_and(|c| *c > id.counter))
+                        {
                             return true;
                         }
                     }

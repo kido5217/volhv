@@ -13,7 +13,7 @@
 //! state-vector bytes; `0x02 update` = raw Loro update export bytes; `0x03
 //! ephemeral` = raw EphemeralStore encode bytes (group 5); `0x04 err` = `u8
 //! code` + UTF-8 reason, codes 1 version-mismatch / 2 protocol-violation /
-//! 3 turn-failure / 4 opinion-schema-violation (sessions change D6: the
+//! 3 turn-failure / 4 opinion-schema-violation (sessions change D4: the
 //! frame is rejected, the connection stays).
 //!
 //! Post-hello, `0x02` is the ONE frame kind a peer may send, and only via
@@ -46,7 +46,7 @@ pub const TAG_EPHEMERAL: u8 = 0x03;
 pub const TAG_ERR: u8 = 0x04;
 
 /// `err` codes (D6): 1–2 sever, 3 is a broadcast survivors receive, 4
-/// rejects one opinion frame while the connection stays (sessions D6).
+/// rejects one opinion frame while the connection stays (sessions D4).
 pub const ERR_VERSION_MISMATCH: u8 = 1;
 pub const ERR_PROTOCOL: u8 = 2;
 pub const ERR_TURN_FAILURE: u8 = 3;
@@ -554,7 +554,7 @@ async fn run_peer(
                 // this one — the echo is the commit ack (D4).
                 OpinionAction::Keep => continue,
                 // err frame without close (code-4: the client discards the
-                // staged op, the connection stays — D6).
+                // staged op, the connection stays — D4).
                 OpinionAction::Notice { code, reason } => {
                     if tx.send(PeerControl::Notice { code, reason }).await.is_err() {
                         break;
@@ -624,7 +624,7 @@ enum PeerControl {
     /// Send the typed err frame, then sever — err-before-close per D6.
     Sever { code: u8, reason: String },
     /// Send the typed err frame and KEEP the connection (code-4 opinion
-    /// rejections; D6: the frame fails, the connection survives).
+    /// rejections; D4: the frame fails, the connection survives).
     Notice { code: u8, reason: String },
     /// Peer-initiated end: close quietly.
     Bye,

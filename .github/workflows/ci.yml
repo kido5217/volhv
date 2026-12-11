@@ -24,6 +24,9 @@ jobs:
       - name: Clippy (deny warnings)
         run: nix develop --command cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Cargo formatting
+        run: nix develop --command cargo fmt --check --manifest-path server/Cargo.toml --all
+
       - name: Cargo tests
         run: nix develop --command cargo test --workspace
 

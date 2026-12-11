@@ -1185,7 +1185,7 @@ impl OpinionVerdict {
 pub enum DocOpinionError {
     /// Protocol violation against current live state: sever.
     Sever(String),
-    /// Schema violation: reject, connection stays open (D6 code-4).
+    /// Schema violation: reject, connection stays open (D4 code-4).
     Schema(String),
     /// Store persist failed and the doc was rewound from the log — the
     /// frame may be retried; connection stays open.
@@ -1197,8 +1197,29 @@ pub enum DocOpinionError {
     /// the frame's verdict — the connection severs with code 2 (the
     /// client's reconnect-resync-retry posture) and the staged ops
     /// survive; NOT a code-4, whose client behavior is to DISCARD valid
-    /// work. D6 reserves 4 for shape verdicts the gate REACHED.
+    /// work. D4 reserves 4 for shape verdicts the gate REACHED.
     Fault(String),
+}
+
+impl std::fmt::Display for DocOpinionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sever(r) => write!(f, "opinion lane protocol violation: {r}"),
+            Self::Schema(r) => write!(f, "opinion schema violation: {r}"),
+            Self::Persist(e) => write!(f, "opinion persist failed: {e}"),
+            Self::Recovery(r) => write!(f, "opinion lane recovery posture: {r}"),
+            Self::Fault(r) => write!(f, "opinion lane server fault: {r}"),
+        }
+    }
+}
+
+impl std::error::Error for DocOpinionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Persist(e) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 /// Outcome vocabulary of the guard-held schema pass: a shape verdict
@@ -1802,7 +1823,8 @@ fn frame_entry_paths(
 /// Rules: absolute (leading `/`); a single trailing `/` is NORMALIZED
 /// away (D3: `/a/b` = `/a/b/` — compared component-wise); no other empty
 /// components (no `//`); no `.` or `..` segments; no NUL; at least one
-/// named component. Rooted strictly below a settings root by whole components
+/// named component. Rooted at or strictly below a settings root (exact
+/// match or true descendant) by whole components
 /// (a string prefix is not containment — `/srv/wo` must not admit
 /// `/srv/work/x`). Existence is NOT checked: a project path may be created
 /// before anything exists on disk (spec scenario).
