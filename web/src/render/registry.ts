@@ -1,0 +1,54 @@
+// lang → lazy renderer module (design D2/D3): one Map of dynamic-import
+// thunks, so Vite splits each engine into its own self-hosted chunk and
+// first paint never waits on one. The registry is mutable for tests (stub
+// renderers register alongside the real four — design D7) and counts loader
+// calls so tests can prove "a fence-free page loads zero renderer chunks".
+
+import type { RendererLoader } from "./types";
+
+export const RENDERED_LANGS = ["mermaid", "chart", "svg", "dot"] as const;
+export type RenderedLang = (typeof RENDERED_LANGS)[number];
+
+// Populated by pipeline.ts in task 3.1 (the dynamic `import()` thunks must
+// be there for Vite to split them into per-renderer chunks).
+const loaders = new Map<string, RendererLoader>();
+
+// One loaded module per lang: a loader call happens at most once per lang
+// per page load, so `rendererImportCount` counts real chunk fetches.
+const loaded = new Map<string, RendererLoader | Pick<import("./types").RendererModule, "render">>();
+
+let importCount = 0;
+
+export function isRegisteredLang(lang: string | null | undefined): lang is string {
+  return lang !== null && lang !== undefined && loaders.has(lang);
+}
+
+/** Test seam (D7): register/replace a lang's loader (pass null to remove). */
+export function registerRenderer(lang: string, loader: RendererLoader | null): void {
+  if (loader === null) loaders.delete(lang);
+  else loaders.set(lang, loader);
+  loaded.delete(lang);
+}
+
+export function rendererImportCount(): number {
+  return importCount;
+}
+
+/** Load the renderer module for `lang`, counting and memoizing loader calls.
+ * Throws for unregistered langs (the hydrator only calls it for stamped
+ * placeholders whose class IS registered). */
+export async function loadRenderer(lang: string): Promise<Pick<import("./types").RendererModule, "render">> {
+  const memo = loaded.get(lang);
+  if (memo !== undefined && "render" in memo) return memo as Pick<import("./types").RendererModule, "render">;
+  const loader = loaders.get(lang);
+  if (loader === undefined) throw new Error(`no renderer registered for "${lang}"`);
+  importCount++;
+  const mod = await loader();
+  loaded.set(lang, mod);
+  return mod;
+}
+
+/** pipeline.ts wires the four built-in langs (called once at module load). */
+export function setBuiltinLoaders(entries: Record<RenderedLang, RendererLoader>): void {
+  for (const lang of RENDERED_LANGS) loaders.set(lang, entries[lang]);
+}

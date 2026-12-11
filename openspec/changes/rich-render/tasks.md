@@ -2,7 +2,7 @@
 
 ## 1. Dependencies and skeleton
 
-- [ ] 1.1 Add the grounded deps (proposal list, current npm versions)
+- [x] 1.1 Add the grounded deps (proposal list, current npm versions)
       via pnpm, plus devDep `jsdom`; scaffold `web/src/render/` with
       typed placeholder modules (wired by tasks 2–3); commit the
       lockfile; `tsc --noEmit && vite build` green; `pnpm why katex`
