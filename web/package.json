@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && node scripts/scan-dist.mjs",
+    "build": "tsc --noEmit && vite build && node scripts/check-chunk-split.mjs && node scripts/scan-dist.mjs",
     "test": "vitest run"
   },
   "dependencies": {

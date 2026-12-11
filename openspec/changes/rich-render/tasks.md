@@ -12,7 +12,7 @@
 
 ## 2. Sanitization core
 
-- [ ] 2.1 `web/src/render/sanitize.ts`: `htmlProfile` + `svgProfile`
+- [x] 2.1 `web/src/render/sanitize.ts`: `htmlProfile` + `svgProfile`
       per design D4 (shared hooks: `on*` attrs, `javascript:` URIs,
       and the fetch-channel URL scrub over both profiles — CSS
       anywhere, URL-bearing attributes everywhere, the one exception
@@ -52,7 +52,7 @@
 
 ## 3. Pipeline + router
 
-- [ ] 3.1 Build the unified pipeline (remark-parse + gfm + math +
+- [x] 3.1 Build the unified pipeline (remark-parse + gfm + math +
       directive → router → `remark-rehype` bridge
       (`allowDangerousHtml` off) → `rehype-katex` (`output: "html"`)
       → highlight → stringify → `htmlProfile`); the router stamps
@@ -61,7 +61,7 @@
       custom bridge handler; registry maps lang → lazy module import.
       Check: `vite build` output listing shows a per-renderer chunk
       for each engine (none bundled into the main chunk).
-- [ ] 3.2 Wire `main.ts`: committed blocks and the transient pane call
+- [x] 3.2 Wire `main.ts`: committed blocks and the transient pane call
       `renderInto(el, text)` instead of `textContent` (the host
       becomes a `div` — block-level markdown is invalid inside the
       current `<p>`). Check: vitest routing tests — registered langs

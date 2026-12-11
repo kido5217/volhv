@@ -7,7 +7,9 @@
 // Inertness rule (design D7): every piece of entity text is peer-authored
 // opinion — names, titles, paths, preview messages reach the DOM ONLY
 // through textContent/createTextNode (see src/inspect.ts). Nothing here
-// ever assigns innerHTML.
+// ever assigns innerHTML. The one exception is model block text, which
+// goes through renderMessage (src/render): its output is htmlProfile-
+// sanitized by the shared gate, never raw.
 
 import {
   renderInspector,
@@ -25,6 +27,7 @@ import {
   type Entity,
   type SessionEntry,
 } from "./sessions";
+import { renderMessage } from "./render";
 import { wireSpaceActivation } from "./spaceActivation";
 import { ulid } from "./ulid";
 import {
@@ -127,8 +130,13 @@ function blockCard(
   const label = document.createElement("span");
   label.className = "kind";
   label.textContent = block.kind;
-  const text = document.createElement("p");
-  text.textContent = block.payload.text ?? JSON.stringify(block.payload);
+  // Committed model text renders through the shared pipeline (task 3.2):
+  // the host is a div (block-level markdown is invalid inside <p>), and
+  // {memo: true} lets a rebuild of unchanged text re-insert the memoized
+  // sanitized HTML without re-running the pipeline (design D5).
+  const text = document.createElement("div");
+  text.className = "block-text";
+  renderMessage(text, block.payload.text ?? JSON.stringify(block.payload), { memo: true });
   card.append(label, text);
   // Session badges: this block lies on those sessions' tip chains
   // (derived, never stored — design D7). Tombstoned sessions keep their
@@ -188,8 +196,12 @@ function liveCard(partial: string): HTMLElement {
   const label = document.createElement("span");
   label.className = "kind";
   label.textContent = "streaming";
-  const text = document.createElement("p");
-  text.textContent = partial;
+  // The transient pane: repair pre-pass for the open fence (task 5.1
+  // lands the pre-pass itself; the flag already routes the streaming
+  // stamp), no memo — the text moves every batch (design D5).
+  const text = document.createElement("div");
+  text.className = "block-text";
+  renderMessage(text, partial, { repair: true });
   const dot = document.createElement("span");
   dot.className = "pulse";
   card.append(label, text, dot);
