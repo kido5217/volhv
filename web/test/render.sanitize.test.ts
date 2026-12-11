@@ -1,0 +1,355 @@
+// Task 2.1 — sanitization core. The adversarial fixture set from the task
+// text: executable traces, the three content-empty svg shapes (pinning D2's
+// content-emptiness triggers, RECURSIVE and whitespace-blind), the egress
+// channel set (probed open on bare dompurify 3.5.1 profiles), and the
+// positive controls that must survive untouched.
+
+// @vitest-environment jsdom
+import { describe, expect, test } from "vitest";
+import { sanitizeHtml, sanitizeSvg } from "../src/render/sanitize";
+import { isContentEmpty } from "../src/render/emptiness";
+
+function parse(html: string): Element {
+  const host = document.createElement("div");
+  host.innerHTML = html;
+  const first = host.firstElementChild;
+  if (first === null) throw new Error("fixture sanitized to nothing — expected an element");
+  return first;
+}
+
+/** Walk the sanitized DOM: no event-handler attribute, no javascript: URI,
+ * no absolute/protocol-relative URL anywhere a browser could fetch it from
+ * (attribute values + CSS text), no script element. Anchor hrefs in
+ * htmlProfile output are exempted by the caller passing `allowAnchors`. */
+function assertInert(clean: string, opts: { allowAnchors?: boolean } = {}): void {
+  const host = document.createElement("div");
+  host.innerHTML = clean;
+  for (const el of Array.from(host.querySelectorAll("*"))) {
+    expect(el.tagName.toUpperCase()).not.toBe("SCRIPT");
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      expect(name.startsWith("on")).toBe(false);
+      expect(name).not.toBe("javascript");
+      const value = attr.value;
+      if (/^\s*javascript\s*:/i.test(value)) throw new Error(`javascript: URI survived on ${name}`);
+      const exempt =
+        (opts.allowAnchors === true && el.tagName === "A" && name === "href") ||
+        name === "xmlns" ||
+        name.startsWith("xmlns:") ||
+        // data: targets and relative/# refs are allowed survivors; scan for
+        // the FETCHABLE shapes only.
+        /^(?:data:|#|\/(?!\/)|[^:/?#]*$)/i.test(value.trim());
+      if (exempt) continue;
+      const fetchable = value.match(/https?:\/\/|\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+/i);
+      expect(fetchable, `attribute ${name}="${value}" on <${el.tagName.toLowerCase()}>`).toBeNull();
+    }
+    if (el.tagName.toUpperCase() === "STYLE") {
+      const css = el.textContent ?? "";
+      expect(css).not.toMatch(/https?:\/\//i);
+      expect(css).not.toMatch(/\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+/i);
+    }
+  }
+}
+
+describe("executable trace is stripped (both profiles)", () => {
+  test("script tag in html: element gone, text flattened, nothing executed", () => {
+    const w = window as unknown as Record<string, unknown>;
+    const clean = sanitizeHtml("<p>hi</p><script>window.__pwn1=1</script>");
+    assertInert(clean, { allowAnchors: true });
+    expect(clean).not.toContain("<script");
+    const host = document.createElement("div");
+    host.innerHTML = clean;
+    expect(host.querySelector("script")).toBeNull();
+    expect(host.textContent).toContain("hi");
+    expect(w.__pwn1).toBeUndefined();
+  });
+
+  test("img onerror: handler dropped, data: src survives", () => {
+    const w = window as unknown as Record<string, unknown>;
+    const clean = sanitizeHtml('<img src="data:image/png;base64,AAA" alt="d" onerror="window.__pwn2=1">');
+    assertInert(clean, { allowAnchors: true });
+    const img = parse(clean);
+    expect(img.getAttribute("onerror")).toBeNull();
+    expect(img.getAttribute("src")).toBe("data:image/png;base64,AAA");
+    expect(w.__pwn2).toBeUndefined();
+  });
+
+  test("SVG script + javascript: href dropped under svgProfile", () => {
+    const clean = sanitizeSvg(
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>window.__pwn3=1</script>' +
+        '<a href="javascript:window.__pwn3=1"><text>x</text></a></svg>',
+    );
+    assertInert(clean);
+    expect(clean).not.toContain("__pwn3");
+    const host = document.createElement("div");
+    host.innerHTML = clean;
+    expect(host.querySelector("script")).toBeNull();
+    expect((window as unknown as Record<string, unknown>).__pwn3).toBeUndefined();
+  });
+
+  test("MathML mutation probe: foreign namespace gone under htmlProfile", () => {
+    const clean = sanitizeHtml(
+      '<p><math><mtext><table><mglyph><style><!--</style><img src=x onerror="window.__pwn4=1">',
+    );
+    assertInert(clean, { allowAnchors: true });
+    const host = document.createElement("div");
+    host.innerHTML = clean;
+    expect(host.querySelector("math, mtext, mglyph")).toBeNull();
+    expect(host.querySelector("[onerror]")).toBeNull();
+    expect((window as unknown as Record<string, unknown>).__pwn4).toBeUndefined();
+  });
+
+  test("MathML never enters the svgProfile surface either", () => {
+    const clean = sanitizeSvg('<svg><math><mtext>t</mtext></math><rect width="9" height="9"/></svg>');
+    assertInert(clean);
+    const host = document.createElement("div");
+    host.innerHTML = clean;
+    expect(host.querySelector("math, mtext")).toBeNull();
+    expect(host.querySelector("rect")).not.toBeNull();
+  });
+
+  test("<embed>/<object> controls: gone under BOTH profiles", () => {
+    const probe = '<embed src="//evil.example/e.swf"><object data="http://evil.example/o"></object>';
+    for (const clean of [sanitizeHtml(probe), sanitizeSvg(probe)]) {
+      const host = document.createElement("div");
+      host.innerHTML = clean;
+      expect(host.querySelector("embed, object")).toBeNull();
+      expect(clean).not.toContain("evil.example");
+    }
+  });
+});
+
+describe("the three content-empty svg shapes (D2 triggers)", () => {
+  // Shape 1 — rootless and content-free: byte-empty after sanitize (probed).
+  test("rootless content-free fragment is byte-empty", () => {
+    expect(sanitizeSvg("<script>evil()</script>")).toBe("");
+    expect(sanitizeSvg("<foreignObject><b>hi</b></foreignObject>")).toBe("");
+  });
+
+  // Shape 2 — root-wrapped forbidden children always leave the root (probed);
+  // the trigger is content-emptiness, never byte-emptiness alone.
+  test("root-wrapped foreignObject / animate-family / set-only fences", () => {
+    const shapes = [
+      "<svg><foreignObject><b>hi</b></foreignObject></svg>",
+      '<svg><animate attributeName="href" begin="0s" dur="1s" to="http://evil.example/e"/></svg>',
+      '<svg><set attributeName="fill" to="red" begin="0s"/></svg>',
+    ];
+    for (const src of shapes) {
+      const clean = sanitizeSvg(src);
+      expect(clean).not.toContain("evil.example");
+      expect(clean).toMatch(/^<svg>\s*<\/svg>$/); // root survives, children pruned
+      expect(isContentEmpty(parse(clean))).toBe(true);
+    }
+  });
+
+  test("nested indented foreignObject fence: whitespace residue does NOT count", () => {
+    // Written as a model emits it — indented across lines. Probed residue on
+    // dompurify 3.5.1: "<svg>\n  <g>\n    \n  </g>\n</svg>".
+    const fence =
+      "<svg>\n  <g>\n    <foreignObject><div>x</div></foreignObject>\n  </g>\n</svg>";
+    const clean = sanitizeSvg(fence);
+    // RECURSIVE emptiness: the <g> survives but is wholly unpaintable, and
+    // the whitespace inside it must not count as text.
+    expect(clean).toMatch(/^<svg>\s*<g>[\s]*<\/g>\s*<\/svg>$/);
+    expect(clean.trim()).not.toBe(""); // NOT byte-empty — the trigger is content-emptiness
+    expect(isContentEmpty(parse(clean))).toBe(true);
+  });
+
+  // Shape 3 — the URL-emptied remnant.
+  test("hook-stripped <image> leaves no URL and paints nothing", () => {
+    const clean = sanitizeSvg('<svg><image href="http://evil.example/x.png"/></svg>');
+    expect(clean).not.toContain("evil.example");
+    expect(isContentEmpty(parse(clean))).toBe(true);
+  });
+
+  test("stripped husk: use targets a g whose children were pruned", () => {
+    const clean = sanitizeSvg(
+      '<svg><defs><g id="i"><foreignObject><b>hi</b></foreignObject></g>\n</defs>' +
+        '<use href="#i"/></svg>',
+    );
+    assertInert(clean);
+    // Target survives as a husk (defs/g remain), yet resolves unpaintable.
+    const root = parse(clean);
+    expect(root.querySelector("#i")).not.toBeNull();
+    expect(isContentEmpty(root)).toBe(true);
+  });
+
+  test("mutually-referential use cycle: termination, paints nothing", () => {
+    const clean = sanitizeSvg(
+      '<svg><g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g><use href="#a"/></svg>',
+    );
+    expect(isContentEmpty(parse(clean))).toBe(true);
+  });
+
+  test("dangling use href is empty", () => {
+    expect(isContentEmpty(parse("<svg><use href=\"#nowhere\"/></svg>"))).toBe(true);
+  });
+
+  test("a dangling textPath renders nothing — its text does not count", () => {
+    const src = '<svg><text><textPath href="#nope">abc</textPath></text></svg>';
+    expect(isContentEmpty(parse(src))).toBe(true);
+  });
+});
+
+describe("the emptiness predicate does not false-trigger", () => {
+  test("text-free shape-only graphic is a whole render", () => {
+    expect(isContentEmpty(parse("<svg><path d=\"M0 0 L10 10\"/>"))).toBe(false);
+    expect(isContentEmpty(parse("<svg><path d=\"M0 0 L10 10\"/></svg>"))).toBe(false);
+  });
+
+  test("two live use refs to one paintable symbol both count", () => {
+    const src =
+      '<svg><defs><symbol id="icon"><path d="M0 0h8v8z"/></symbol></defs>' +
+      '<g class="one"><use href="#icon"/></g><g class="two"><use href="#icon"/></g></svg>';
+    const root = parse(src);
+    // Each chain alone: neither sibling's walk may empty the other.
+    expect(isContentEmpty(root.querySelector(".one")!)).toBe(false);
+    expect(isContentEmpty(root.querySelector(".two")!)).toBe(false);
+    expect(isContentEmpty(root)).toBe(false);
+  });
+
+  test("surviving text counts (title/desc settled edge: content-full)", () => {
+    expect(isContentEmpty(parse("<svg><title>circle</title></svg>"))).toBe(false);
+  });
+
+  test("data: image counts as paintable", () => {
+    expect(isContentEmpty(parse('<svg><image href="data:image/png;base64,AAA"/></svg>'))).toBe(false);
+  });
+
+  test("style text is not rendered text", () => {
+    expect(isContentEmpty(parse("<svg><style>.a{fill:red}</style></svg>"))).toBe(true);
+  });
+});
+
+describe("egress channels closed (probed open on the bare profiles)", () => {
+  test("CSS @import url(http://…) in an svg <style>", () => {
+    const clean = sanitizeSvg(
+      '<svg><style>@import url(http://evil.example/x.css);</style><rect width="9" height="9"/></svg>',
+    );
+    expect(clean).not.toContain("evil.example");
+    expect(clean).not.toMatch(/@import/i);
+    expect(parse(clean).querySelector("rect")).not.toBeNull();
+    assertInert(clean);
+  });
+
+  test("style-attribute url(): both profiles", () => {
+    const s = sanitizeSvg('<svg><rect style="background-image:url(http://evil.example/a.png)" width="9" height="9"/></svg>');
+    expect(s).not.toContain("evil.example");
+    const h = sanitizeHtml('<p style="background:url(\'//evil.example/b.png\')">t</p>');
+    expect(h).not.toContain("evil.example");
+    expect(h).toContain(">t</p>");
+    assertInert(s);
+    assertInert(h, { allowAnchors: true });
+  });
+
+  test("paint-attribute url(): fill stripped, graphic survives", () => {
+    const clean = sanitizeSvg('<svg><rect fill="url(http://evil.example/#g)" width="9" height="9"/></svg>');
+    expect(clean).not.toContain("evil.example");
+    expect(parse(clean).querySelector("rect")).not.toBeNull();
+    assertInert(clean);
+  });
+
+  test("<set> SMIL targeting a URL", () => {
+    const clean = sanitizeSvg(
+      '<svg><set attributeName="href" to="http://evil.example" begin="0s"/><text>t</text></svg>',
+    );
+    expect(clean).not.toContain("evil.example");
+    const host = document.createElement("div");
+    host.innerHTML = clean;
+    expect(host.querySelector("set")).toBeNull();
+    expect(host.textContent).toContain("t");
+  });
+
+  test("svg <a href> absolute is dropped (the html-anchor exception is html-only)", () => {
+    const clean = sanitizeSvg('<svg><a href="http://evil.example"><text>t</text></a></svg>');
+    expect(clean).not.toContain("evil.example");
+    const host = document.createElement("div");
+    host.innerHTML = clean;
+    const a = host.querySelector("a");
+    expect(a?.getAttribute("href")).toBeNull();
+    expect(host.textContent).toContain("t");
+  });
+
+  test("svg <image href> absolute stripped, element stands", () => {
+    const clean = sanitizeSvg('<svg><image href="http://evil.example/x.png" width="9" height="9"/></svg>');
+    expect(clean).not.toContain("evil.example");
+    const img = parse(clean).querySelector("image");
+    expect(img).not.toBeNull();
+    expect(img!.getAttribute("href")).toBeNull();
+    expect(img!.getAttribute("xlink:href")).toBeNull();
+  });
+
+  test("markdown img with absolute src: src gone, alt text stands", () => {
+    const clean = sanitizeHtml('<p><img src="http://evil.example/p.png" alt="x"></p>');
+    expect(clean).not.toContain("evil.example");
+    const img = parse(clean).querySelector("img");
+    expect(img).not.toBeNull();
+    expect(img!.getAttribute("src")).toBeNull();
+    expect(img!.getAttribute("alt")).toBe("x");
+  });
+
+  test("protocol-relative src stripped", () => {
+    const clean = sanitizeHtml('<img src="//evil.example/p.png" alt="p">');
+    expect(clean).not.toContain("evil.example");
+  });
+
+  test("srcset: absolute candidate dropped, data: candidate survives", () => {
+    const clean = sanitizeHtml(
+      '<img srcset="http://evil.example/a.png 1x, data:image/gif;base64,R0lGOD 2x" alt="s">',
+    );
+    expect(clean).not.toContain("evil.example");
+    const img = parse(clean);
+    expect(img.tagName.toUpperCase()).toBe("IMG");
+    expect(img.getAttribute("srcset")).toContain("data:image/gif;base64,R0lGOD");
+    expect(img.getAttribute("srcset")).toContain("2x");
+  });
+
+  test("meta refresh content is stripped", () => {
+    const clean = sanitizeHtml('<meta http-equiv="refresh" content="0;url=http://evil.example">');
+    expect(clean).not.toContain("evil.example");
+  });
+});
+
+describe("positive controls survive untouched", () => {
+  test("htmlProfile anchor keeps an absolute href; javascript: still dies", () => {
+    const keep = sanitizeHtml('<a href="https://example.org/page">go</a>');
+    expect(keep).toContain('href="https://example.org/page"');
+    const die = sanitizeHtml('<a href="javascript:alert(1)">go</a>');
+    expect(die).not.toContain("javascript:");
+  });
+
+  test("data: img survives", () => {
+    const clean = sanitizeHtml('<img src="data:image/png;base64,AAA" alt="d">');
+    expect(clean).toContain("data:image/png;base64,AAA");
+  });
+
+  test("#fragment refs survive in both profiles", () => {
+    const svg = sanitizeSvg('<svg><defs><linearGradient id="g"><stop offset="0"/></linearGradient></defs><use href="#g" fill="url(#g)"/></svg>');
+    expect(svg).toContain('href="#g"');
+    expect(svg).toContain("url(#g)");
+    const html = sanitizeHtml('<a href="#sec">jump</a>');
+    expect(html).toContain('href="#sec"');
+  });
+
+  test("xmlns (namespace constants) survive the URL scrub", () => {
+    const svg = sanitizeSvg(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><path d="M0 0"/></svg>',
+    );
+    expect(svg).toContain('xmlns="http://www.w3.org/2000/svg"');
+    expect(svg).toContain("xlink");
+    expect(svg).toContain("http://www.w3.org/1999/xlink");
+  });
+
+  test("relative same-origin src survives", () => {
+    const clean = sanitizeHtml('<img src="/local/x.png" alt="l">');
+    expect(clean).toContain('src="/local/x.png"');
+  });
+
+  test("benign svg renders whole through the full gate", () => {
+    const src = '<svg xmlns="http://www.w3.org/2000/svg"><g><circle cx="5" cy="5" r="4" fill="red"/><text x="0" y="9">hi</text></g></svg>';
+    const clean = sanitizeSvg(src);
+    const root = parse(clean);
+    expect(root.querySelectorAll("circle, text").length).toBe(2);
+    expect(isContentEmpty(root)).toBe(false);
+  });
+});
