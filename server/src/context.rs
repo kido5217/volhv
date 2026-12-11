@@ -88,7 +88,7 @@ impl From<StoreError> for ContextError {
 /// Rendering the marker is the requester's job (`run_turn` prefixes it at
 /// request build; `/debug/context` reports the counts) — the assembly
 /// itself is the same list either way, which is what makes the preview
-/// provably equal to what a real turn sends (sessions change D7).
+/// provably equal to what a real turn sends (sessions change D6).
 #[derive(Debug)]
 pub struct Assembly {
     /// Block-derived messages, root-first, cap applied (marker NOT
