@@ -89,7 +89,7 @@
 
 ## 4. Fence renderers
 
-- [ ] 4.1 `mermaid` (render → svgProfile sanitize → DOM): valid
+- [x] 4.1 `mermaid` (render → svgProfile sanitize → DOM): valid
       diagram renders; invalid shows state `fallback` + reason;
       engine-free guard for the foreignObject ban: sanitize a
       synthetic labeled SVG (svg-text labels survive, a
@@ -101,7 +101,7 @@
       engine-output `<foreignObject` guard (not a silent
       label-less `rendered`); stub-contract test for the engine
       interface.
-- [ ] 4.2 `chart` (vegaLite.validate → `compile` → vega View with
+- [x] 4.2 `chart` (vegaLite.validate → `compile` → vega View with
       rejecting loader, SVG renderer → `View#toSVG()` → `svgProfile`
       sanitize): valid spec renders; malformed JSON and invalid schema
       each fall back naming the reason; a `data.url` fixture and a
@@ -109,7 +109,7 @@
       with `data-render-class="chart"` and
       `data-render-state="fallback"` plus the rejection reason — the
       fetch spy shows zero requests.
-- [ ] 4.3 `svg` fence: parse + svgProfile only; malicious-svg fixture
+- [x] 4.3 `svg` fence: parse + svgProfile only; malicious-svg fixture
       renders stripped, benign renders whole. Check: vitest — the
       malicious fixture renders benign with zero `script` elements;
       wholly content-empty `svg` fences of all three 2.1 shapes
@@ -124,12 +124,12 @@
       graphics; two live `<use href="#icon">` references to one
       paintable `<symbol>` render — chain-scoped marking must not
       let a sibling chain's walk empty the second reference.
-- [ ] 4.4 `dot` via @viz-js/viz (wasm embedded in the engine's own JS
+- [x] 4.4 `dot` via @viz-js/viz (wasm embedded in the engine's own JS
       — probed; no separate `.wasm` asset exists): valid digraph
       renders; garbage falls back. Check: the lazy `dot` chunk sits
       inside scan-dist's JS-text scan set and the byte-scan still
       fails closed and passes; the engine fetches no asset at runtime.
-- [ ] 4.5 Extend `scan-dist.mjs`'s text pass: keep the host-name
+- [x] 4.5 Extend `scan-dist.mjs`'s text pass: keep the host-name
       tripwire, add a generic detector for fetchable `http(s)://` and
       protocol-relative `//host/` URLs, with a per-reason allowlist
       for inert strings (XML namespace constants, engine attribution
