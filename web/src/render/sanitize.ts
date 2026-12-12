@@ -145,6 +145,18 @@ function decodeCssEscapes(value: string): string {
   );
 }
 
+// WHATWG host parsing percent-decodes: `//%65vil.invalid` IS
+// `//evil.invalid` to the resolver (probed: Node URL sends it, and the
+// single-slash `/%65vil.invalid` stays a path — so decoding only AFTER an
+// authority-shaped `//` would be exact, and decoding everywhere is the
+// fail-closed superset: over-rejection costs a rare `%2F%2F…` relative
+// token, under-rejection is egress). Byte-level fold only.
+function percentFold(s: string): string {
+  return s.replace(/%([0-9a-fA-F]{2})/g, (_w: string, h: string) =>
+    String.fromCharCode(parseInt(h, 16)),
+  );
+}
+
 function hasFetchableUrl(value: string): boolean {
   const bare = stripUrlWhitespace(value);
   const decoded = decodeCssEscapes(bare);
@@ -157,16 +169,14 @@ function hasFetchableUrl(value: string): boolean {
   // whitespace/quote/paren/comma.
   const slashed = bare.replace(/\\/g, "/");
   const decSlashed = decoded.replace(/\\/g, "/");
-  return (
-    FETCHABLE_SCHEME.test(bare) ||
-    PROTOCOL_RELATIVE.test(bare) ||
-    FETCHABLE_SCHEME.test(decoded) ||
-    PROTOCOL_RELATIVE.test(decoded) ||
-    PROTOCOL_RELATIVE.test(slashed) ||
-    FETCHABLE_SCHEME.test(slashed) ||
-    PROTOCOL_RELATIVE.test(decSlashed) ||
-    FETCHABLE_SCHEME.test(decSlashed)
-  );
+  const variants = [bare, decoded, slashed, decSlashed];
+  const seen = (v: string) => FETCHABLE_SCHEME.test(v) || PROTOCOL_RELATIVE.test(v);
+  if (variants.some(seen)) return true;
+  // CodeRabbit round-3: `/\%65vil.invalid/x` resolves off-origin although
+  // neither the raw nor the slash-folded form matches `[a-z0-9]` after
+  // `//` — the percent form must pass the same tests after byte decode.
+  if (bare.includes("%") && variants.some((v) => seen(percentFold(v)))) return true;
+  return false;
 }
 
 // Single-pass CSS scrubbing. The previous regex-replace forms were
@@ -183,37 +193,112 @@ class OverBudgetCss extends Error {}
 
 const isWs = (c: string | undefined) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
 
+/** Decode CSS escapes once, keeping a decoded→original index map. The
+ *  scanner FINDS constructs (`url(`, `@import`, `image-set(`, …) in the
+ *  decoded space — CSS tokenizes `image-\73 et(` as the function
+ *  `image-set(`, so a literal search on raw text is bypassable
+ *  (CodeRabbit round-3 F7). Judgement and output splicing stay in the
+ *  original space via `map` / `diAt`; over-detection (an escaped `\28`
+ *  read as `(`) only buys extra scrutiny, never smuggling. */
+function decodeMap(css: string): { low: string; map: number[]; diAt: Int32Array } {
+  const n = css.length;
+  const text: string[] = [];
+  const map: number[] = [];
+  let i = 0;
+  while (i < n) {
+    const c = css[i]!;
+    if (c !== "\\") {
+      text.push(c);
+      map.push(i);
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    let cp = 0;
+    let hexd = 0;
+    while (j < n && hexd < 6 && /[0-9a-fA-F]/.test(css[j]!)) {
+      cp = cp * 16 + parseInt(css[j]!, 16);
+      j += 1;
+      hexd += 1;
+    }
+    if (hexd > 0) {
+      if (j < n && isWs(css[j])) j += 1; // one optional ws terminates the escape
+      const unit = cp === 0 || cp > 0x10ffff ? "\uFFFD" : String.fromCodePoint(cp);
+      for (const ch of unit) {
+        text.push(ch);
+        map.push(i);
+      }
+      i = j;
+      continue;
+    }
+    if (j < n && css[j] !== "\n") {
+      text.push(css[j]!);
+      map.push(i);
+      i = j + 1;
+      continue;
+    }
+    text.push("\\"); // dangling backslash / backslash-newline: kept inert
+    map.push(i);
+    i = j;
+  }
+  const low = text.join("").toLowerCase();
+  const diAt = new Int32Array(n + 1);
+  let di = 0;
+  for (let o = 0; o <= n; o++) {
+    while (di < map.length && map[di]! < o) di += 1;
+    diAt[o] = di;
+  }
+  return { low, map, diAt };
+}
+
 /** One forward scan over a CSS-bearing string handling `@import`,
  *  `url()` tokens, and the string-taking image functions `image-set()`
  *  and `cross-fade()` (with any vendor prefix): all three can name a
  *  fetch target, the last ones taking QUOTED strings, which no url()-only
  *  scrub ever saw (CodeRabbit F7: `image-set("https://evil/p.png" 1x)`
  *  survived — and `background-image` FETCHES on elements with a box,
- *  including HTML spans through the shared html profile). */
+ *  including HTML spans through the shared html profile).
+ *  CodeRabbit round-3: construct discovery runs on the escape-decoded
+ *  lowercase text built ONCE (escaped names like `image-\73 et(` are the
+ *  same constructs to the CSS parser, and per-iteration `slice().
+ *  toLowerCase()` over the shrinking suffix was still quadratic —
+ *  1.23 s measured at 149 KiB of repeated `url(#x)`). */
 function scrubCss(css: string): string {
-  let out = "";
-  let i = 0;
-  let scanned = 0;
   const n = css.length;
+  let scanned = n + 1; // whole-string decode + lowercase count as one linear pass
+  if (scanned > SCAN_BUDGET) throw new OverBudgetCss();
+  const { low, map, diAt } = decodeMap(css);
   const tick = () => {
     scanned += 1;
     if (scanned > SCAN_BUDGET) throw new OverBudgetCss();
   };
+  // A needle absent from the decoded text at cursor di stays absent for
+  // every later (larger) di — memoize so a miss costs ONE suffix scan,
+  // not one per construct occurrence.
+  const absent = new Set<string>();
+  const nextFrom = (needle: string, di: number) => {
+    if (absent.has(needle)) return Infinity;
+    const j = low.indexOf(needle, di);
+    if (j === -1) {
+      absent.add(needle);
+      return Infinity;
+    }
+    return j;
+  };
+  let out = "";
+  let i = 0;
   scan: while (i < n) {
-    const low = css.slice(i).toLowerCase();
-    const next = (needle: string) => {
-      const j = low.indexOf(needle);
-      return j === -1 ? Infinity : j;
-    };
-    const jImport = next("@import");
-    const jUrl = next("url(");
-    const jImg = Math.min(next("image-set("), next("cross-fade("));
+    const di = diAt[i]!;
+    const jImport = nextFrom("@import", di);
+    const jUrl = nextFrom("url(", di);
+    const jImg = Math.min(nextFrom("image-set(", di), nextFrom("cross-fade(", di));
     const jNext = Math.min(jImport, jUrl, jImg);
     if (jNext === Infinity) {
       out += css.slice(i);
       break scan;
     }
-    const at = i + jNext;
+    const at = map[jNext]!; // original-space construct start (>= i: diAt never maps backwards)
+    tick();
     if (jNext === jImg) {
       // Declaration containing the resource function: back to the
       // previous `;`/`{` boundary, forward past the balanced parens to
@@ -241,6 +326,7 @@ function scrubCss(css: string): string {
           const q = c;
           d += 1;
           while (d < n && css[d] !== q) {
+            if (css[d] === "\\") d += 1; // \" is a string byte, not a terminator
             d += 1;
             tick();
           }
@@ -264,7 +350,9 @@ function scrubCss(css: string): string {
     }
     out += css.slice(i, at);
     if (jNext === jImport) {
-      let e = at + 7;
+      // statement scan starts after the decoded construct, at its raw
+      // offset — escaped name bytes (`\40 mport`) make the raw span longer
+      let e = jNext + 7 < map.length ? map[jNext + 7]! : n;
       while (e < n && css[e] !== ";" && css[e] !== "{" && css[e] !== "}") {
         e += 1;
         tick();
@@ -275,7 +363,7 @@ function scrubCss(css: string): string {
       continue scan;
     }
     // url( ws? (quoted | bare) ws? )
-    let k = at + 4;
+    let k = jNext + 4 < map.length ? map[jNext + 4]! : n; // raw offset after the decoded `(`
     while (k < n && isWs(css[k])) {
       k += 1;
       tick();
@@ -286,6 +374,7 @@ function scrubCss(css: string): string {
       const q = css[k]!;
       let e = k + 1;
       while (e < n && css[e] !== q) {
+        if (css[e] === "\\") e += 1; // \" is a string byte, not a terminator
         e += 1;
         tick();
       }
@@ -323,7 +412,7 @@ function scrubCss(css: string): string {
       end = e < n && css[e] === ")" ? e + 1 : e;
     }
     if (!hasFetchableUrl(target)) out += css.slice(at, end);
-    i = Math.max(end, at + 4); // always progress
+    i = Math.max(end, k); // always progress
   }
   return out;
 }

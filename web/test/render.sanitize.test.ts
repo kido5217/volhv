@@ -510,3 +510,58 @@ describe("CodeRabbit round-2: backslash authorities, string-form CSS images, bou
     expect(styleEl).not.toContain("evil"); // untouched linear path carries no URL
   });
 });
+
+describe("CodeRabbit round-3: percent authorities, escaped function names, closed-token linearity", () => {
+  test("percent-encoded backslash authority is rejected; same-origin % paths survive (7655)", () => {
+    // `/\%65vil.invalid/x` resolves to https://evil.invalid/x (WHATWG host
+    // percent-decode, probe-pinned) yet no textual `//`+alnum matches.
+    const hostile = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><image href="/\\%65vil.invalid/x" width="9" height="9"/><rect width="9" height="9"/></svg>`,
+    );
+    expect(hostile.toLowerCase()).not.toContain("vil.invalid");
+    // Positive controls: same-origin paths whose percents decode without
+    // forming an authority must NOT be collateral damage.
+    const keep1 = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><image href="/%41bc/x" width="9" height="9"/><rect width="9" height="9"/></svg>`,
+    );
+    expect(keep1).toContain("/%41bc/x");
+    const keep2 = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><image href="local/%2F%2Fnot-a-host" width="9" height="9"/><rect width="9" height="9"/></svg>`,
+    );
+    expect(keep2).toContain("%2F%2F");
+  });
+
+  test("escaped function name image-\\73 et( is the same construct (7657)", () => {
+    // (Attribute fixtures carry &quot;: a value with raw embedded quotes
+    // ends at the quote in HTML parsing itself. <style> ELEMENT text is
+    // rawtext — raw quotes there ride through to the scrubber whole,
+    // exactly like engine-serialized SVG style content.)
+    const css = `body{background-image:image-\\73 et("https://evil.invalid/p.png" 1x)}`;
+    const styleEl = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><style>${css}</style><rect width="9" height="9"/></svg>`,
+    );
+    expect(styleEl).not.toContain("evil.invalid");
+    const attr = sanitizeHtml(
+      `<span style="background-image:image-\\69 mage-set(&quot;https://evil.invalid/q.png&quot; 1x)">x</span>`,
+    );
+    expect(attr).not.toContain("evil.invalid");
+    // The escaped NAME alone (no fetchable target) is no reason to drop:
+    const benign = sanitizeHtml(
+      `<span style="background-image:image-\\73 et(&quot;/local.png&quot; 1x)">x</span>`,
+    );
+    expect(benign).toContain("/local.png");
+    expect(benign).toContain("image-\\73 et(");
+  });
+
+  test("repeated CLOSED url(#x) tokens scan linearly, not per-suffix (round-3 F6)", () => {
+    // Pre-fix this shape was never budget-tripped (every token resolves)
+    // yet cost a fresh lowercase+search of the shrinking suffix per
+    // token: 1.23 s measured at 149 KiB.
+    const style = "background-image:" + "url(#x)".repeat(21_845); // ~149 KiB
+    const t0 = performance.now();
+    const out = sanitizeHtml(`<span style="${style}">x</span>`);
+    const ms = performance.now() - t0;
+    expect(out).toContain("#x"); // value survives whole — nothing hostile
+    expect(ms).toBeLessThan(150);
+  });
+});

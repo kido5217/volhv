@@ -184,55 +184,61 @@ const ALLOWED = new Map(
 // (CodeRabbit F1) must be recognized as a regex or its trailing slash
 // pair fakes a line-comment and erases the rest of the line, hiding real
 // URL strings. Bare quotes CAN live in real minified regexes (CSV
-// splitters like `/(,(?=(?:(?:[^"]*"){2})*[^"]*$)/`), so the scan is
-// quote-blind: a division immediately followed by a string containing `/`
-// can still be misread as a regex (accepted residual; sanitizer covers
-// the live path, and the self-test pins the handled forms).
+// splitters like `/(,(?=(?:(?:[^"]*"){2})*[^"]*$)/`), so NO single
+// quote-policy tokenizes vendor JS correctly (round-3: quote-blind alone
+// misread `f(a)/"2/3";fetch("//evil…")` as regex+comment and erased the
+// fetch; quote-stopping alone misreads the CSV splitter). The scanner
+// runs BOTH tokenizations and merges per character: text drops only if
+// BOTH readings call it a comment (a URL after ordinary division
+// survives the quote-blind reading's false line-comment — CodeRabbit F1),
+// while regex-body slash noise blanks if EITHER reading recognizes the
+// regex (the quote-aware reading misses real regexes constantly; keeping
+// its view would re-expose `\/\/`-plus-delimiter noise as fake hosts).
+// URL slashes made of two regex DELIMITERS stay visible even to the
+// misreading mode — only body bytes blank.
 const REGEX_OK_AFTER = new Set(["", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^", "/", ")"]);
-function stripJsComments(src) {
-  let out = "";
-  let i = 0;
-  let prev = ""; // last significant char outside strings/comments
+
+/** Tokenizer actions over `src`: 0 = keep, 1 = blank (regex-body
+ *  slash), 2 = drop (comment body). `quoteAware` stops the regex
+ *  close-scan at a quote/backtick (a regex with a bare quote then reads
+ *  as division + strings instead). */
+function jsTokenActions(src, quoteAware) {
   const n = src.length;
+  const act = new Uint8Array(n);
+  let i = 0;
+  let prev = "";
   while (i < n) {
     const c = src[i];
     if (c === "/" && src[i + 1] === "/") {
-      while (i < n && src[i] !== "\n") i += 1;
-      continue; // drop the comment, keep the newline
+      while (i < n && src[i] !== "\n") {
+        act[i] = 2;
+        i += 1;
+      }
+      continue;
     }
     if (c === "/" && src[i + 1] === "*") {
       const end = src.indexOf("*/", i + 2);
-      i = end === -1 ? n : end + 2;
-      out += " ";
+      const stop = end === -1 ? n : end + 2;
+      for (let k = i; k < stop; k += 1) act[k] = 1;
+      i = stop;
       continue;
     }
     if (c === '"' || c === "'" || c === "`") {
-      out += c;
-      i += 1;
+      i += 1; // strings are KEPT (their URLs fetch); just find the end
       while (i < n) {
         if (src[i] === "\\") {
-          out += src.slice(i, i + 2);
           i += 2;
           continue;
         }
-        if (src[i] === c) {
-          out += c;
-          i += 1;
-          break;
-        }
-        if (c !== "`" && src[i] === "\n") {
-          out += "\n";
-          i += 1;
-          break; // unterminated-string safety: don't eat the file
-        }
-        out += src[i];
+        const d = src[i];
         i += 1;
+        if (d === c) break;
+        if (c !== "`" && d === "\n") break; // unterminated-string safety
       }
       prev = c;
       continue;
     }
     if (c === "/" && REGEX_OK_AFTER.has(prev)) {
-      // regex literal? scan for a closing unescaped /
       let j = i + 1;
       let cls = false;
       let ok = false;
@@ -243,6 +249,7 @@ function stripJsComments(src) {
           continue;
         }
         if (d === "\n") break;
+        if (quoteAware && (d === '"' || d === "'" || d === "`")) break;
         if (d === "[") cls = true;
         else if (d === "]") cls = false;
         else if (d === "/" && !cls) {
@@ -252,22 +259,39 @@ function stripJsComments(src) {
         j += 1;
       }
       if (ok) {
-        // Regex-literal BODIES are matchers, never fetch targets: blank
-        // their slashes (`/\/\//g` -> `/____/g`) so escaped-slash noise
-        // can't form `//`. String literals keep their text — string URLs
-        // ARE fetchable and stay detected.
-        const body = src.slice(i, j + 1);
-        out += "/" + body.slice(1, -1).replace(/(?<!\\)\//g, "_").replace(/\\\//g, "\\") + "/";
+        // ALL body slashes blank, escaped or not: `\/` kept verbatim forms
+        // an adjacent `//` against the closing delimiter (old stripper
+        // deleted the escaped slash for the same reason). Body slashes
+        // are matcher bytes, never fetch targets.
+        for (let k = i + 1; k < j; k += 1) {
+          if (src[k] === "/") act[k] = 1; // regex-body slash -> `_`
+        }
         j += 1;
-        while (j < n && /[a-z]/i.test(src[j])) out += src[j++];
+        while (j < n && /[a-z]/i.test(src[j])) j += 1;
         i = j;
         prev = "/";
         continue;
       }
     }
-    out += c;
     if (!/\s/.test(c)) prev = c;
     i += 1;
+  }
+  return act;
+}
+
+function stripJsComments(src) {
+  const a = jsTokenActions(src, false);
+  const b = jsTokenActions(src, true);
+  let out = "";
+  for (let i = 0; i < src.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === 2 && y === 2) continue; // comment under BOTH readings
+    if (x === 1 || y === 1) {
+      out += "_"; // regex-body noise under SOME reading: blank wins over
+      continue; // the other reading's keep (quote-aware misses real
+    } // regexes constantly — keeping those re-exposes `\/\/` noise)
+    out += src[i]; // live text under every reading that judged it
   }
   return out;
 }
@@ -466,6 +490,27 @@ for (const f of textFiles) {
   }
   if (scan('x = /["\']/; fetch("//quote.invalid")').length === 0) {
     console.error("scan-dist self-test: URL after a quote-bearing regex must survive");
+    failed = true;
+  }
+  // Round-3 pins (CodeRabbit F1 residual): URLs after ORDINARY division
+  // must survive — a character drops only when BOTH tokenizations read it
+  // as a comment, so the quote-blind false line-comment after a division
+  // cannot erase the fetch, while regex-body noise still blanks when
+  // EITHER tokenization recognizes the regex.
+  if (!scan('f(a)/"2/3";fetch("//evil.invalid/x")').includes("//evil.invalid/x")) {
+    console.error("scan-dist self-test: division-then-string must not erase a later fetch");
+    failed = true;
+  }
+  if (!scan('a(b)/2;fetch("//evil.invalid/x")').includes("//evil.invalid/x")) {
+    console.error("scan-dist self-test: division must not swallow a fetch via far-slash regex");
+    failed = true;
+  }
+  if (scan('x = s.split(/(,(?=(?:(?:[^"]*"){2})*[^"]*$)/);y=1').length !== 0) {
+    console.error("scan-dist self-test: the bare-quote CSV splitter regex must not produce a hit");
+    failed = true;
+  }
+  if (!scan('if(a)/"x"/.test(s)&&fetch("//evil.invalid")').includes("//evil.invalid")) {
+    console.error("scan-dist self-test: regex containing a quoted slash must still let a fetch through");
     failed = true;
   }
   if (!scan('fetch("//assets.example#icon")').some((u) => u.startsWith("//assets.example"))) {
