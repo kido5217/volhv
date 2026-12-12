@@ -872,17 +872,36 @@ describe("round-7 data-URI payloads are data, not URLs", () => {
   // both style surfaces, quoted and unquoted. It is data: the external
   // authority INSIDE url() still dies.
   test("data: URIs inside CSS url() survive on both surfaces; externals die", () => {
-    const data = "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27/%3E";
+    // The namespace URL itself percent-encoded (%68%74%74%70 = http),
+    // not just the quotes — payload bytes must not be mistaken for a
+    // fetchable authority in any encoding.
+    const data = "data:image/svg+xml,%3Csvg xmlns=%27%68%74%74%70://www.w3.org/2000/svg%27/%3E";
     const inline = sanitizeHtml(`<div style="background-image:url('${data}');fill:red">x</div>`);
-    expect(inline).toContain("data:image/svg+xml");
+    expect(inline.toLowerCase()).toContain("data:image/svg");
+    expect(inline.toLowerCase()).toContain("%68%74%74%70"); // payload kept byte-exact
     const unquoted = sanitizeHtml(`<div style="background:url(${data});color:red">y</div>`);
-    expect(unquoted).toContain("data:image/svg+xml");
+    expect(unquoted.toLowerCase()).toContain("data:image/svg");
     const styleEl = sanitizeSvg(
       `<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{background-image:url(&quot;${data}&quot;)}</style><rect width="9" height="9"/></svg>`,
     );
-    expect(styleEl).toContain("data:image/svg+xml");
-    expect(sanitizeHtml('<div style="background:url(//%31%32%37.0.0.1/x.png);color:red">z</div>')).not.toContain(
-      "127.0.0.1",
+    expect(styleEl.toLowerCase()).toContain("data:image/svg");
+    // Controls assert on the ENCODED bytes — the only form the input
+    // contains — plus the decoded spelling, so the assertion cannot be
+    // vacuous whichever representation the scan might emit.
+    const gone = (s: string) => {
+      expect(s.toLowerCase()).not.toContain("%31%32%37");
+      expect(s).not.toContain("127.0.0.1");
+      expect(s.toLowerCase()).not.toContain("%65vil");
+      expect(s).not.toContain("evil.invalid");
+    };
+    gone(sanitizeHtml('<div style="background:url(//%31%32%37.0.0.1/x.png);color:red">z</div>'));
+    gone(sanitizeHtml('<div style="background:url(//%65vil.invalid/x.png);color:red">z</div>'));
+    gone(sanitizeHtml('<div style="background:url(http://%65vil.invalid/x.png);color:red">z</div>'));
+    gone(sanitizeHtml('<div style="background-image:image-set(\'//%65vil.invalid/a.png\' 1x)">z</div>'));
+    gone(
+      sanitizeSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{background:url(//%65vil.invalid/x.png)}</style><rect/></svg>',
+      ),
     );
   });
 
