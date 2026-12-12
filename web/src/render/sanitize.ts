@@ -224,8 +224,14 @@ function decodeMap(css: string): { low: string; map: number[]; diAt: Int32Array 
     if (hexd > 0) {
       if (j < n && isWs(css[j])) j += 1; // one optional ws terminates the escape
       const unit = cp === 0 || cp > 0x10ffff ? "\uFFFD" : String.fromCodePoint(cp);
-      for (const ch of unit) {
-        text.push(ch);
+      // ONE map entry per UTF-16 code unit (round-4 F7): a supplementary
+      // escape decodes to a surrogate PAIR, and `low`/`map` must stay
+      // index-parallel in code units — iterating the decoded string yields
+      // CODE POINTS, so one entry per pair made every later decoded index
+      // read one slot early per preceding astral escape, misplacing
+      // construct boundaries in the original space.
+      for (let k = 0; k < unit.length; k += 1) {
+        text.push(unit[k]!);
         map.push(i);
       }
       i = j;
@@ -274,15 +280,27 @@ function scrubCss(css: string): string {
   };
   // A needle absent from the decoded text at cursor di stays absent for
   // every later (larger) di — memoize so a miss costs ONE suffix scan,
-  // not one per construct occurrence.
+  // not one per construct occurrence. A FOUND match is cached too
+  // (round-4 F6): `"url(#x)".repeat(n) + ";@import x;"` re-scan-found the
+  // SAME later `@import` on every iteration — the absent memo never fired,
+  // the searches were unbudgeted, 53 ms at 32k tokens. The cache serves
+  // every cursor still behind the match; each served hit is charged to
+  // the budget, so worst-case search work is both linear and paid.
   const absent = new Set<string>();
+  const hit = new Map<string, number>();
   const nextFrom = (needle: string, di: number) => {
     if (absent.has(needle)) return Infinity;
+    const cached = hit.get(needle);
+    if (cached !== undefined && cached >= di) {
+      tick();
+      return cached;
+    }
     const j = low.indexOf(needle, di);
     if (j === -1) {
       absent.add(needle);
       return Infinity;
     }
+    hit.set(needle, j);
     return j;
   };
   let out = "";

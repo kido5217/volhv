@@ -547,7 +547,7 @@ describe("CodeRabbit round-3: percent authorities, escaped function names, close
     );
     expect(styleEl).not.toContain("evil.invalid");
     const attr = sanitizeHtml(
-      `<span style="background-image:image-\\69 mage-set(&quot;https://evil.invalid/q.png&quot; 1x)">x</span>`,
+      `<span style="background-image:image-\\73 et(&quot;https://evil.invalid/q.png&quot; 1x)">x</span>`,
     );
     expect(attr).not.toContain("evil.invalid");
     // The escaped NAME alone (no fetchable target) is no reason to drop:
@@ -568,5 +568,91 @@ describe("CodeRabbit round-3: percent authorities, escaped function names, close
     const ms = performance.now() - t0;
     expect(out).toContain("#x"); // value survives whole — nothing hostile
     expect(ms).toBeLessThan(150);
+  });
+});
+
+describe("CodeRabbit round-4: astral map alignment, search caching, CSS-escape fragment", () => {
+  test("escaped supplementary chars keep decoded indices aligned to source offsets (575)", () => {
+    // Each `\1f600` escape decodes to a surrogate PAIR: the old map held
+    // ONE entry per pair while `low` grew by two UTF-16 units, so every
+    // construct after 60 such escapes resolved 60 slots early — the cut
+    // boundaries ran into the wrong declarations. The reviewer's fixture:
+    const css =
+      "body{--x:" + String.raw`\1f600 `.repeat(60) +
+      ';background-image:image-\\73 et("https://evil.invalid/p.png" 1x)' +
+      ";color:red;--pad:" + "a".repeat(200) + "}";
+    // The model-stylesheet surface is the SVG profile (the HTML profile
+    // drops <style> wholesale — fail-closed there, so the alignment is
+    // unobservable through it).
+    const out = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><style>${css}</style><rect width="9" height="9"/></svg>`,
+    );
+    expect(out).not.toContain("evil.invalid");
+    // Alignment is PROVEN by precision: only the hostile declaration is
+    // cut. Pre-fix the boundary shift swallowed neighboring declarations
+    // along with the URL (over-cut through the custom property).
+    expect(out).toContain("--x:");
+    expect(out).toContain("color:red");
+    expect(out).toContain("--pad:");
+  });
+
+  test("repeated url tokens FOLLOWED by another construct: the search is cached and budget-charged (571)", () => {
+    // The round-3 absent-memo only covered constructs that are ABSENT.
+    // Here every iteration re-scan-found the SAME later `@import`
+    // (reviewer's independent model: 53 ms at 32k tokens, unbudgeted).
+    // The cached hit is charged per iteration, so the sweep stays linear
+    // AND paid. (A URL-less `@import x;` is kept by design — no fetch
+    // target — so the fixture ends with a FETCHABLE one and asserts its
+    // removal too.)
+    const css =
+      "background-image:" + "url(#x)".repeat(32_768) + ';@import "https://evil.invalid/x.css";';
+    const t0 = performance.now();
+    const out = sanitizeHtml(`<span style="${css}">x</span>`);
+    const ms = performance.now() - t0;
+    expect(out).not.toContain("evil.invalid");
+    expect(out).toContain("#x"); // benign tokens survive whole
+    expect(ms).toBeLessThan(150);
+  });
+
+  test("a CSS-escaped FRAGMENT url(#\\32 3) is a fragment and survives (7722 ask)", () => {
+    // CSS `\32 ` is a digit: the decoded target is `#23` — same-origin
+    // paint reference, must not be collateral of the escape scanner.
+    const out = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><rect width="9" height="9" fill="url(#\\32 3)"/></svg>`,
+    );
+    expect(out).toContain("url(#\\32 3)");
+  });
+
+  test("the reviewer's escaped url literal on both style surfaces is scrubbed (7722 literal)", () => {
+    const rect = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><rect width="9" height="9" style="background-image:url(\\68 ttp://evil.example/x)"/></svg>`,
+    );
+    expect(rect).not.toContain("evil.example");
+    const attr = sanitizeHtml(
+      `<span style="background-image:url(\\68 ttp://evil.example/x)">x</span>`,
+    );
+    expect(attr).not.toContain("evil.example");
+  });
+
+  test("an astral codepoint does not shift later cuts (575: map is per-UTF-16-unit)", () => {
+    // 😀 occupies 2 UTF-16 units; the decode map indexes by code unit, so
+    // the erasure of the SECOND token is cut at exact source offsets. A
+    // scalar-indexed map shifted every later cut by one per astral char
+    // and garbled the kept text (bite-proofed against the old map).
+    const out = sanitizeHtml(
+      '<p style="background:url(&quot;😀\\/\\/evil.invalid/x&quot;),url(&quot;\\/\\/x.invalid/a&quot;)">t</p>',
+    );
+    // First token: decoded `😀//x` is a PATH (no authority under WHATWG) —
+    // kept, escape bytes verbatim. Second token: decoded `//x.invalid/a`
+    // is protocol-relative — erased entirely, comma left behind.
+    expect(out).toBe(
+      '<p style="background:url(&quot;😀\\/\\/evil.invalid/x&quot;),">t</p>',
+    );
+    // A supplementary char before a protocol-relative src stays a path
+    // (WHATWG: no authority is parsed) — kept, host never resolvable.
+    const pathy = sanitizeHtml('<img src="😀//evil.invalid/x">');
+    expect(pathy).toBe('<img src="😀//evil.invalid/x">');
+    // …while the bare protocol-relative src is stripped as before.
+    expect(sanitizeHtml('<img src="//evil.invalid/x">')).toBe("<img>");
   });
 });

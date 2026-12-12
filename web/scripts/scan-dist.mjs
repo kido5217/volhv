@@ -191,9 +191,13 @@ const ALLOWED = new Map(
 // runs BOTH tokenizations and merges per character: text drops only if
 // BOTH readings call it a comment (a URL after ordinary division
 // survives the quote-blind reading's false line-comment — CodeRabbit F1),
-// while regex-body slash noise blanks if EITHER reading recognizes the
-// regex (the quote-aware reading misses real regexes constantly; keeping
-// its view would re-expose `\/\/`-plus-delimiter noise as fake hosts).
+// and regex-body slash noise blanks only when BOTH readings recognize
+// the regex (round-4 545: the quote-blind reading misreads
+// `(1)/[fetch("//evil…")]/2` as a regex whose "body" is a string;
+// blanking on either reading erased that URL — a string claim under ANY
+// reading now survives). The residual cost is quote-broken regexes with
+// literal `/` keeping host-shaped noise — a LOUD build failure to
+// adjudicate, never a silent miss.
 // URL slashes made of two regex DELIMITERS stay visible even to the
 // misreading mode — only body bytes blank.
 const REGEX_OK_AFTER = new Set(["", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^", "/", ")"]);
@@ -287,11 +291,17 @@ function stripJsComments(src) {
     const x = a[i];
     const y = b[i];
     if (x === 2 && y === 2) continue; // comment under BOTH readings
-    if (x === 1 || y === 1) {
-      out += "_"; // regex-body noise under SOME reading: blank wins over
-      continue; // the other reading's keep (quote-aware misses real
-    } // regexes constantly — keeping those re-exposes `\/\/` noise)
-    out += src[i]; // live text under every reading that judged it
+    if (x === 1 && y === 1) {
+      out += "_"; // regex-body noise under BOTH readings. Round-4 545: the
+      continue; // merge demands AGREEMENT — a lone misread may not blank a
+    } // span the other reading claims as string. `(1)/[fetch("//evil…")]/2`
+    out += src[i]; // is read as a regex by the quote-blind pass (the class
+    // is balanced, the string's quotes never stop it) but as division +
+    // string by the quote-aware one; blank-on-EITHER silently erased the
+    // URL. Uncontested regexes blank under both passes anyway; the shapes
+    // that now keep their slashes are quote-broken regexes containing
+    // literal `/` — host-shaped NOISE that fails the build LOUDLY for
+    // allowlist adjudication, never a silent miss.
   }
   return out;
 }
@@ -309,6 +319,31 @@ function relHost(url) {
   if (at !== -1) auth = auth.slice(at + 1);
   const port = auth.indexOf(":");
   return port === -1 ? auth : auth.slice(0, port);
+}
+
+/** Text after the first `:` of the authority (userinfo-aware), i.e. the
+ *  candidate port. Empty string when the authority carries no colon. */
+function relPort(url) {
+  const rest = url.slice(2);
+  const cut = rest.search(/[/?#]/);
+  let auth = cut === -1 ? rest : rest.slice(0, cut);
+  const at = auth.lastIndexOf("@");
+  if (at !== -1) auth = auth.slice(at + 1);
+  const colon = auth.indexOf(":");
+  return colon === -1 ? "" : auth.slice(colon + 1);
+}
+
+/** Fetchable iff the authority has a NUMERIC port, or the host parses as
+ *  a DNS name (bare labels included — LAN search domains). The former
+ *  blanket `url.includes(":")` bypass treated ANY colon — a keyword
+ *  fragment's trailing colon (`//,keywords:`), a path colon — as a port:
+ *  round-4 detector review found it admitting tokenizer noise while a
+ *  WHATWG port is only ever digits. A non-numeric port (`//,contains:S`)
+ *  rescinds the bypass and falls back to the host rule. */
+function fetchableRel(url) {
+  const port = relPort(url);
+  if (/^\d+$/.test(port)) return true;
+  return FETCHABLE_HOST.test(relHost(url));
 }
 
 /** CSS comment stripper: block-comment bodies only (string-aware — quotes
@@ -395,9 +430,10 @@ function scanText(file, raw) {
   );
   for (const url of [...found, ...rels]) {
     // A protocol-relative URL is fetchable only if its host is a real
-    // DNS name; punctuation-shaped dotless strings (`//$`, object names
-    // like `//mist`) resolve nowhere. See the detector header comment.
-    if (!url.includes(":") && !FETCHABLE_HOST.test(relHost(url))) continue;
+    // DNS name or its authority carries a numeric port; punctuation-
+    // shaped strings (`//$`, object names like `//mist` minus the
+    // adjudicated residue) resolve nowhere. See fetchableRel.
+    if (!fetchableRel(url)) continue;
     if (ALLOWED.has(url)) continue;
     console.error(
       `scan-dist: ${file}: fetchable URL not on the allowlist: ${url.slice(0, 100)}`,
@@ -422,7 +458,7 @@ for (const f of textFiles) {
       .replace(ABS_URL_TAIL, " ABS ");
     return [...stripped.matchAll(REL_URL)]
       .map((m) => m[0].replace(/^[^A-Za-z0-9+.-]|^:/, ""))
-      .filter((u) => u.includes(":") || FETCHABLE_HOST.test(relHost(u)));
+      .filter(fetchableRel);
   };
   const mustHit = [
     ['x="//example.com:8443/x"', "//example.com:8443/x"],
@@ -432,6 +468,10 @@ for (const f of textFiles) {
     ['x="//EXAMPLE.COM/x"', "//EXAMPLE.COM/x"],
     ["v=`//evil.host${p}`", "//evil.host"], // template-literal URL still trips
     ['s="//evil:8443"', "//evil:8443"], // port form, dotless
+    // Round-4 545: quote-blind reads the array as a regex class, the
+    // quote-aware pass claims division + string — the string claim wins,
+    // the URL must stay visible.
+    ['(1)/[fetch("//evil.invalid/x")]/2;', "//evil.invalid/x"],
   ];
   for (const [src, want] of mustHit) {
     if (!scan(src).includes(want)) {
@@ -441,6 +481,26 @@ for (const f of textFiles) {
   }
   if (scan("a//b").length !== 0) {
     console.error("scan-dist self-test: false positive on `a//b`");
+    failed = true;
+  }
+  // Round-4: a colon only counts as a port when digits follow it (WHATWG).
+  // Keyword/fragment-shaped residue from the tokenizer (`//,keywords:`) and
+  // non-numeric port tails must not ride the old blanket colon bypass...
+  if (scan("illegal:/[{}]|<\\//,keywords:{a:1}").length !== 0) {
+    console.error("scan-dist self-test: regex-delimiter residue `//,keywords:` must not trip");
+    failed = true;
+  }
+  if (scan('"x",contains:S//,contains:Sq').length !== 0) {
+    console.error("scan-dist self-test: non-numeric port tail must not trip");
+    failed = true;
+  }
+  // ...while every real port/host form still trips, dotless included.
+  if (!scan('x="//ho_st:8443/p"').includes("//ho_st:8443/p")) {
+    console.error("scan-dist self-test: numeric port on a host-rule-exempt authority must trip");
+    failed = true;
+  }
+  if (!scan('x="//stroke:"').includes("//stroke:")) {
+    console.error("scan-dist self-test: dotless label with empty port must still trip (allowlist decides)");
     failed = true;
   }
   if (scan('"x=http:///org/eclipse/MetaData"').length !== 0) {
@@ -478,7 +538,7 @@ for (const f of textFiles) {
       .replace(ABS_URL_TAIL, " ABS ");
     return [...stripped.matchAll(REL_URL)]
       .map((m) => m[0].replace(/^[^A-Za-z0-9+.-]|^:/, ""))
-      .filter((u) => u.includes(":") || FETCHABLE_HOST.test(relHost(u)));
+      .filter(fetchableRel);
   };
   if (!scan("if(a)/\\/\\//.test(s);fetch(\"//evil.invalid/x\")").includes("//evil.invalid/x")) {
     console.error("scan-dist self-test: regex after control-flow paren must not eat the fetch");

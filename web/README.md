@@ -110,10 +110,26 @@ unplugged. Paste each into a prompt card and submit:
 2. Submit a markdown `![x](http://example.invalid/x.png)` and an `svg`
    fence containing `<image href="http://example.invalid/x.png"/>` and a
    `fill="url(http://example.invalid/#p)"` paint URL. ALSO a mermaid
-   fence whose first content line is
-   ` A@{ img: "http://example.invalid/p.png", label: "x", h: 60 }`
-   (flowchart asset images fetch inside the engine, before any output
-   gate exists — the network-denial guard must land it in `fallback`).
+   fence
+   ````
+   ```mermaid
+   flowchart LR
+    A@{ img: "http://example.invalid/p.png", label: "x", h: 60 }
+   ```
+   ````
+   — the `flowchart LR` header is REQUIRED: without it the engine
+   rejects the diagram before it ever reaches the image path (round-4
+   669 rebut). Flowchart asset images fetch INSIDE the engine, before
+   any output gate exists — the network-denial guard must land it in
+   `fallback`. ALSO a chart fence
+   ````
+   ```chart
+   {"data":{"values":[{}]},"mark":"image","encoding":{"url":{"value":" https://evil.invalid/p.png"}}}
+   ```
+   ````
+   — the LEADING SPACE in the URL is the round-4 659 rebut: the
+   rejection must happen at the loader `sanitize`, so no `<image>`
+   node is ever inserted and the fence lands in `fallback`.
    Browser Network tab with EVERY request type enabled (Fetch/XHR **and
    Img** and Other — image loads are not fetches): ZERO requests leave
    the origin (the sanitizer strips them; the render-path denial throws;
@@ -124,5 +140,8 @@ unplugged. Paste each into a prompt card and submit:
    covers the same claim at module level).
 4. A mermaid diagram with a `%%{init: {'htmlLabels': true}}%%` first
    line lands in `fallback` with "HTML-label directive rejected".
-5. Math notation renders: `$\sqrt{x}$` and `$\overrightarrow{AB}$` show
-   the radical/arrow (KaTeX inline SVG survives the html profile).
+5. Math notation renders: `$\sqrt{x}$`, `$\overrightarrow{AB}$` and
+   `$\widehat{ABC}$` show the radical / arrow / hat — these stretchy
+   notations are KaTeX inline SVG (round-4 705: an html profile that
+   dropped `svg`/`path` silently lost exactly these while `x^2` kept
+   looking fine); KaTeX inline SVG survives the html profile.

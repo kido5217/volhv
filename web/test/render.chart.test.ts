@@ -122,13 +122,86 @@ describe("image-mark egress (CodeRabbit 7659)", () => {
     });
     const el = document.createElement("div");
     await expect(render(spec, el)).rejects.toThrow(/^chart: /);
-    // the witness names the URL...
-    await expect(render(spec, el)).rejects.toThrow(/evil\.invalid/);
+    // Round-4: the static compiled-spec scan names the SURFACE (an image
+    // mark is refused outright — its URL never needs to be quoted, and
+    // the wedged-Image leg below can never start). Data-URL naming lives
+    // on the data.url leg, pinned in the evasion test below.
+    await expect(render(spec, el)).rejects.toThrow(/image mark is not supported/);
     // ...and NOTHING was inserted (the toSVG-side witness check ran first),
     // and no <image> with the hostile URL exists anywhere.
     expect(el.querySelector("image")).toBeNull();
     expect(el.innerHTML).not.toMatch(/evil\.invalid/);
     expect(fetchCalls).toHaveLength(0);
+  });
+
+  test("image-mark URL evasion shapes die BEFORE the View; no Image is ever built (659 round-4)", async () => {
+    // The reviewer's rebut: `isLocalRef` ran its authority pattern on the
+    // RAW value, so `" https://evil.invalid/p.png"` passed while the URL
+    // parser inside Image.src strips the space. Probing the pinned vega
+    // 6.4.1 under jsdom showed the runtime leg cannot even be observed:
+    // ANY valid image-mark spec wedges `toSVG` forever (the refused
+    // image's load events never arrive) — which is precisely a render
+    // loop re-running the engine, the posture D5 forbids. The fix is
+    // double: normalizeRef before the loader judgement, AND a static
+    // compiled-spec scan that refuses image surfaces before the View is
+    // constructed. Watch `Image.src` itself (a `fetch` spy cannot see
+    // it): the setter must NEVER fire, and each render must settle
+    // quickly (no wedge).
+    const observed: string[] = [];
+    const desc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")!;
+    Object.defineProperty(HTMLImageElement.prototype, "src", {
+      configurable: true,
+      get: desc.get,
+      set(v: string) {
+        observed.push(String(v));
+        desc.set!.call(this, v);
+      },
+    });
+    try {
+      for (const bad of [
+        " https://evil.invalid/p.png", // round-4 659 literal
+        "h\ttps://evil.invalid/p.png", // internal TAB removed by URL parsing
+        "https:\\evil.invalid\\p.png", // backslashes fold to `/`
+      ]) {
+        const spec = JSON.stringify({
+          width: 100, // valid on purpose: compile must NOT be the reason
+          height: 50, // of rejection — the static scan must be
+          data: { values: [{}] },
+          mark: { type: "image", url: { value: bad }, width: 20, height: 20 },
+        });
+        const el = document.createElement("div");
+        const t0 = Date.now();
+        await expect(render(spec, el)).rejects.toThrow(/image mark is not supported|evil\.invalid/);
+        expect(Date.now() - t0).toBeLessThan(1000); // settled, not a deadline race
+        expect(el.querySelector("image")).toBeNull();
+        expect(el.innerHTML).not.toMatch(/evil\.invalid/);
+      }
+      expect(observed).toEqual([]); // zero image loads, on any leg
+    } finally {
+      Object.defineProperty(HTMLImageElement.prototype, "src", desc);
+    }
+  });
+
+  test("absolute data.url strings are refused by name pre-View; evasion shapes included (659)", async () => {
+    for (const [bad, name] of [
+      [" https://evil.invalid/x.json", "leading space folds away"],
+      ["https:\\\\evil.invalid\\x.json", "backslashes fold"],
+    ] as const) {
+      const spec = JSON.stringify({
+        width: 100,
+        height: 50,
+        data: { url: bad, format: { type: "json" } },
+        mark: "bar",
+        encoding: {
+          x: { field: "a", type: "quantitative" },
+          y: { field: "b", type: "quantitative" },
+        },
+      });
+      const el = document.createElement("div");
+      await expect(render(spec, el), name).rejects.toThrow(/evil\.invalid/);
+      expect(el.innerHTML).toBe("");
+      expect(fetchCalls).toEqual([]);
+    }
   });
 
   test("inline-data charts are unaffected by the sanitize gate (regression)", async () => {

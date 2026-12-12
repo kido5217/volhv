@@ -111,13 +111,18 @@ describe("repair pre-pass (unit)", () => {
     expect(r.openOffset).toBe(0);
   });
 
-  test("a tilde fence's info string may contain backticks; the scanner knows (680)", () => {
-    // Only the fence's own character is banned from its info. A tilde-in-
-    // tilde-info line is content (CommonMark) — remark-parse agrees.
+  test("a tilde fence's info may contain tildes AND backticks (680, round-4 correction)", () => {
+    // Pinned-parser truth (probe): CommonMark restricts only BACKTICKS in
+    // a fence's info string; `~~~mermaid foo~bar` parses as an open fence
+    // (code node at offset 0), so the old own-char rejection here was the
+    // defect — it let that fence hydrate partial source (round-4 680).
     const tilde = repairOpenFence("~~~mermaid foo\ngraph TD;\n~more~ tail");
     expect(tilde.opened).toBe(true);
     expect(tilde.openOffset).toBe(0);
-    expect(repairOpenFence("~~~mermaid foo~bar\nx").openOffset).toBeNull(); // tilde in tilde-info: content
+    expect(repairOpenFence("~~~mermaid foo~bar\nx").openOffset).toBe(0); // tilde in tilde-info: OPENS
+    expect(repairOpenFence("~~~mermaid foo`bar\nx").openOffset).toBe(0); // backtick in tilde-info: OPENS
+    // A backtick fence still rejects a backtick in its info (695):
+    expect(repairOpenFence("```mermaid foo`bar\ngraph TD;").openOffset).toBeNull();
   });
 
   test("openOffset points at the open fence, even with earlier closed fences (639)", () => {
@@ -221,16 +226,29 @@ describe("streaming pane (renderMessage + repair)", () => {
     expect(renderCalls).toBe(0);
   });
 
-  test("four-space fence is a CLOSED indented fence — hydrates complete content (645 claim)", async () => {
-    // Pinned-parser truth (probe): "- item\n\n    ```mermaid\n    graph TD;"
-    // parses as a COMPLETE mermaid code block (fence at 2 spaces of the
-    // list item's content indent); the reviewer's "unterminated fence
-    // hydrates" scenario does not exist for this shape. It is the same
-    // closed-fence shape a committed message can contain — hydration is
-    // correct here. The 645 safety property (an OPEN routed fence never
-    // hydrates despite repair artifacts) is pinned by the 2-space test.
+  test("four-space list fence stays streaming until its closer arrives (645 round-4 rebut)", () => {
+    // Pinned-parser truth (probe): `- item\n\n    ```mermaid\n    graph TD;`
+    // yields a code node at offset 12 whose end == end-of-input — an
+    // UNTERMINATED fence at the list item's content column. My earlier
+    // reading called this "closed" and hydrated it: the reviewer was
+    // right. The scanner now tracks the open item's content column, this
+    // fence is DETECTED open → streaming, and no engine sees partial
+    // source.
+    const src = "- item\n\n    ```mermaid\n    graph TD;";
+    expect(repairOpenFence(src).openOffset).toBe(12);
     const el = document.createElement("div");
-    renderMessage(el, "- item\n\n    ```mermaid\n    graph TD;", { repair: true });
+    renderMessage(el, src, { repair: true });
+    const routed = el.querySelector<HTMLElement>("[data-render-class='mermaid']")!;
+    expect(routed.dataset.renderState).toBe("streaming");
+    expect(routed.textContent).toContain("graph TD;");
+    expect(renderCalls).toBe(0);
+  });
+
+  test("a CLOSED list fence still hydrates — detection adds no over-suppression (645)", async () => {
+    const src = "- item\n\n    ```mermaid\n    graph TD;\n    ```\n";
+    expect(repairOpenFence(src).openOffset).toBeNull();
+    const el = document.createElement("div");
+    renderMessage(el, src, { repair: true });
     const routed = el.querySelector<HTMLElement>("[data-render-class='mermaid']")!;
     await vi.waitFor(() => expect(routed.dataset.renderState).toBe("rendered"));
   });

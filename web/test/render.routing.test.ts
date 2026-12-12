@@ -186,6 +186,20 @@ describe("math, tables, directives", () => {
     expect(el.querySelector(".katex-html")).not.toBeNull();
   });
 
+  test("stretchy KaTeX notation keeps its inline SVG through the sanitizer (7705)", () => {
+    // \\sqrt, \\overrightarrow and \\widehat draw their radical / arrow /
+    // hat as INLINE SVG paths — an html profile that dropped svg elements
+    // kept the letters and silently deleted exactly the notation (x^2
+    // looks fine, so the test above cannot see it).
+    for (const src of ["$\\sqrt{x}$", "$\\overrightarrow{AB}$", "$\\widehat{ABC}$"]) {
+      const el = document.createElement("div");
+      renderMessage(el, src);
+      expect(el.querySelector(".katex")).not.toBeNull();
+      expect(el.querySelector(".katex-html svg")).not.toBeNull();
+      expect(el.querySelector(".katex-html svg path")).not.toBeNull();
+    }
+  });
+
   test("GFM table renders with header semantics and task checkboxes", () => {
     const el = document.createElement("div");
     renderMessage(el, "| a | b |\n|---|---|\n| 1 | 2 |\n\n- [x] done\n- [ ] todo");
