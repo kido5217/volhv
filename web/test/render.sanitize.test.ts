@@ -755,19 +755,21 @@ describe("CodeRabbit round-4: astral map alignment, search caching, CSS-escape f
   });
 
   test("an astral codepoint does not shift later cuts (575: map is per-UTF-16-unit)", () => {
-    // 😀 occupies 2 UTF-16 units; the decode map indexes by code unit, so
-    // the erasure of the SECOND token is cut at exact source offsets. A
-    // scalar-indexed map shifted every later cut by one per astral char
-    // and garbled the kept text (bite-proofed against the old map).
+    // 😀 occupies 2 UTF-16 units; the decode map indexes by code unit. A
+    // scalar-indexed map shifted every cut by one per astral char and
+    // garbled output (bite-proofed against the old map). Round 14: a
+    // declaration with ANY external target drops whole, so the bite is
+    // pinned in both directions: the hostile pair leaves NOTHING, while
+    // the astral-prefixed benign path (WHATWG: `😀//x` is a path, no
+    // authority) survives byte-exact — a shifted map would garble it.
     const out = sanitizeHtml(
       '<p style="background:url(&quot;😀\\/\\/evil.invalid/x&quot;),url(&quot;\\/\\/x.invalid/a&quot;)">t</p>',
     );
-    // First token: decoded `😀//x` is a PATH (no authority under WHATWG) —
-    // kept, escape bytes verbatim. Second token: decoded `//x.invalid/a`
-    // is protocol-relative — erased entirely, comma left behind.
-    expect(out).toBe(
-      '<p style="background:url(&quot;😀\\/\\/evil.invalid/x&quot;),">t</p>',
+    expect(out).toBe("<p>t</p>"); // second token protocol-relative: whole declaration drops
+    const benign = sanitizeHtml(
+      '<p style="background:url(&quot;😀\\/\\/evil.invalid/x&quot;)">t</p>',
     );
+    expect(benign).toBe('<p style="background:url(&quot;😀\\/\\/evil.invalid/x&quot;)">t</p>');
     // A supplementary char before a protocol-relative src stays a path
     // (WHATWG: no authority is parsed) — kept, host never resolvable.
     const pathy = sanitizeHtml('<img src="😀//evil.invalid/x">');
@@ -1118,17 +1120,22 @@ describe("round-7/10 graphic stylesheet scoping (no document or cross-graphic le
       'image-set(url("data:image/png;base64,AAA") 1x), url("https://evil.invalid/x.png")}</style><rect width="9" height="9"/></svg>',
     );
     expect(laterUrl).not.toContain("evil.invalid");
-    // the later url() rides the plain url-token branch (per-target: the
-    // external token is scrubbed, the judged-benign function is copied
-    // verbatim; residual `, }` makes the value invalid → the engine
-    // drops the declaration — the scrub posture already pinned for
-    // url-token removal since round 2)
-    expect(laterUrl).toContain("data:image/png");
+    // Round-14 (7875 counter 2): the drop is the WHOLE declaration, not
+    // a per-token scrub — the judged-benign data layer rides out with
+    // the hostile tail instead of surviving as a half-declaration
+    // (guidance: any external target ⇒ whole declaration absent).
+    expect(laterUrl).not.toContain("data:image/png");
+    expect(laterUrl).not.toContain("image-set");
     const laterImg = sanitizeSvg(
       '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{background-image:' +
       'image-set(url("/a") 1x), image("http://evil.invalid/y" rgb(0 0 0 / 0.5))}</style><rect width="9" height="9"/></svg>',
     );
     expect(laterImg).not.toContain("evil.invalid");
+    // The reviewer's exact demand: the declaration is ABSENT, not merely
+    // URL-free — the previously copied `image-set(url("/a") 1x)` head
+    // drops with the hostile `image()` tail (buffered verdict).
+    expect(laterImg).not.toContain("image-set");
+    expect(laterImg).not.toContain("/a");
     // The PERCENT-encoded namespace form from the original finding (the
     // round-12 fixture used the literal spelling — pin both): payload
     // bytes are never a fetch target, the layer survives.
@@ -1145,5 +1152,40 @@ describe("round-7/10 graphic stylesheet scoping (no document or cross-graphic le
     );
     expect(benign).toContain("/a");
     expect(benign).toContain("/b");
+  });
+});
+
+describe("round 14 — the whole-declaration drop is retroactive (buffered verdict)", () => {
+  test("hostile tail drops the ALREADY-EMITTED benign head (reviewer 7875 counter 2)", () => {
+    const out = sanitizeSvg(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{background-image:' +
+      'image-set(url("/a") 1x), image("http://evil.invalid/y" rgb(0 0 0 / 0.5))}</style><rect width="9" height="9"/></svg>',
+    );
+    expect(out).not.toContain("image-set"); // WHOLE declaration absent, not merely URL-free
+    expect(out).not.toContain("evil.invalid");
+  });
+  test("hostile url() token drops the whole declaration; benign sibling declarations survive", () => {
+    const bad = sanitizeHtml('<p style="background:url(&quot;/a&quot;),url(&quot;http://evil.invalid/b&quot;)">t</p>');
+    expect(bad).toBe("<p>t</p>");
+    const ok = sanitizeHtml('<p style="background:url(&quot;/a&quot;),url(&quot;/b&quot;)">t</p>');
+    expect(ok).toContain("/a");
+    expect(ok).toContain("/b");
+    const neighbours = sanitizeHtml('<p style="color:red;background:url(&quot;http://evil.invalid/x&quot;);font-weight:bold">t</p>');
+    expect(neighbours).toContain("color:red");
+    expect(neighbours).toContain("font-weight:bold");
+    expect(neighbours).not.toContain("background");
+  });
+  test("a dropped declaration consumes its ';' — no ';;' residue swallows the next rule", () => {
+    // jsdom's @import rule swallows a following `;@layer` pair, so the
+    // drop must not leave an empty-statement boundary (cross-engine rule
+    // amnesia: one engine dropping a whole scoped rule is the loud class).
+    const out = sanitizeSvg(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>' +
+      '@import "sheets.css"; @namespace svg url("http://evil.invalid/x");@layer l { tspan{fill:red} }</style>' +
+      "<text>x<tspan>y</tspan></text></svg>",
+    );
+    expect(out).not.toContain(";;");
+    expect(out).not.toContain("evil.invalid");
+    expect(out).toContain("@layer l");
   });
 });

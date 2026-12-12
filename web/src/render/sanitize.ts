@@ -295,7 +295,12 @@ function decodeMap(css: string): { low: string; map: number[]; diAt: Int32Array 
  *  lowercase text built ONCE (escaped names like `image-\73 et(` are the
  *  same constructs to the CSS parser, and per-iteration `slice().
  *  toLowerCase()` over the shrinking suffix was still quadratic —
- *  1.23 s measured at 149 KiB of repeated `url(#x)`). */
+ *  1.23 s measured at 149 KiB of repeated `url(#x)`).
+ *  CodeRabbit round-14: declarations containing resource tokens are
+ *  emitted through a pending buffer — ALL targets permitted ⇒ the
+ *  declaration is preserved; ANY external target ⇒ the WHOLE
+ *  declaration drops, retroactively covering text emitted before the
+ *  hostile token was seen. */
 function scrubCss(css: string): string {
   const n = css.length;
   let scanned = n + 1; // whole-string decode + lowercase count as one linear pass
@@ -332,6 +337,77 @@ function scrubCss(css: string): string {
   };
   let out = "";
   let i = 0;
+  // Round-14 (7875 counter 2): a declaration that contains ANY resource
+  // token is emitted through a pending buffer opened at its first one
+  // (back to the `;`/`{`/`}` start). Hostile target ⇒ the whole buffer
+  // drops at flush — "preserve a declaration when all targets are
+  // permitted; drop the whole declaration if any target is external".
+  // Resuming mid-declaration after a benign function (round 13) had made
+  // the ALREADY-COPIED prefix unforgivable when a later function turned
+  // out hostile; buffering makes the drop retroactive by construction.
+  let pendActive = false;
+  let pendHostile = false;
+  let pend = "";
+  let pendEnd = -1; // css index of the declaration's `;`/`}` (n at EOF)
+  // Returns a css index the scan may jump to: a DROPPED declaration also
+  // consumes its `;` separator (no `;;` residue — jsdom's @import rule
+  // swallows a rule following an empty-statement `;`; a `}` terminator
+  // must survive to close its block).
+  const flushPend = () => {
+    if (!pendActive) return -1;
+    let skip = -1;
+    if (pendHostile && css[pendEnd] === ";") skip = pendEnd + 1;
+    if (!pendHostile) out += pend;
+    pendActive = false;
+    pendHostile = false;
+    pend = "";
+    pendEnd = -1;
+    return skip;
+  };
+  const emitSlice = (from: number, to: number) => {
+    if (to <= from) return;
+    if (pendActive) {
+      if (!pendHostile) pend += css.slice(from, to);
+      return;
+    }
+    out += css.slice(from, to);
+  };
+  const emitStr = (s: string) => {
+    if (pendActive) {
+      if (!pendHostile) pend += s;
+      return;
+    }
+    out += s;
+  };
+  // Open the pending region at this construct: commit pre-declaration
+  // text, buffer the declaration head. Once per declaration.
+  const openPend = (atPos: number, from: number) => {
+    if (pendActive) {
+      emitSlice(from, atPos);
+      return;
+    }
+    let ps = atPos;
+    while (ps > 0 && css[ps - 1] !== ";" && css[ps - 1] !== "{" && css[ps - 1] !== "}") {
+      ps -= 1;
+      tick();
+    }
+    if (ps > from) out += css.slice(from, ps);
+    pendActive = true;
+    pendHostile = false;
+    pend = css.slice(ps, atPos);
+  };
+  // Forward declaration end — native linear stop at the first `;`/`}`
+  // (identical semantics to the per-char scan, which also stopped at a
+  // string-internal `;`), charged lightly: declarations are disjoint, so
+  // total native scan work across a stylesheet is bounded by its length.
+  const closePendScan = (fromIdx: number) => {
+    if (pendEnd >= 0) return;
+    const semi = css.indexOf(";", fromIdx);
+    const brace = css.indexOf("}", fromIdx);
+    pendEnd = semi === -1 ? (brace === -1 ? n : brace) : brace === -1 ? semi : Math.min(semi, brace);
+    scanned += 2 + ((pendEnd - fromIdx) >> 7);
+    if (scanned > SCAN_BUDGET) throw new OverBudgetCss();
+  };
   scan: while (i < n) {
     const di = diAt[i]!;
     const jImport = nextFrom("@import", di);
@@ -349,24 +425,29 @@ function scrubCss(css: string): string {
     );
     const jNext = Math.min(jImport, jUrl, jImg);
     if (jNext === Infinity) {
-      out += css.slice(i);
+      const skip = flushPend();
+      out += css.slice(Math.max(i, skip));
       break scan;
     }
     const at = map[jNext]!; // original-space construct start (>= i: diAt never maps backwards)
     tick();
+    // Past the pending declaration's end, its verdict is final.
+    if (pendActive && at >= pendEnd) {
+      const skip = flushPend();
+      if (skip > i) i = skip;
+    }
     if (jNext === jImg) {
       // Resource-function construct. EVERY resource argument's TARGET is
       // judged (round-12 7875): a nested `url("data:…")` inside image-set
       // keeps the same data-URI exemption the plain url() branch grants —
       // the old whole-declaration scan read the encoded xmlns inside a
       // data:image/svg+xml PAYLOAD as an external target and dropped a
-      // benign layer the design keeps. Hostile ⇒ drop the WHOLE
-      // declaration (a half-scrubbed image-set is a broken layer, and
-      // dropping the layer is the fail-closed cut). Benign ⇒ copy ONLY
-      // the judged function and RESUME the main scan at its end: a LATER
-      // `url()`/`image()` in the same declaration gets its own judgement
-      // too (round-13 7875 counter: `image-set(…), url("http://evil")`
-      // rode the old copy-the-declaration-tail path unchecked).
+      // benign layer the design keeps. The declaration rides the pending
+      // buffer: benign ⇒ the judged function is buffered and the scan
+      // RESUMES at its end (round-13: a later function/`url()` gets its
+      // own judgement); any hostile target ⇒ `pendHostile`, and the whole
+      // declaration — including everything buffered BEFORE the hostile
+      // token (round-14 7875 counter 2) — drops at flush.
       let d = at;
       let depth = 0;
       let fnClose = n; // index of the construct's matching ')' (walk breaks here)
@@ -477,31 +558,21 @@ function scrubCss(css: string): string {
       };
       const fnBody = css.slice(css.indexOf("(", at) + 1, fnClose);
       const hostile = splitArgs(fnBody).some(argHostile);
-      if (hostile) {
-        // Whole-declaration drop: back to the previous `;`/`{`/`}`
-        // boundary, forward to the next `;`/`}`.
-        let ps = at;
-        while (ps > 0 && css[ps - 1] !== ";" && css[ps - 1] !== "{" && css[ps - 1] !== "}") {
-          ps -= 1;
-          tick();
-        }
-        let pe = d;
-        while (pe < n && css[pe] !== ";" && css[pe] !== "}") {
-          pe += 1;
-          tick();
-        }
-        out += css.slice(i, ps);
-        i = pe;
+      openPend(at, i);
+      closePendScan(d);
+      if (hostile) pendHostile = true;
+      if (pendHostile) {
+        // Verdict already decided (this or an earlier token): skip the
+        // rest of the declaration; the flush point finalizes the drop.
+        i = pendEnd;
       } else {
-        // Copy the judged function only; the declaration tail (a later
-        // url()/image()/@import) is rescanned by this same loop (round-13).
-        out += css.slice(i, d);
+        pend += css.slice(at, d);
         i = d;
       }
       continue scan;
     }
-    out += css.slice(i, at);
     if (jNext === jImport) {
+      emitSlice(i, at);
       // statement scan starts after the decoded construct, at its raw
       // offset — escaped name bytes (`\40 mport`) make the raw span longer
       let e = jNext + 7 < map.length ? map[jNext + 7]! : n;
@@ -510,11 +581,16 @@ function scrubCss(css: string): string {
         tick();
       }
       const stmt = css.slice(at, e);
-      if (!hasFetchableUrl(stmt)) out += stmt;
+      if (!hasFetchableUrl(stmt)) emitStr(stmt);
+      else if (pendActive) pendHostile = true; // invalid-inside-declaration: fail the whole declaration closed
       i = e;
       continue scan;
     }
-    // url( ws? (quoted | bare) ws? )
+    // url( ws? (quoted | bare) ws? )  — rides the pending declaration
+    // too (round-14): a hostile url() token now drops the WHOLE
+    // declaration, matching the resource-function drop and the guidance
+    // "any external target ⇒ the whole declaration drops".
+    openPend(at, i);
     let k = jNext + 4 < map.length ? map[jNext + 4]! : n; // raw offset after the decoded `(`
     while (k < n && isWs(css[k])) {
       k += 1;
@@ -531,7 +607,12 @@ function scrubCss(css: string): string {
         tick();
       }
       if (e >= n) {
-        out += css.slice(at); // unterminated string: browsers drop the declaration
+        // unterminated string: browsers drop the declaration — but the
+        // PARTIAL target is judged too (round-14), so no external URL
+        // bytes are re-emitted as inert-looking text.
+        if (hasFetchableUrl(css.slice(k + 1, e))) pendHostile = true;
+        else emitStr(css.slice(at)); // round-3 pinned: benign unterminated tail survives
+        flushPend();
         break scan;
       }
       target = css.slice(k + 1, e);
@@ -563,9 +644,12 @@ function scrubCss(css: string): string {
       target = css.slice(k, e);
       end = e < n && css[e] === ")" ? e + 1 : e;
     }
-    if (!hasFetchableUrl(target)) out += css.slice(at, end);
+    closePendScan(end);
+    if (!hasFetchableUrl(target)) emitStr(css.slice(at, end));
+    else pendHostile = true; // whole declaration drops at flush (round-14)
     i = Math.max(end, k); // always progress
   }
+  flushPend();
   return out;
 }
 
