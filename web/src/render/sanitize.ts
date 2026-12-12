@@ -355,21 +355,18 @@ function scrubCss(css: string): string {
     const at = map[jNext]!; // original-space construct start (>= i: diAt never maps backwards)
     tick();
     if (jNext === jImg) {
-      // Declaration containing the resource function: back to the
-      // previous `;`/`{` boundary, forward past the balanced parens to
-      // the next `;`/`}`. EVERY resource argument's TARGET is judged
-      // (round-12 7875): a nested `url("data:…")` inside image-set keeps
-      // the same data-URI exemption the plain url() branch grants — the
-      // old whole-declaration scan read the encoded xmlns inside a
+      // Resource-function construct. EVERY resource argument's TARGET is
+      // judged (round-12 7875): a nested `url("data:…")` inside image-set
+      // keeps the same data-URI exemption the plain url() branch grants —
+      // the old whole-declaration scan read the encoded xmlns inside a
       // data:image/svg+xml PAYLOAD as an external target and dropped a
-      // benign layer the design keeps. Any external target still drops
-      // the WHOLE declaration: a half-scrubbed image-set is a broken
-      // layer, and dropping the layer is the fail-closed cut.
-      let ps = at;
-      while (ps > 0 && css[ps - 1] !== ";" && css[ps - 1] !== "{" && css[ps - 1] !== "}") {
-        ps -= 1;
-        tick();
-      }
+      // benign layer the design keeps. Hostile ⇒ drop the WHOLE
+      // declaration (a half-scrubbed image-set is a broken layer, and
+      // dropping the layer is the fail-closed cut). Benign ⇒ copy ONLY
+      // the judged function and RESUME the main scan at its end: a LATER
+      // `url()`/`image()` in the same declaration gets its own judgement
+      // too (round-13 7875 counter: `image-set(…), url("http://evil")`
+      // rode the old copy-the-declaration-tail path unchecked).
       let d = at;
       let depth = 0;
       let fnClose = n; // index of the construct's matching ')' (walk breaks here)
@@ -394,11 +391,6 @@ function scrubCss(css: string): string {
           }
         }
         d += 1;
-        tick();
-      }
-      let pe = d;
-      while (pe < n && css[pe] !== ";" && css[pe] !== "}") {
-        pe += 1;
         tick();
       }
       // Per-argument target judgement (round-12 7875). Split at
@@ -485,9 +477,27 @@ function scrubCss(css: string): string {
       };
       const fnBody = css.slice(css.indexOf("(", at) + 1, fnClose);
       const hostile = splitArgs(fnBody).some(argHostile);
-      if (hostile) out += css.slice(i, ps);
-      else out += css.slice(i, pe);
-      i = pe;
+      if (hostile) {
+        // Whole-declaration drop: back to the previous `;`/`{`/`}`
+        // boundary, forward to the next `;`/`}`.
+        let ps = at;
+        while (ps > 0 && css[ps - 1] !== ";" && css[ps - 1] !== "{" && css[ps - 1] !== "}") {
+          ps -= 1;
+          tick();
+        }
+        let pe = d;
+        while (pe < n && css[pe] !== ";" && css[pe] !== "}") {
+          pe += 1;
+          tick();
+        }
+        out += css.slice(i, ps);
+        i = pe;
+      } else {
+        // Copy the judged function only; the declaration tail (a later
+        // url()/image()/@import) is rescanned by this same loop (round-13).
+        out += css.slice(i, d);
+        i = d;
+      }
       continue scan;
     }
     out += css.slice(i, at);

@@ -1110,5 +1110,40 @@ describe("round-7/10 graphic stylesheet scoping (no document or cross-graphic le
       "image('https://evil.invalid/x.png' rgb(0 0 0 / 0.5))}</style><rect width=\"9\" height=\"9\"/></svg>",
     );
     expect(imgForm).not.toContain("evil.invalid");
+    // Round-13 (7875 counter): a LATER function in the same declaration
+    // must reach judgement too — the old benign path copied the whole
+    // declaration once the FIRST construct passed.
+    const laterUrl = sanitizeSvg(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{background-image:' +
+      'image-set(url("data:image/png;base64,AAA") 1x), url("https://evil.invalid/x.png")}</style><rect width="9" height="9"/></svg>',
+    );
+    expect(laterUrl).not.toContain("evil.invalid");
+    // the later url() rides the plain url-token branch (per-target: the
+    // external token is scrubbed, the judged-benign function is copied
+    // verbatim; residual `, }` makes the value invalid → the engine
+    // drops the declaration — the scrub posture already pinned for
+    // url-token removal since round 2)
+    expect(laterUrl).toContain("data:image/png");
+    const laterImg = sanitizeSvg(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{background-image:' +
+      'image-set(url("/a") 1x), image("http://evil.invalid/y" rgb(0 0 0 / 0.5))}</style><rect width="9" height="9"/></svg>',
+    );
+    expect(laterImg).not.toContain("evil.invalid");
+    // The PERCENT-encoded namespace form from the original finding (the
+    // round-12 fixture used the literal spelling — pin both): payload
+    // bytes are never a fetch target, the layer survives.
+    const pctNs = sanitizeSvg(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{background-image:' +
+      'image-set(url("data:image/svg+xml,%3Csvg xmlns=%27%68%74%74%70%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%3E%3C%2Fsvg%3E") 1x)}</style><rect width="9" height="9"/></svg>',
+    );
+    expect(pctNs).toContain("image-set");
+    expect(pctNs).toContain("%68%74%74%70");
+    // Control: two benign functions BOTH survive the resume path.
+    const benign = sanitizeSvg(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{background-image:' +
+      'image-set(url("/a") 1x), url("/b")}</style><rect width="9" height="9"/></svg>',
+    );
+    expect(benign).toContain("/a");
+    expect(benign).toContain("/b");
   });
 });
