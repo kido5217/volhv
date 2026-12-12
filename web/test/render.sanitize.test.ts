@@ -867,6 +867,25 @@ describe("round-7 data-URI payloads are data, not URLs", () => {
     );
   });
 
+  // Round-8 follow-up (4898796602): the CSS surface for the same rule —
+  // a data: URI with percent-encoded quotes/namespace inside url(), on
+  // both style surfaces, quoted and unquoted. It is data: the external
+  // authority INSIDE url() still dies.
+  test("data: URIs inside CSS url() survive on both surfaces; externals die", () => {
+    const data = "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27/%3E";
+    const inline = sanitizeHtml(`<div style="background-image:url('${data}');fill:red">x</div>`);
+    expect(inline).toContain("data:image/svg+xml");
+    const unquoted = sanitizeHtml(`<div style="background:url(${data});color:red">y</div>`);
+    expect(unquoted).toContain("data:image/svg+xml");
+    const styleEl = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{background-image:url(&quot;${data}&quot;)}</style><rect width="9" height="9"/></svg>`,
+    );
+    expect(styleEl).toContain("data:image/svg+xml");
+    expect(sanitizeHtml('<div style="background:url(//%31%32%37.0.0.1/x.png);color:red">z</div>')).not.toContain(
+      "127.0.0.1",
+    );
+  });
+
   test("a data: TARGET spelling evasion still runs the detector", () => {
     // `\64 ata:` decodes to `data:` — a real data URI, kept; `d6ata:`
     // does not name data and its external body must die.

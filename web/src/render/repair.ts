@@ -205,7 +205,8 @@ export function repairOpenFence(text: string): RepairResult {
     // CRLF streams (CodeRabbit round-7 104): the pinned parser accepts a
     // fence opener on `\r\n` input; matching runs on the line body (a
     // `\r` tail breaks dot-matches-no-\r patterns), while offsets keep
-    // the RAW width — mdast position offsets count both bytes.
+    // the RAW width — mdast offsets count UTF-16 code units, and CRLF
+    // contributes two of them.
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     const { text: prefix, continuation } = splitContainerPrefix(line);
     if (open !== null) {

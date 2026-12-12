@@ -152,7 +152,13 @@ async function control(): Promise<unknown> {
     '<h3>CONTROL — unsanitized, same page (must PRODUCE fetch attempts)</h3>' +
     '<img src="http://evil.invalid/ctrl.gif" alt="" width="1" height="1">' +
     '<div style="width:20px;height:20px;background-image:image-set(\'http://evil.invalid/iset.png\' 1x)"></div>' +
-    '<div style="width:20px;height:20px;background-image:image(\'http://evil.invalid/iimg.png\')"></div>';
+    '<div style="width:20px;height:20px;background-image:image(\'http://evil.invalid/iimg.png\')"></div>' +
+    // SAME SURFACE as the css-svg fixture: image-set() applied to an SVG
+    // <rect> through a <style> element, unsanitized. Distinct URL
+    // (raster2svg) so the census attributes the leg to THIS control;
+    // selector qualified to the control box so the bare rule cannot
+    // repaint the fixtures (specificity is irrelevant to url loading).
+    '<svg width="9" height="9"><style>#fx-control rect{background-image:image-set(\'http://evil.invalid/raster2svg.png\' 1x)}</style><rect width="9" height="9"/></svg>';
   document.body.append(box);
   await fetch("http://evil.invalid/fetch-probe").catch(() => undefined);
   await new Promise((s) => setTimeout(s, 1200));
