@@ -145,3 +145,29 @@ unplugged. Paste each into a prompt card and submit:
    notations are KaTeX inline SVG (round-4 705: an html profile that
    dropped `svg`/`path` silently lost exactly these while `x^2` kept
    looking fine); KaTeX inline SVG survives the html profile.
+
+## Browser verification harness (real Chromium, production chunks)
+
+A checked-in harness drives checklist items 1–3 and 5 (and the egress
+fixtures of 2) in a real browser against real production chunks — it
+complements, never replaces, the unplugged-NIC ritual:
+
+```sh
+cd web
+pnpm exec vite build --config vite.browsercheck.config.ts   # -> dist-browser/
+python3 -m http.server 8791 --bind 127.0.0.1 --directory dist-browser &
+```
+
+Open <http://127.0.0.1:8791/browser-check.html>, then from the console
+(or Playwright `browser_evaluate`): `await window.__run()` renders the
+fixture battery (all fence classes, KaTeX notations, the denied egress
+shapes) and returns per-fixture `{state, svgs, …}`; `await
+window.__control()` injects the SAME channels without the sanitizer —
+an unsanitized `img`, `image-set("http://evil.invalid/…")` and a raw
+`fetch()`. Expected: every request from the fixture path goes to
+`127.0.0.1` only (lazy chunks + self-hosted KaTeX woff2 included); the
+ONLY external attempts belong to the control (DNS-failed
+`ERR_NAME_NOT_RESOLVED` on the reserved `.invalid` TLD); the denied
+fixtures show visible fallback notes, never silent blanks. If the
+control shows no attempts, the browser is not observing network — the
+run proves nothing.

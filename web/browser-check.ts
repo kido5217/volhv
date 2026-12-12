@@ -1,0 +1,142 @@
+// Browser verification harness for the rich-render review threads (705
+// notation wholeness, 669 img egress, 7659 image-mark, F7 css image()).
+// Builds as a REAL production bundle (own vite config, own outDir) so the
+// browser exercises the same lazy-chunk machinery as the app, served
+// same-origin by a static server. Throwaway artifact: not part of the app.
+
+import { renderMessage } from "./src/render/index";
+
+type Fixture = { id: string; title: string; markdown: string };
+
+const FIXTURES: Fixture[] = [
+  {
+    id: "katex",
+    title: "705 — KaTeX notation battery (14 notations)",
+    markdown: [
+      "$$\\sqrt{x}$$", "$$\\sqrt[3]{x}$$", "$$x \\rightarrow y$$",
+      "$$x \\xrightarrow{f} y$$", "$$\\hat{a}$$", "$$\\vec{v}$$",
+      "$$\\overline{b}$$", "$$\\overbrace{a+b}^{c}$$", "$$\\underbrace{a}_{b}$$",
+      "$$\\frac{a}{b}$$", "$$\\sum_{i=1}^{n} i$$",
+      "$$\\begin{matrix}a&b\\\\c&d\\end{matrix}$$", "$$a \\ne b \\le c \\in D$$",
+      "$$\\left( \\frac{x}{y} \\right)$$",
+    ].join("\n\n"),
+  },
+  {
+    id: "css-svg",
+    title: "575/F7 — svg fence with image()/image-set()/url() external strings",
+    markdown:
+      "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\">" +
+      '<style>rect{background-image:image("http://evil.invalid/raster.png");background-image2:image-set("http://evil.invalid/raster2.png" 1x);fill:url(http://evil.invalid/ext.svg#p)}</style>' +
+      '<rect width="40" height="40" style="fill:#0a0"/><circle cx="20" cy="20" r="10" style="fill:url(#g)"/><defs><linearGradient id="g"><stop offset="1" stop-color="#00f"/></linearGradient></defs></svg>\n```',
+  },
+  {
+    id: "mermaid-img",
+    title: "669 — mermaid image node (must deny, not fetch)",
+    markdown:
+      "```mermaid\nflowchart LR\n A@{ img: \"http://evil.invalid/node.png\", label: \"x\", h: 60 }\n```",
+  },
+  {
+    id: "mermaid-ok",
+    title: "mermaid benign flowchart (must render)",
+    markdown: "```mermaid\nflowchart LR\n  A[Start] --> B{Choice}\n  B -->|yes| C[Do]\n  B -->|no| A\n```",
+  },
+  {
+    id: "chart-img",
+    title: "7659 — vega-lite image mark with external url (must deny)",
+    markdown:
+      "```chart\n{\n  \"$schema\": \"https://vega.github.io/schema/vega-lite/v5.json\",\n  \"data\": { \"values\": [{\"a\": 1}] },\n  \"mark\": { \"type\": \"image\", \"url\": \"http://evil.invalid/mark.png\" },\n  \"encoding\": {}\n}\n```",
+    },
+  {
+    id: "chart-ok",
+    title: "vega-lite benign bar chart (must render)",
+    markdown:
+      "```chart\n{\n  \"$schema\": \"https://vega.github.io/schema/vega-lite/v5.json\",\n  \"data\": { \"values\": [{\"x\": \"a\", \"y\": 2}, {\"x\": \"b\", \"y\": 5}] },\n  \"mark\": \"bar\",\n  \"encoding\": { \"x\": { \"field\": \"x\", \"type\": \"nominal\" }, \"y\": { \"field\": \"y\", \"type\": \"quantitative\" } }\n}\n```",
+  },
+  {
+    id: "svg-use",
+    title: "D2 — svg fence with internal use refs (must render, not empty)",
+    markdown:
+      "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><defs><circle id=\"c\" r=\"8\" fill=\"#0a0\"/></defs><use href=\"#c\" x=\"10\" y=\"10\"/><use href=\"#c\" x=\"30\" y=\"10\"/></svg>\n```",
+  },
+  {
+    id: "dot",
+    title: "dot/graphviz fence (must render)",
+    markdown: "```dot\ndigraph G { a -> b; b -> c; c -> a }\n```",
+  },
+  {
+    id: "proto-rel",
+    title: "round-2 — protocol-relative markdown image",
+    markdown: "![x](//evil.invalid/rel.png)",
+  },
+];
+
+declare global {
+  interface Window {
+    __ready: boolean;
+    __run: () => Promise<unknown>;
+    __control: () => Promise<unknown>;
+  }
+}
+
+async function run(): Promise<unknown> {
+  const suite = document.getElementById("suite")!;
+  for (const f of FIXTURES) {
+    const sec = document.createElement("section");
+    sec.id = `fx-${f.id}`;
+    const h = document.createElement("h3");
+    h.textContent = f.title;
+    const card = document.createElement("div");
+    card.className = "card";
+    sec.append(h, card);
+    suite.append(sec);
+    renderMessage(card, f.markdown);
+  }
+  // Wait for every lazy engine chunk + hydration to settle (30 s cap).
+  const t0 = Date.now();
+  for (;;) {
+    const pending = document.querySelectorAll('[data-render-state="hydrating"]').length;
+    if (pending === 0) break;
+    if (Date.now() - t0 > 30000) break;
+    await new Promise((s) => setTimeout(s, 250));
+  }
+  await new Promise((s) => setTimeout(s, 500));
+  return FIXTURES.map((f) => {
+    const card = document.querySelector(`#fx-${f.id} .card`)!;
+    const svgs = card.querySelectorAll("svg").length;
+    const imgs = card.querySelectorAll("img").length;
+    const state = (card.firstElementChild as HTMLElement)?.dataset?.renderState ?? "?";
+    const fallback = /fallback|error|denied/i.test(card.textContent ?? "");
+    return {
+      id: f.id,
+      state,
+      svgs,
+      imgs,
+      fallbackVisible: fallback,
+      textLen: (card.textContent ?? "").trim().length,
+      // notation-bearing structure for the katex battery
+      katexSpans: card.querySelectorAll(".katex").length,
+      katexSvgs: card.querySelectorAll(".katex svg").length,
+    };
+  });
+}
+
+// Control: the SAME channels WITHOUT the sanitizer — proves the browser
+// really would fetch (live channels), so "zero requests from the fixtures"
+// is a sanitizer result, not a dead-channel artifact.
+async function control(): Promise<unknown> {
+  const box = document.createElement("section");
+  box.id = "fx-control";
+  box.innerHTML =
+    '<h3>CONTROL — unsanitized, same page (must PRODUCE fetch attempts)</h3>' +
+    '<img src="http://evil.invalid/ctrl.gif" alt="" width="1" height="1">' +
+    '<div style="width:20px;height:20px;background-image:image-set(\'http://evil.invalid/iset.png\' 1x)"></div>' +
+    '<div style="width:20px;height:20px;background-image:image(\'http://evil.invalid/iimg.png\')"></div>';
+  document.body.append(box);
+  await fetch("http://evil.invalid/fetch-probe").catch(() => undefined);
+  await new Promise((s) => setTimeout(s, 1200));
+  return { injected: true };
+}
+
+window.__ready = true;
+window.__run = run;
+window.__control = control;
