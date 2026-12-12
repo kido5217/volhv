@@ -166,7 +166,7 @@
 - [x] 6.1 `pnpm -C web test`, `pnpm -C web build` (tsc + scan-dist)
       green; `openspec validate rich-render --strict` green;
       `nix flake check` unaffected.
-- [ ] 6.2 Record the D7 coverage edge honestly: list which engine
+- [x] 6.2 Record the D7 coverage edge honestly: list which engine
       happy-paths run headless in vitest and which shipped as
       stub-contract + manual README check line; PR body carries the
       list and the manual offline-LAN verification (isolated host,
@@ -174,5 +174,7 @@
       CSS/paint-URL svg fixture attempted, browser Network tab shows
       zero requests leaving the origin, and a fresh fence-free page
       load paints with zero renderer-chunk requests — the
-      chunk-level proof of lazy loading that 3.2's import spy cannot
-      make).
+      chunk-level proof of lazy loading that 3.2 import spy cannot
+      make). RUN 2026-12-12 on the isolated host (WAN down at the
+      router, DNS unresolved): all four legs pass; record in PR #23
+      body ("Offline-LAN verification — RUN").
