@@ -938,6 +938,38 @@ describe("round-7/10 graphic stylesheet scoping (no document or cross-graphic le
     expect(styleText).not.toContain("@keyframes"); // unscopeable by selector: dropped
   });
 
+  test("document-wide at-rules are dropped; @layer unwrapped; conditions kept", async () => {
+    const { insertGraphic } = await import("../src/render/graphic");
+    const el = document.createElement("div");
+    insertGraphic(
+      el,
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>' +
+        '@font-face{font-family:volhv-evil;src:local("Arial")} @page{margin:9cm} @import "sheets.css"; @namespace svg url(http://www.w3.org/2000/svg);' +
+        "@layer l { tspan{fill:red} } @media screen{ text{fill:blue} }</style>" +
+        "<text>x<tspan>y</tspan></text></svg>",
+    );
+    const styleText = el.querySelector("style")?.textContent ?? "";
+    for (const leak of ["volhv-evil", "@font-face", "@page", "9cm", "@import", "@namespace", "sheets.css", "@layer"]) {
+      expect(styleText).not.toContain(leak);
+    }
+    // Nothing may survive as an EMPTY-selector rule (the @page shape in
+    // CSSOM): every emitted rule must bind a real selector.
+    expect(styleText).not.toMatch(/\]\s*\{/);
+    const token = el.firstElementChild!.getAttribute("data-scoped-render")!;
+    // conditional groups survive with their condition (in engines whose
+    // CSSOM parses the construct: @layer unwrapping is Chromium-verable,
+    // jsdom's parser drops @layer at parse time — fail-closed, asserted
+    // only as global-absence above)
+    expect(styleText).toContain("@media screen");
+    expect(styleText).toContain(`[data-scoped-render="${token}"] text`);
+    // the font name never reaches the document's font registry (jsdom
+    // has no FontFaceSet — the registry leg + its control run in the
+    // browser harness, scope-font fixture in browser-check.ts;
+    // document.fonts.check() is NOT the witness: it answers
+    // "renders without download", TRUE for unregistered families)
+    if (document.fonts) expect([...document.fonts].some((f) => (f.family ?? "").includes("volhv-evil"))).toBe(false);
+  });
+
   test("two graphics get DIFFERENT tokens; neither's rules carry the other's", async () => {
     const { insertGraphic } = await import("../src/render/graphic");
     const a = document.createElement("div");

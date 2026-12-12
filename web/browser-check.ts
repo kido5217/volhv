@@ -92,6 +92,18 @@ const FIXTURES: Fixture[] = [
     markdown:
       "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\"><style>rect{fill:green}</style><rect width=\"40\" height=\"40\"/></svg>\n```",
   },
+  {
+    // Round-11 (4899079494): an @font-face inside a graphic stylesheet
+    // must not register into the document font set. The page text below
+    // asks for the squatting family; the harness reports whether the
+    // family is registered at all (document.fonts.check), and control()
+    // performs the SAME registration unsanitized to prove the
+    // instrumentation detects it when present.
+    id: "scope-font",
+    title: "round-11 — @font-face in a graphic must not register document-wide",
+    markdown:
+      "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:volhv-evil;src:local(\"Arial\")}text{font-family:volhv-evil}</style><text x=\"0\" y=\"14\">in</text></svg>\n```",
+  },
 ];
 
 declare global {
@@ -167,6 +179,12 @@ async function run(): Promise<unknown> {
       rectFill: rect ? getComputedStyle(rect).fill : null,
       scopeToken: card.querySelector("[data-scoped-render]")?.getAttribute("data-scoped-render") ?? null,
       outsideFill,
+      // round-11: document-wide font squatting. document.fonts.check()
+      // is NOT the witness — it answers "renders without download",
+      // TRUE for any unregistered family. The registry itself is:
+      // iteration must never contain the fixture's squatting family
+      // (control() proves registration IS visible when unsanitized).
+      evilFontRegistered: [...document.fonts].some((f) => (f.family ?? "").includes("volhv-evil")),
     };
   });
 }
@@ -190,8 +208,17 @@ async function control(): Promise<unknown> {
     '<svg width="9" height="9"><style>#fx-control rect{background-image:image-set(\'http://evil.invalid/raster2svg.png\' 1x)}</style><rect width="9" height="9"/></svg>';
   document.body.append(box);
   await fetch("http://evil.invalid/fetch-probe").catch(() => undefined);
+  // Font-registration control (round-11): the SAME @font-face shape
+  // WITHOUT the sanitizer must make document.fonts.check() TRUE — so
+  // the fixture-side FALSE is a sanitizer result, not a blind probe.
+  // Distinct family name; own <style> in <head>, never through render.
+  const face = document.createElement("style");
+  face.textContent = '@font-face{font-family:volhv-ctrl;src:local("Arial")}';
+  document.head.append(face);
+  await document.fonts.ready;
+  const ctrlFontRegistered = [...document.fonts].some((f) => (f.family ?? "").includes("volhv-ctrl"));
   await new Promise((s) => setTimeout(s, 1200));
-  return { injected: true };
+  return { injected: true, ctrlFontRegistered };
 }
 
 window.__ready = true;

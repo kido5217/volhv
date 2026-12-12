@@ -11,7 +11,6 @@ import { RenderFallback } from "./types";
 
 /** Attribute marking a graphic's wrapper as a style-scope boundary. */
 const SCOPE_ATTR = "data-scoped-render";
-const KEYFRAMES_RULE = 7; // CSSRule.KEYFRAMES_RULE (+namespaced variants)
 
 /** Per-insertion scope tokens: EVERY graphic (first insert, cache restore,
  *  in-flight follower) gets its own token, so scoped rules cannot reach
@@ -34,17 +33,36 @@ export function retokenScopedHtml(html: string, token: string): string {
 }
 
 /** Rewrite a parsed rule set so every selector is descendant-prefixed
- *  with the scope attribute; @media/@supports keep their condition and
- *  scope their nested rules; @keyframes cannot be scoped by selector and
- *  are dropped (animations are visual-only; leaking a name into the
- *  document is not). The rules arrive URL-free: the sanitizer's CSS
- *  scrub already ran on this element's text (afterSanitizeElements). */
+ *  with the scope attribute; @media/@supports/@container keep their
+ *  condition and scope their nested rules; @layer loses its (global)
+ *  layer slot but its rules are kept, scoped. EVERYTHING ELSE IS DROPPED
+ *  (fail-closed): @keyframes and @font-face/@page/@import/@namespace
+ *  cannot be scoped by selector — they register document-wide names
+ *  (animation names, font families, margin boxes) — so a diagram sheet
+ *  can squat them. Dropping @font-face costs model-authored fonts
+ *  (rare); page text must not be styleable from graphic markup. The
+ *  rules arrive URL-free: the sanitizer's CSS scrub already ran on this
+ *  element's text (afterSanitizeElements). Rule `type` constants are
+ *  legacy but fixed by spec and emitted by every engine (minification-
+ *  proof, unlike class names). */
+const TYPE_MEDIA = 4;
+const TYPE_FONT_FACE = 5;
+const TYPE_KEYFRAMES = 7;
+const TYPE_SUPPORTS = 12;
+const TYPE_CONTAINER = 26;
+const TYPE_LAYER = 23;
 function scopeRules(rules: CSSRuleList, token: string): string {
   const prefix = `[${SCOPE_ATTR}="${token}"]`;
   let out = "";
   for (const rule of Array.from(rules)) {
+    // Type guards FIRST: engines expose CSSPageRule as a style rule with
+    // an EMPTY selectorText, so name-squatters must be screened before
+    // the selector branch, and an empty selector is never an element rule.
+    const group = rule as CSSGroupingRule;
+    if (group.type === TYPE_FONT_FACE || group.type === TYPE_KEYFRAMES) continue; // name squatters
     const style = rule as CSSStyleRule;
     if (typeof style.selectorText === "string") {
+      if (style.selectorText.trim() === "") continue; // @page in CSSOM shape
       const sel = style.selectorText
         .split(",")
         .map((s) => `${prefix} ${s.trim()}`)
@@ -52,16 +70,21 @@ function scopeRules(rules: CSSRuleList, token: string): string {
       out += `${sel} { ${style.style.cssText} }\n`;
       continue;
     }
-    const group = rule as CSSGroupingRule;
-    if (group.type === KEYFRAMES_RULE || rule.constructor.name.startsWith("CSSKeyframes")) continue;
-    if (group.cssRules !== undefined) {
+    if (group.type === TYPE_LAYER && group.cssRules !== undefined) {
+      out += scopeRules(group.cssRules, token); // unwrap: keep rules, drop global slot
+      continue;
+    }
+    if (
+      group.cssRules !== undefined &&
+      (group.type === TYPE_MEDIA || group.type === TYPE_SUPPORTS || group.type === TYPE_CONTAINER)
+    ) {
       const inner = scopeRules(group.cssRules, token);
       if (inner.trim() === "") continue;
       const text = group.cssText;
       out += `${text.slice(0, text.indexOf("{") + 1)}\n${inner}}\n`;
       continue;
     }
-    out += `${rule.cssText}\n`; // @font-face etc. (URLs already scrubbed)
+    // @import, unknown or exotic at-rules: dropped rather than trusted.
   }
   return out;
 }
