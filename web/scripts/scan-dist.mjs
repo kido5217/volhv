@@ -87,8 +87,12 @@ const ABS_URL = /https?:\/\/[^\s"'`)<>\\]{4,120}/g;
 // shapes are pinned in the self-test at the bottom.
 const REL_CHAR = "[^\\s\"'`()<>\\[\\]{}\\\\$\\u3000\\uff08\\uff09/]";
 const REL_PATH = "[^\\s\"'`()<>\\[\\]{}\\\\$\\u3000\\uff08\\uff09]*";
+// The colon group admits a port OR userinfo (`:p@socks`, CodeRabbit F2):
+// relHost then extracts the real host after the last `@`. A colon-only
+// noise tail (`//,end:`) needs the token shapes the regex-blanking pass
+// already guarantees in JS; CSS/HTML forms carry URLs, not object literals.
 const REL_URL = new RegExp(
-  `(?:^|[^A-Za-z0-9+.:-])\\/\\/${REL_CHAR}+(?::\\d{1,5})?(?:\\/${REL_PATH})?`,
+  `(?:^|[^A-Za-z0-9+.:-])\\/\\/${REL_CHAR}+(?::[^\\s"'()\`<>\\[\\]{}\\\\$]*)?(?:\\/${REL_PATH})?`,
   "gi",
 );
 const ABS_URL_TAIL = /https?:\/{2,}/gi;
@@ -176,7 +180,15 @@ const ALLOWED = new Map(
 // URL string survives detection. Regex literals are kept verbatim (their
 // text can contain `//` that no code ever fetches; the inert-host rule
 // below plus the self-test pin the residual shapes).
-const REGEX_OK_AFTER = new Set(["", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^", "/"]);
+// `)` is a regex position as often as a division one: `if(a)/re/.test(x)`
+// (CodeRabbit F1) must be recognized as a regex or its trailing slash
+// pair fakes a line-comment and erases the rest of the line, hiding real
+// URL strings. Bare quotes CAN live in real minified regexes (CSV
+// splitters like `/(,(?=(?:(?:[^"]*"){2})*[^"]*$)/`), so the scan is
+// quote-blind: a division immediately followed by a string containing `/`
+// can still be misread as a regex (accepted residual; sanitizer covers
+// the live path, and the self-test pins the handled forms).
+const REGEX_OK_AFTER = new Set(["", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^", "/", ")"]);
 function stripJsComments(src) {
   let out = "";
   let i = 0;
@@ -260,14 +272,92 @@ function stripJsComments(src) {
   return out;
 }
 
+/** Protocol-relative AUTHORITY per WHATWG: run to the first `/ ? #`,
+ *  userinfo ends at the LAST `@`, port after the first `:` (CodeRabbit
+ *  F2: `//assets.example#icon` is host `assets.example` — a fragment
+ *  does not unmake an authority; the old cut on `[#]`-less search let
+ *  `#`/userinfo ride into the host filter and the URL vanished). */
 function relHost(url) {
   const rest = url.slice(2);
-  const cut = rest.search(/[/?:]/);
-  return cut === -1 ? rest : rest.slice(0, cut);
+  const cut = rest.search(/[/?#]/);
+  let auth = cut === -1 ? rest : rest.slice(0, cut);
+  const at = auth.lastIndexOf("@");
+  if (at !== -1) auth = auth.slice(at + 1);
+  const port = auth.indexOf(":");
+  return port === -1 ? auth : auth.slice(0, port);
+}
+
+/** CSS comment stripper: block-comment bodies only (string-aware — quotes
+ *  may contain block openers), no line-comment rule (CSS has no `//`;
+ *  CodeRabbit F3: applying the JS rule deleted `url(//evil.invalid/x.png)`
+ *  as a "comment"). */
+function stripCssComments(src) {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    if (c === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      i = end === -1 ? n : end + 2;
+      out += " ";
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      out += c;
+      i += 1;
+      while (i < n) {
+        if (src[i] === "\\") {
+          out += src.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        out += src[i];
+        if (src[i] === c) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
+/** HTML preprocessing: drop `<!-- -->` outside script/style; route
+ *  <script> bodies through the JS stripper and <style> bodies through the
+ *  CSS stripper; tag text (attribute URLs!) is kept whole (CodeRabbit F3:
+ *  `<img src=https://evil>` must stay visible; the JS line-comment rule
+ *  applied to HTML deleted it). */
+function stripHtmlComments(src) {
+  let out = "";
+  let i = 0;
+  const re = /<(script|style)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi;
+  let m;
+  const clean = (seg) => seg.replace(/<!--[\s\S]*?(?:-->|$)/g, " ");
+  while ((m = re.exec(src)) !== null) {
+    out += clean(src.slice(i, m.index));
+    out += clean(m[0].slice(0, m[0].indexOf(">") + 1));
+    out += m[1].toLowerCase() === "script" ? stripJsComments(m[2]) : stripCssComments(m[2]);
+    i = m.index + m[0].length;
+  }
+  out += clean(src.slice(i));
+  return out;
+}
+
+/** Comment preprocessing selected BY ASSET LANGUAGE (CodeRabbit F3). */
+function preprocessFor(file, raw) {
+  if (/\.m?js$/.test(file) || /\.js$/.test(file)) return stripJsComments(raw);
+  if (/\.css$/.test(file)) return stripCssComments(raw);
+  if (/\.html?$/.test(file)) return stripHtmlComments(raw);
+  return raw;
 }
 
 function scanText(file, raw) {
-  const source = stripJsComments(raw);
+  const source = preprocessFor(file, raw);
   const found = [...source.matchAll(ABS_URL)].map((m) => m[0]);
   // Blank ABSOLUTE forms before the REL pass (the ABS detector has
   // already adjudicated them; malformed empty-authority `http:///x` is
@@ -357,6 +447,61 @@ for (const f of textFiles) {
     console.error("scan-dist self-test: regex literals and allowed URLs must not trip");
     failed = true;
   }
+  // Round-2 pins (CodeRabbit F1/F2/F3).
+  const scanAs = (file, s) => {
+    const stripped = preprocessFor(file, s)
+      .replace(ABS_URL, " ABS ")
+      .replace(ABS_URL_TAIL, " ABS ");
+    return [...stripped.matchAll(REL_URL)]
+      .map((m) => m[0].replace(/^[^A-Za-z0-9+.-]|^:/, ""))
+      .filter((u) => u.includes(":") || FETCHABLE_HOST.test(relHost(u)));
+  };
+  if (!scan("if(a)/\\/\\//.test(s);fetch(\"//evil.invalid/x\")").includes("//evil.invalid/x")) {
+    console.error("scan-dist self-test: regex after control-flow paren must not eat the fetch");
+    failed = true;
+  }
+  if (scan('f(a)/"//evil.invalid"').length === 0) {
+    console.error("scan-dist self-test: division before a URL string must stay detected");
+    failed = true;
+  }
+  if (scan('x = /["\']/; fetch("//quote.invalid")').length === 0) {
+    console.error("scan-dist self-test: URL after a quote-bearing regex must survive");
+    failed = true;
+  }
+  if (!scan('fetch("//assets.example#icon")').some((u) => u.startsWith("//assets.example"))) {
+    console.error("scan-dist self-test: fragment must not hide the REL host");
+    failed = true;
+  }
+  if (!scan('fetch("//u:p@socks.invalid/x")').some((u) => u.startsWith("//u:p@socks.invalid"))) {
+    console.error("scan-dist self-test: userinfo must not hide the REL host");
+    failed = true;
+  }
+  if (scanAs("a.css", ".x{background:url(//evil.invalid/x.png)}").length === 0) {
+    console.error("scan-dist self-test: CSS url(//…) must survive CSS preprocessing");
+    failed = true;
+  }
+  if (scanAs("a.css", "/* background:url(//commented.invalid) */ .x{color:red}").length !== 0) {
+    console.error("scan-dist self-test: CSS comment bodies must still be stripped");
+    failed = true;
+  }
+  if (scanAs("a.html", '<!-- <img src="//commented.invalid"> --><img src="//live.invalid/x">').length === 0) {
+    console.error("scan-dist self-test: live HTML attribute URL must survive comment stripping");
+    failed = true;
+  }
+  if (scanAs("a.html", "<style>.x{background:url(//css-in-html.invalid)}</style>").length === 0) {
+    console.error("scan-dist self-test: <style> URL must survive HTML preprocessing");
+    failed = true;
+  }
+  if (scanAs("a.html", '<script>if(a)/\\/\\//.test(s);fetch("//js-in-html.invalid")</script>').length === 0) {
+    console.error("scan-dist self-test: inline <script> must get JS handling inside HTML");
+    failed = true;
+  }
+  // Backslash forms (`/\\evil`) are deliberately NOT added to the file
+  // scanner: `"[\\s\\S]"` regex sources are dense in vendor bundles and the
+  // backslash pair misreads as a host opener — the live-path defense for
+  // that class is the sanitizer (sanitize.ts folds backslashes before the
+  // PROTOCOL_RELATIVE test); a file that literally ships fetch("/\\evil")
+  // would also ship the `//` sibling in minified form.
 }
 
 for (const f of wasmFiles) {

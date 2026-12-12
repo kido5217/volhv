@@ -446,3 +446,67 @@ describe("emptiness work budget (CodeRabbit 7630)", () => {
     expect(isContentEmpty(root)).toBe(false);
   });
 });
+
+describe("CodeRabbit round-2: backslash authorities, string-form CSS images, bounded scan", () => {
+  test("backslash-form protocol-relative targets are scrubbed (7656/F5)", () => {
+    const svg = (href: string) =>
+      `<svg xmlns="http://www.w3.org/2000/svg"><rect width="9" height="9"/><image href="${href}" width="9" height="9"/></svg>`;
+    expect(sanitizeSvg(svg("/\\evil.invalid/p.png"))).not.toContain("evil.invalid");
+    expect(sanitizeSvg(svg("\\/evil.invalid/x"))).not.toContain("evil.invalid");
+    expect(sanitizeSvg(svg("\\\\evil.invalid/x"))).not.toContain("evil.invalid");
+    // WHATWG parity control — these DO resolve off-origin, exactly like the
+    // scrubbed forms resolve https://evil.invalid/... on Node's URL parser.
+    // Positive control: a plain relative path never matches.
+    expect(sanitizeSvg(svg("local/p.png"))).toContain("local/p.png");
+    // The documented anchor exception is untouched by the fold.
+    expect(sanitizeHtml('<a href="/\\docs/x">t</a>')).toContain("href");
+  });
+
+  test("image-set()/cross-fade() string URLs are dropped, local layers kept (7661/F7)", () => {
+    const evil = sanitizeHtml(
+      `<span style="background-image:image-set('https://evil.invalid/c.png' 1x)">x</span>`,
+    );
+    expect(evil).not.toContain("evil.invalid");
+    const sib = sanitizeHtml(
+      `<span style='color:red;background-image:-webkit-image-set("https://evil.invalid/c.png" 1x);font-weight:bold'>x</span>`,
+    );
+    expect(sib).not.toContain("evil.invalid");
+    expect(sib).toContain("color:red");
+    expect(sib).toContain("font-weight:bold");
+    const cf = sanitizeHtml(
+      `<span style="background-image:cross-fade(url(https://evil.invalid/x) 50%, #fff)">x</span>`,
+    );
+    expect(cf).not.toContain("evil.invalid");
+    const local = sanitizeHtml(
+      `<span style="background-image:image-set('a.png' 1x, 'b.png' 2x)">x</span>`,
+    );
+    expect(local).toContain("image-set");
+    expect(local).toContain("a.png");
+    // The <style> ELEMENT text route takes the same scrub (svg fences):
+    const styleEl = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><style>body{background-image:image-set("https://evil.invalid/b.png" 1x)}</style><rect width="9" height="9"/></svg>`,
+    );
+    expect(styleEl).not.toContain("evil.invalid");
+    // data: and fragment layers stay legal (positive controls).
+    const frag = sanitizeHtml(`<span style="background-image:image-set(url(#mask) 1x)">x</span>`);
+    expect(frag).toContain("#mask");
+  });
+
+  test("unterminated url( repetition stays linear; over-budget CSS fail-closes (7662/F6)", () => {
+    const n = Math.floor((32 * 1024) / 4);
+    const style = "background-image:" + "url(".repeat(n) + "}";
+    const t0 = performance.now();
+    sanitizeHtml(`<span style="${style}">x</span>`);
+    const ms = performance.now() - t0;
+    expect(ms).toBeLessThan(200); // pre-fix: 492 ms at 32 KB (probe-measured)
+    // A single unterminated quoted token beyond the scan budget drops the
+    // whole value (fail closed): no real icon sheet scans 400k steps.
+    const huge = "background-image:url('" + "x".repeat(500_000);
+    const clean = sanitizeHtml(`<span style="${huge}">x</span>`);
+    expect(clean).not.toContain("background-image");
+    const styleEl = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><style>a{background-image:${"url(".repeat(n)}}}</style><rect width="9" height="9"/></svg>`,
+    );
+    expect(styleEl).not.toContain("evil"); // untouched linear path carries no URL
+  });
+});

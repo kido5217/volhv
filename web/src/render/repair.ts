@@ -103,15 +103,20 @@ export function repairOpenFence(text: string): RepairResult {
         };
       }
     } else {
-      const m = CLOSE_FENCE.exec(body);
-      // A closer counts only in the open fence's own continuation context:
-      // wrong prefix ⇒ the "closer" is literal fence content (688).
-      if (
-        m !== null &&
-        prefix === open.closerPrefix &&
-        m[2][0] === open.fence[0] &&
-        m[2].length >= open.fence.length
-      ) {
+      // A closer counts only in the open fence's own continuation context.
+      // A remark-parse 11.0.0 probe (CodeRabbit F4, second round) found
+      // the real list-item closer: a `  \`\`\`` line — its leading spaces
+      // are LINE TEXT, not a container prefix, so the old rule comparing
+      // `prefix === closerPrefix` rejected it (prefix came out ""),
+      // fabricating a phantom empty code block and pinning `streaming` on
+      // a completed node. The line must equal the blank-filled
+      // continuation plus a plain closer tail. The marker form `- \`\`\``
+      // is NOT a closer (695 round pinned: it opens a new list item), and
+      // `> \`\`\`` inside a plain fence stays literal content (688) —
+      // neither passes this test.
+      const rest = line.startsWith(open.closerPrefix) ? line.slice(open.closerPrefix.length) : null;
+      const m = rest === null ? null : CLOSE_FENCE.exec(rest);
+      if (m !== null && m[2][0] === open.fence[0] && m[2].length >= open.fence.length) {
         open = null;
       }
     }

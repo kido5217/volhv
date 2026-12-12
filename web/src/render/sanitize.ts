@@ -148,32 +148,195 @@ function decodeCssEscapes(value: string): string {
 function hasFetchableUrl(value: string): boolean {
   const bare = stripUrlWhitespace(value);
   const decoded = decodeCssEscapes(bare);
+  // WHATWG: special-scheme URL parsing treats BACKSLASH like `/` —
+  // `/\evil.invalid/x` resolves to https://evil.invalid/x.png (probed on
+  // Node's URL, which implements the same parser family browsers ship).
+  // Fold backslashes to slashes and test that form too; the fold cannot
+  // invent protocol-relative hits, because the boundary class still
+  // requires the doubled slash to start the value or follow
+  // whitespace/quote/paren/comma.
+  const slashed = bare.replace(/\\/g, "/");
+  const decSlashed = decoded.replace(/\\/g, "/");
   return (
     FETCHABLE_SCHEME.test(bare) ||
     PROTOCOL_RELATIVE.test(bare) ||
     FETCHABLE_SCHEME.test(decoded) ||
-    PROTOCOL_RELATIVE.test(decoded)
+    PROTOCOL_RELATIVE.test(decoded) ||
+    PROTOCOL_RELATIVE.test(slashed) ||
+    FETCHABLE_SCHEME.test(slashed) ||
+    PROTOCOL_RELATIVE.test(decSlashed) ||
+    FETCHABLE_SCHEME.test(decSlashed)
   );
 }
 
-const URL_TOKEN = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")]*))\s*\)/gi;
+// Single-pass CSS scrubbing. The previous regex-replace forms were
+// quadratic on adversarial input (`url(`×n with no closer re-scanned the
+// whole suffix at every position — 492 ms measured at 32 KB INSIDE the
+// synchronous sanitize path, before any emptiness budget could fire).
+// The scanner below is linear per construct, and the shared SCAN_BUDGET
+// fail-closes: a value that exhausts it never reaches token judgement
+// at all and the WHOLE string is dropped (an empty scrub result removes
+// the attribute / style element at the call sites).
+const SCAN_BUDGET = 400_000;
 
-/** Strip url(...) tokens that name a fetchable target; keep `data:`,
- * `#fragment` and relative tokens (positive controls). */
-function scrubUrlTokens(css: string): string {
-  return css.replace(URL_TOKEN, (whole, dq: string | undefined, sq: string | undefined, bare: string | undefined) => {
-    const target = (dq ?? sq ?? bare ?? "").trim();
-    return hasFetchableUrl(target) ? "" : whole;
-  });
+class OverBudgetCss extends Error {}
+
+const isWs = (c: string | undefined) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
+
+/** One forward scan over a CSS-bearing string handling `@import`,
+ *  `url()` tokens, and the string-taking image functions `image-set()`
+ *  and `cross-fade()` (with any vendor prefix): all three can name a
+ *  fetch target, the last ones taking QUOTED strings, which no url()-only
+ *  scrub ever saw (CodeRabbit F7: `image-set("https://evil/p.png" 1x)`
+ *  survived — and `background-image` FETCHES on elements with a box,
+ *  including HTML spans through the shared html profile). */
+function scrubCss(css: string): string {
+  let out = "";
+  let i = 0;
+  let scanned = 0;
+  const n = css.length;
+  const tick = () => {
+    scanned += 1;
+    if (scanned > SCAN_BUDGET) throw new OverBudgetCss();
+  };
+  scan: while (i < n) {
+    const low = css.slice(i).toLowerCase();
+    const next = (needle: string) => {
+      const j = low.indexOf(needle);
+      return j === -1 ? Infinity : j;
+    };
+    const jImport = next("@import");
+    const jUrl = next("url(");
+    const jImg = Math.min(next("image-set("), next("cross-fade("));
+    const jNext = Math.min(jImport, jUrl, jImg);
+    if (jNext === Infinity) {
+      out += css.slice(i);
+      break scan;
+    }
+    const at = i + jNext;
+    if (jNext === jImg) {
+      // Declaration containing the resource function: back to the
+      // previous `;`/`{` boundary, forward past the balanced parens to
+      // the next `;`/`}`. Any fetchable quoted string (or url token) in
+      // the args drops the whole declaration — a half-scrubbed image-set
+      // is a broken layer, and dropping the layer is the fail-closed cut.
+      let ps = at;
+      while (ps > 0 && css[ps - 1] !== ";" && css[ps - 1] !== "{" && css[ps - 1] !== "}") {
+        ps -= 1;
+        tick();
+      }
+      let d = at;
+      let depth = 0;
+      for (;;) {
+        if (d >= n) break;
+        const c = css[d];
+        if (c === "(") depth += 1;
+        else if (c === ")") {
+          depth -= 1;
+          if (depth === 0) {
+            d += 1;
+            break;
+          }
+        } else if (c === '"' || c === "'") {
+          const q = c;
+          d += 1;
+          while (d < n && css[d] !== q) {
+            d += 1;
+            tick();
+          }
+        }
+        d += 1;
+        tick();
+      }
+      let pe = d;
+      while (pe < n && css[pe] !== ";" && css[pe] !== "}") {
+        pe += 1;
+        tick();
+      }
+      const decl = css.slice(ps, pe);
+      const strings = decl.match(/"[^"]*"|'[^']*'/g) ?? [];
+      const hostile =
+        hasFetchableUrl(decl) || strings.some((s) => hasFetchableUrl(s.slice(1, -1)));
+      if (hostile) out += css.slice(i, ps);
+      else out += css.slice(i, pe);
+      i = pe;
+      continue scan;
+    }
+    out += css.slice(i, at);
+    if (jNext === jImport) {
+      let e = at + 7;
+      while (e < n && css[e] !== ";" && css[e] !== "{" && css[e] !== "}") {
+        e += 1;
+        tick();
+      }
+      const stmt = css.slice(at, e);
+      if (!hasFetchableUrl(stmt)) out += stmt;
+      i = e;
+      continue scan;
+    }
+    // url( ws? (quoted | bare) ws? )
+    let k = at + 4;
+    while (k < n && isWs(css[k])) {
+      k += 1;
+      tick();
+    }
+    let target = "";
+    let end: number;
+    if (css[k] === '"' || css[k] === "'") {
+      const q = css[k]!;
+      let e = k + 1;
+      while (e < n && css[e] !== q) {
+        e += 1;
+        tick();
+      }
+      if (e >= n) {
+        out += css.slice(at); // unterminated string: browsers drop the declaration
+        break scan;
+      }
+      target = css.slice(k + 1, e);
+      let f = e + 1;
+      while (f < n && isWs(css[f])) f += 1;
+      end = f < n && css[f] === ")" ? f + 1 : e + 1;
+    } else {
+      let e = k;
+      while (e < n && css[e] !== ")" && !isWs(css[e])) {
+        if (css[e] === "\\") {
+          // CSS escape: `\X` or `\<hex>{1,6}` + optional single ws is ONE
+          // token character — `url(\68 ttp://evil)` is an unquoted token
+          // whose text starts "http". Stop-on-whitespace alone would end
+          // the token at the escape and smuggle the scheme past scrutiny.
+          e += 1;
+          let hex = 0;
+          while (e < n && hex < 6 && /[0-9a-fA-F]/.test(css[e]!)) {
+            e += 1;
+            hex += 1;
+          }
+          if (hex > 0 && e < n && isWs(css[e])) e += 1;
+          else if (e < n) e += 1;
+          tick();
+          continue;
+        }
+        e += 1;
+        tick();
+      }
+      target = css.slice(k, e);
+      end = e < n && css[e] === ")" ? e + 1 : e;
+    }
+    if (!hasFetchableUrl(target)) out += css.slice(at, end);
+    i = Math.max(end, at + 4); // always progress
+  }
+  return out;
 }
 
-/** Scrub a CSS-bearing string: drop `@import` statements that fetch, then
- * the offending url() tokens anywhere. */
-function scrubCss(css: string): string {
-  let out = css;
-  out = out.replace(/@import\b[^;{}]*(?:;|$)/gi, (stmt) => (hasFetchableUrl(stmt) ? "" : stmt));
-  out = scrubUrlTokens(out);
-  return out;
+/** scrubCss with the fail-closed budget: over-budget CSS is hostile by
+ *  construction (no real icon sheet scans 400k steps) and yields "". */
+function scrubCssBounded(css: string): string {
+  try {
+    return scrubCss(css);
+  } catch (e) {
+    if (e instanceof OverBudgetCss) return "";
+    throw e;
+  }
 }
 
 /** Scrub a srcset candidate list. Parsed per the HTML srcset algorithm: a
@@ -210,7 +373,7 @@ function scrubAttr(el: Element, name: string, value: string): void {
   if (lower === "xmlns" || lower.startsWith("xmlns:")) return;
 
   if (lower === "style") {
-    const clean = scrubCss(value).trim();
+    const clean = scrubCssBounded(value).trim();
     if (clean === "") el.removeAttribute(name);
     else if (clean !== value) el.setAttribute(name, clean);
     return;
@@ -223,7 +386,7 @@ function scrubAttr(el: Element, name: string, value: string): void {
   }
   if (!hasFetchableUrl(value)) return; // fragments, data:, relative — keep
   if (PAINT_URL_ATTRS.has(lower)) {
-    const clean = scrubUrlTokens(value).trim();
+    const clean = scrubCssBounded(value).trim();
     if (clean === "") el.removeAttribute(name);
     else el.setAttribute(name, clean);
     return;
@@ -252,7 +415,7 @@ DOMPurify.addHook("afterSanitizeElements", (node) => {
   if (node.nodeType !== 1) return;
   const el = node as Element;
   if (el.tagName.toUpperCase() === "STYLE") {
-    const clean = scrubCss(el.textContent ?? "");
+    const clean = scrubCssBounded(el.textContent ?? "");
     if (clean.trim() === "") el.remove();
     else el.textContent = clean;
   }

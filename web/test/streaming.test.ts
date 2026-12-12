@@ -331,3 +331,34 @@ describe("rAF coalescing (pane.ts)", () => {
     }
   });
 });
+
+describe("CodeRabbit round-2 F4: closed list-item fence recognizes the continuation closer", () => {
+  test("- fence closed by `  ``` is CLOSED: no repair, no phantom block", () => {
+    const src = "- ```mermaid\n  graph TD;\n  ```";
+    const r = repairOpenFence(src);
+    expect(r.opened).toBe(false);
+    expect(r.openOffset).toBeNull();
+    expect(r.text).toBe(src);
+  });
+
+  test("the marker form `- \`\`\`` still opens a NEW item, not a closer (695 pin intact)", () => {
+    const r = repairOpenFence("- ```mermaid\n  graph TD;\n- ```");
+    expect(r.opened).toBe(true);
+    expect(r.openOffset).toBe(2);
+    expect(r.text.endsWith("\n  ```")).toBe(true);
+  });
+
+  test("closed list fence under repair:true hydrates exactly once", async () => {
+    const el = document.createElement("div");
+    renderMessage(el, "- ```mermaid\n  graph TD;\n  ```", { repair: true });
+    await settle(el);
+    expect(ph(el).dataset.renderState).toBe("rendered");
+    expect(renderCalls).toBe(1);
+  });
+
+  test("blockquote fence closed with its `> ` marker still closes (688 shapes intact)", () => {
+    const r = repairOpenFence("> ```mermaid\n> graph TD;\n> ```");
+    expect(r.opened).toBe(false);
+    expect(r.text).toBe("> ```mermaid\n> graph TD;\n> ```");
+  });
+});
