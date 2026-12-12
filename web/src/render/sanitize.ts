@@ -396,17 +396,50 @@ function scrubCss(css: string): string {
     pendHostile = false;
     pend = css.slice(ps, atPos);
   };
-  // Forward declaration end — native linear stop at the first `;`/`}`
-  // (identical semantics to the per-char scan, which also stopped at a
-  // string-internal `;`), charged lightly: declarations are disjoint, so
-  // total native scan work across a stylesheet is bounded by its length.
+  // Forward declaration end: the first `;`/`}` at TOP LEVEL — outside
+  // quoted strings and outside parenthesised targets. A `;` inside
+  // `url("data:image/png;base64,…")` or inside the UNQUOTED token
+  // `url(data:image/png;base64,…)` is a target byte, not a declaration
+  // separator (round-15: stopping at it committed the pending prefix
+  // before a later hostile target was judged). Jumps to significant
+  // characters keep the common (quote-free) declaration native-cheap;
+  // adversarial significant-char density costs native regex jumps only:
+  // the scan runs ONCE per declaration and declarations are disjoint, so
+  // total work is linear by construction — the upfront `n+1` per-string
+  // charge already bounds it, and no per-jump budget fee is needed (the
+  // same class as the upfront decode itself).
   const closePendScan = (fromIdx: number) => {
     if (pendEnd >= 0) return;
-    const semi = css.indexOf(";", fromIdx);
-    const brace = css.indexOf("}", fromIdx);
-    pendEnd = semi === -1 ? (brace === -1 ? n : brace) : brace === -1 ? semi : Math.min(semi, brace);
-    scanned += 2 + ((pendEnd - fromIdx) >> 7);
-    if (scanned > SCAN_BUDGET) throw new OverBudgetCss();
+    const significant = /[;{}"'\\()]/g;
+    let x = fromIdx;
+    let depth = 0;
+    let inStr = "";
+    while (x < n) {
+      significant.lastIndex = x;
+      const m = significant.exec(css);
+      if (!m) {
+        x = n;
+        break;
+      }
+      const c = m[0];
+      x = m.index + 1;
+      if (inStr) {
+        if (c === "\\") x += 1; // escaped byte inside the string
+        else if (c === inStr) inStr = "";
+        continue;
+      }
+      if (c === '"' || c === "'") inStr = c;
+      else if (c === "\\") x += 1; // CSS escape: consumes next char
+      else if (c === "(") depth += 1;
+      else if (c === ")") {
+        if (depth > 0) depth -= 1;
+      } else if (depth === 0 && (c === ";" || c === "}")) {
+        x = m.index;
+        break;
+      }
+    }
+    pendEnd = Math.min(x, n);
+    tick(); // one charge per declaration scan
   };
   scan: while (i < n) {
     const di = diAt[i]!;

@@ -1189,3 +1189,45 @@ describe("round 14 — the whole-declaration drop is retroactive (buffered verdi
     expect(out).toContain("@layer l");
   });
 });
+
+describe("round 15 — top-level declaration end: ';' inside a target is not a separator", () => {
+  const wrapCss = (body: string) =>
+    '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{' +
+    body +
+    '</style><rect width="9" height="9"/></svg>';
+
+  test("semicolon inside a QUOTED data-URI target cannot flush the buffer early (reviewer literal)", () => {
+    const out = sanitizeSvg(
+      wrapCss('background-image: image-set(url("/a") 1x), url("data:image/png;base64,AAA"), image("http://evil.invalid/y")'),
+    );
+    // The pendEnd scan used to stop at the `;` inside `base64;`,
+    // committing `image-set(url("/a") 1x), url("data:…")` before the
+    // hostile image() tail was reached. Whole declaration, absent.
+    expect(out).not.toContain("evil.invalid");
+    expect(out).not.toContain("image-set");
+    expect(out).not.toContain("data:image/png");
+  });
+  test("semicolon inside an UNQUOTED url(data:…;base64,…) token: same drop", () => {
+    // A `;` inside a url-token body is legal CSS (the construct parser
+    // already reads the token whole); the declaration-end scan must
+    // agree — paren depth, not byte position, decides the boundary.
+    const out = sanitizeSvg(
+      wrapCss('background-image: image-set(url("/a") 1x), url(data:image/png;base64,AAA), image("http://evil.invalid/y")'),
+    );
+    expect(out).not.toContain("evil.invalid");
+    expect(out).not.toContain("image-set");
+    expect(out).not.toContain("data:image/png");
+  });
+  test("control: benign declaration containing ';' inside a data URL survives byte-exact", () => {
+    const out = sanitizeSvg(wrapCss('background-image: url("data:image/png;base64;abc")'));
+    expect(out).toContain("data:image/png;base64;abc");
+  });
+  test("hostile FIRST, benign `;`-bearing tail: nothing of the declaration survives", () => {
+    const out = sanitizeSvg(
+      wrapCss('background-image: image("http://evil.invalid/x"), url("data:image/png;base64;AAA")'),
+    );
+    expect(out).not.toContain("evil.invalid");
+    expect(out).not.toContain("data:image/png");
+    expect(out).not.toContain("image(");
+  });
+});
