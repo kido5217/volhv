@@ -2,7 +2,7 @@
 
 ## 1. Dependencies and skeleton
 
-- [ ] 1.1 Add the grounded deps (proposal list, current npm versions)
+- [x] 1.1 Add the grounded deps (proposal list, current npm versions)
       via pnpm, plus devDep `jsdom`; scaffold `web/src/render/` with
       typed placeholder modules (wired by tasks 2–3); commit the
       lockfile; `tsc --noEmit && vite build` green; `pnpm why katex`
@@ -12,7 +12,7 @@
 
 ## 2. Sanitization core
 
-- [ ] 2.1 `web/src/render/sanitize.ts`: `htmlProfile` + `svgProfile`
+- [x] 2.1 `web/src/render/sanitize.ts`: `htmlProfile` + `svgProfile`
       per design D4 (shared hooks: `on*` attrs, `javascript:` URIs,
       and the fetch-channel URL scrub over both profiles — CSS
       anywhere, URL-bearing attributes everywhere, the one exception
@@ -52,7 +52,7 @@
 
 ## 3. Pipeline + router
 
-- [ ] 3.1 Build the unified pipeline (remark-parse + gfm + math +
+- [x] 3.1 Build the unified pipeline (remark-parse + gfm + math +
       directive → router → `remark-rehype` bridge
       (`allowDangerousHtml` off) → `rehype-katex` (`output: "html"`)
       → highlight → stringify → `htmlProfile`); the router stamps
@@ -61,7 +61,7 @@
       custom bridge handler; registry maps lang → lazy module import.
       Check: `vite build` output listing shows a per-renderer chunk
       for each engine (none bundled into the main chunk).
-- [ ] 3.2 Wire `main.ts`: committed blocks and the transient pane call
+- [x] 3.2 Wire `main.ts`: committed blocks and the transient pane call
       `renderInto(el, text)` instead of `textContent` (the host
       becomes a `div` — block-level markdown is invalid inside the
       current `<p>`). Check: vitest routing tests — registered langs
@@ -89,7 +89,7 @@
 
 ## 4. Fence renderers
 
-- [ ] 4.1 `mermaid` (render → svgProfile sanitize → DOM): valid
+- [x] 4.1 `mermaid` (render → svgProfile sanitize → DOM): valid
       diagram renders; invalid shows state `fallback` + reason;
       engine-free guard for the foreignObject ban: sanitize a
       synthetic labeled SVG (svg-text labels survive, a
@@ -101,7 +101,7 @@
       engine-output `<foreignObject` guard (not a silent
       label-less `rendered`); stub-contract test for the engine
       interface.
-- [ ] 4.2 `chart` (vegaLite.validate → `compile` → vega View with
+- [x] 4.2 `chart` (vegaLite.validate → `compile` → vega View with
       rejecting loader, SVG renderer → `View#toSVG()` → `svgProfile`
       sanitize): valid spec renders; malformed JSON and invalid schema
       each fall back naming the reason; a `data.url` fixture and a
@@ -109,7 +109,7 @@
       with `data-render-class="chart"` and
       `data-render-state="fallback"` plus the rejection reason — the
       fetch spy shows zero requests.
-- [ ] 4.3 `svg` fence: parse + svgProfile only; malicious-svg fixture
+- [x] 4.3 `svg` fence: parse + svgProfile only; malicious-svg fixture
       renders stripped, benign renders whole. Check: vitest — the
       malicious fixture renders benign with zero `script` elements;
       wholly content-empty `svg` fences of all three 2.1 shapes
@@ -124,12 +124,12 @@
       graphics; two live `<use href="#icon">` references to one
       paintable `<symbol>` render — chain-scoped marking must not
       let a sibling chain's walk empty the second reference.
-- [ ] 4.4 `dot` via @viz-js/viz (wasm embedded in the engine's own JS
+- [x] 4.4 `dot` via @viz-js/viz (wasm embedded in the engine's own JS
       — probed; no separate `.wasm` asset exists): valid digraph
       renders; garbage falls back. Check: the lazy `dot` chunk sits
       inside scan-dist's JS-text scan set and the byte-scan still
       fails closed and passes; the engine fetches no asset at runtime.
-- [ ] 4.5 Extend `scan-dist.mjs`'s text pass: keep the host-name
+- [x] 4.5 Extend `scan-dist.mjs`'s text pass: keep the host-name
       tripwire, add a generic detector for fetchable `http(s)://` and
       protocol-relative `//host/` URLs, with a per-reason allowlist
       for inert strings (XML namespace constants, engine attribution
@@ -139,7 +139,7 @@
 
 ## 5. Streaming integration
 
-- [ ] 5.1 Transient pane renders through the pipeline each batch with
+- [x] 5.1 Transient pane renders through the pipeline each batch with
       rAF coalescing; fence-repair pre-pass marks the open final
       fence, nested case included — ephemeral text ending inside an
       open `mermaid` fence in a blockquote leaves the nested
@@ -163,10 +163,10 @@
 
 ## 6. Gates and disclosure
 
-- [ ] 6.1 `pnpm -C web test`, `pnpm -C web build` (tsc + scan-dist)
+- [x] 6.1 `pnpm -C web test`, `pnpm -C web build` (tsc + scan-dist)
       green; `openspec validate rich-render --strict` green;
       `nix flake check` unaffected.
-- [ ] 6.2 Record the D7 coverage edge honestly: list which engine
+- [x] 6.2 Record the D7 coverage edge honestly: list which engine
       happy-paths run headless in vitest and which shipped as
       stub-contract + manual README check line; PR body carries the
       list and the manual offline-LAN verification (isolated host,
@@ -174,5 +174,7 @@
       CSS/paint-URL svg fixture attempted, browser Network tab shows
       zero requests leaving the origin, and a fresh fence-free page
       load paints with zero renderer-chunk requests — the
-      chunk-level proof of lazy loading that 3.2's import spy cannot
-      make).
+      chunk-level proof of lazy loading that 3.2 import spy cannot
+      make). RUN 2026-12-12 on the isolated host (WAN down at the
+      router, DNS unresolved): all four legs pass; record in PR #23
+      body ("Offline-LAN verification — RUN").

@@ -1,0 +1,12 @@
+# katex single-version rule (design Context): rehype-katex@7 and
+# micromark-extension-math hard-depend on katex ^0.16.0, and mermaid@12.4.1
+# hard-depends on ^0.18.0. Without the override the tree carries TWO KaTeX
+# releases — one typesets the HTML (0.16), the other ships bytes no page ever
+# loads — the exact drift the proposal's pin exists to prevent. The override
+# pins the whole tree to 0.16.47: mermaid imports katex only dynamically, for
+# math-in-labels, and calls renderToString — API-identical across 0.16/0.18 —
+# and that output is HTML-label output, which the foreignObject guard routes
+# to fallback under our posture anyway. `pnpm why katex` must show ONE version
+# (task 1.1 gate).
+overrides:
+  katex: 0.16.47
