@@ -447,6 +447,12 @@ function stripHtmlComments(src) {
         j += 1;
       }
       s += seg.slice(lt, Math.min(j, n)); // tag kept whole, URLs visible
+      // The '>' itself must leave a boundary character: eating it fuses
+      // an unquoted attribute's tail with following text (round-12 7844:
+      // `<img src=//evil.invalid>!` became `//evil.invalid!`, a host the
+      // fetchability gate rejects, silently hiding the URL). '>' is not
+      // a host character, so including it ends the URL match cleanly.
+      if (j < n) s += ">";
       k = j + 1;
     }
     return s;
@@ -668,6 +674,14 @@ for (const f of textFiles) {
   }
   if (scanAs("a.html", '<div><!-- <img src="//commented.invalid"> --><p>x</p></div>').length !== 0) {
     console.error("scan-dist self-test: real HTML comments must still be removable");
+    failed = true;
+  }
+  // Round-12 7844: an UNQUOTED attribute's '>' must survive tag stripping
+  // as a delimiter. Eating it fused the tail text into the tag
+  // (`<img src=//evil.invalid>!` -> `//evil.invalid!`), a host the
+  // fetchability gate rejects — the URL vanished silently.
+  if (scanAs("a.html", "<img src=//evil.invalid>!").length === 0) {
+    console.error("scan-dist self-test: '>' delimiter must survive unquoted-attribute tag stripping");
     failed = true;
   }
   // Backslash forms (`/\\evil`) are deliberately NOT added to the file

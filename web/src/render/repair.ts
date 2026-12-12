@@ -112,6 +112,13 @@ interface OpenFence {
   /** Prefix TEXT for the appended closer: the opener's continuation
    * prefix (list runs blank-filled, blockquote runs verbatim). */
   closerText: string;
+  /** True when the fence's container is (partly) a BLOCKQUOTE: only `>`
+   * continues a blockquote — spaces never do. A non-blank line without
+   * the marker ENDS the container even when its indentation equals the
+   * container column (round-12 7870: `  ``` after a `> ` fence is an
+   * OUTER opener, not a continuation; the old numeric column test read
+   * the two spaces as staying in the quote). */
+  requiresMarker: boolean;
   offset: number;
 }
 
@@ -134,13 +141,16 @@ export function repairOpenFence(text: string): RepairResult {
   // rejected it and let partial source hydrate).
   const infoAllowed = (m: RegExpExecArray): boolean =>
     m[2][0] !== "`" || !m[3].includes("`");
-  // A continuation-prefix matcher from literal prefix text; `> ` runs
-  // get an optional trailing space (`>``` continues a `> ` blockquote —
-  // the parser closes the fence there, round-7 149-probe), so the regex
-  // escape happens BEFORE relaxing the space.
+  // A continuation-prefix matcher from literal prefix text. EVERY `>`
+  // run gets an optional trailing space (`> ?`), matching the parser in
+  // BOTH directions (round-7 149-probe: `>``` closes a `> ` quote;
+  // round-12 7861: `>    ``` closes a `>```-opened quote — the first
+  // space after a spaceless marker is the marker's optional space, the
+  // ≤3 fence indent is counted AFTER it). The regex escape happens
+  // BEFORE relaxing the space.
   const flexOf = (prefixText: string): RegExp =>
     new RegExp(
-      "^" + prefixText.replace(/[.*?^${}()|[\]\\]/g, "\\$&").replaceAll("> ", "> ?"),
+      "^" + prefixText.replace(/[.*?^${}()|[\]\\]/g, "\\$&").replaceAll(/> ?/g, "> ?"),
     );
   const indentOf = (s: string): number => /^ */.exec(s)![0].length;
   // Closer test at one column: continuation prefix, then ≤3 spaces, then
@@ -167,20 +177,28 @@ export function repairOpenFence(text: string): RepairResult {
     if (m !== null && !infoAllowed(m)) return null; // opener-shaped, info-banned
     if (m !== null) {
       let containerCol = prefix.length; // 0 when the line carries no marker
-      const closerCols = [flexOf(continuation)];
+      let closerCols = [flexOf(continuation)];
+      let closerText = continuation;
       if (containerCol === 0 && itemCol !== null && m[1].length >= itemCol) {
         // The opener sits inside the open item at its content column:
         // closers read there too, and that column bounds the container
         // for dedent-termination (E10-probe: `  \`\`\`m` under `- x`
-        // closes when a later line dedents below column 2).
-        closerCols.push(flexOf(" ".repeat(itemCol)));
+        // closes when a later line dedents below column 2). The item
+        // continuation REPLACES the empty prefix (round-12 7868): `^`
+        // matches every line, so keeping it alongside meant the second
+        // fence's column-0 opener never terminated the first — and the
+        // appended closer must use the same continuation, or a column-0
+        // repair suffix lands inside the still-open item.
+        closerCols = [flexOf(" ".repeat(itemCol))];
+        closerText = " ".repeat(itemCol);
         containerCol = itemCol;
       }
       return {
         fence: m[2],
         closerCols,
         containerCol,
-        closerText: continuation,
+        closerText,
+        requiresMarker: closerText.includes(">"),
         offset: at + prefix.length + m[1].length,
       };
     }
@@ -194,6 +212,7 @@ export function repairOpenFence(text: string): RepairResult {
           closerCols: [flexOf(" ".repeat(itemCol))],
           containerCol: itemCol,
           closerText: " ".repeat(itemCol),
+          requiresMarker: false, // list continuation: spaces keep the container
           offset: at + itemCol + m2[1].length,
         };
       }
@@ -212,10 +231,13 @@ export function repairOpenFence(text: string): RepairResult {
     if (open !== null) {
       const o = open;
       const continues = o.closerCols.some((c) => c.exec(line) !== null);
-      if (!continues && line.trim() !== "" && indentOf(line) < o.containerCol) {
+      if (!continues && line.trim() !== "" && (o.requiresMarker || indentOf(line) < o.containerCol)) {
         // The container holding the fence ends HERE: the fence closes
         // and this line belongs to the outer container (where it may
-        // itself open the next fence).
+        // itself open the next fence). For a BLOCKQUOTE container the
+        // missing marker alone proves the exit — spaces cannot continue
+        // a quote at any column (round-12 7870); for list/top-level
+        // containers the numeric dedent test applies.
         open = closedLine(line, prefix, continuation, offset);
       } else if (o.closerCols.some((c) => isCloserAt(line, c, o.fence))) {
         open = null;

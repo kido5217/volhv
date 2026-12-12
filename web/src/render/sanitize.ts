@@ -357,9 +357,14 @@ function scrubCss(css: string): string {
     if (jNext === jImg) {
       // Declaration containing the resource function: back to the
       // previous `;`/`{` boundary, forward past the balanced parens to
-      // the next `;`/`}`. Any fetchable quoted string (or url token) in
-      // the args drops the whole declaration — a half-scrubbed image-set
-      // is a broken layer, and dropping the layer is the fail-closed cut.
+      // the next `;`/`}`. EVERY resource argument's TARGET is judged
+      // (round-12 7875): a nested `url("data:…")` inside image-set keeps
+      // the same data-URI exemption the plain url() branch grants — the
+      // old whole-declaration scan read the encoded xmlns inside a
+      // data:image/svg+xml PAYLOAD as an external target and dropped a
+      // benign layer the design keeps. Any external target still drops
+      // the WHOLE declaration: a half-scrubbed image-set is a broken
+      // layer, and dropping the layer is the fail-closed cut.
       let ps = at;
       while (ps > 0 && css[ps - 1] !== ";" && css[ps - 1] !== "{" && css[ps - 1] !== "}") {
         ps -= 1;
@@ -367,6 +372,7 @@ function scrubCss(css: string): string {
       }
       let d = at;
       let depth = 0;
+      let fnClose = n; // index of the construct's matching ')' (walk breaks here)
       for (;;) {
         if (d >= n) break;
         const c = css[d];
@@ -374,6 +380,7 @@ function scrubCss(css: string): string {
         else if (c === ")") {
           depth -= 1;
           if (depth === 0) {
+            fnClose = d;
             d += 1;
             break;
           }
@@ -394,10 +401,90 @@ function scrubCss(css: string): string {
         pe += 1;
         tick();
       }
-      const decl = css.slice(ps, pe);
-      const strings = decl.match(/"[^"]*"|'[^']*'/g) ?? [];
-      const hostile =
-        hasFetchableUrl(decl) || strings.some((s) => hasFetchableUrl(s.slice(1, -1)));
+      // Per-argument target judgement (round-12 7875). Split at
+      // top-level commas (quotes + nesting respected), then deep-scan
+      // each argument: every QUOTED STRING is judged on its content,
+      // every url(...) on the bytes inside its parens (quotes stripped —
+      // so the data-URI exemption sees `data:…` at position 0), nested
+      // non-url functions recurse, and everything NOT covered by a
+      // string/url span (bare tokens, percent forms, layer descriptors)
+      // is judged as a joined rest — so no shape hides behind a sibling.
+      const unq = (s: string): string => {
+        const t = s.trim();
+        if (t.length >= 2 && (t[0] === '"' || t[0] === "'") && t[t.length - 1] === t[0]) return t.slice(1, -1);
+        return t;
+      };
+      const splitArgs = (s: string): string[] => {
+        const parts: string[] = [];
+        let cur = "";
+        let dp = 0;
+        let q = "";
+        for (let x = 0; x < s.length; x++) {
+          const ch = s[x]!;
+          if (q !== "") {
+            cur += ch;
+            if (ch === "\\" && x + 1 < s.length) cur += s[++x];
+            else if (ch === q) q = "";
+            continue;
+          }
+          if (ch === '"' || ch === "'") q = ch;
+          if (ch === "(") dp += 1;
+          else if (ch === ")") dp -= 1;
+          if (ch === "," && dp === 0) {
+            parts.push(cur);
+            cur = "";
+            continue;
+          }
+          cur += ch;
+        }
+        parts.push(cur);
+        return parts;
+      };
+      const argHostile = (arg: string): boolean => {
+        tick();
+        let rest = "";
+        for (let x = 0; x < arg.length; x++) {
+          const ch = arg[x]!;
+          if (ch === '"' || ch === "'") {
+            const q = ch;
+            let e = x + 1;
+            while (e < arg.length && arg[e] !== q) {
+              if (arg[e] === "\\") e += 1; // \" is a string byte, not a terminator
+              e += 1;
+              tick();
+            }
+            if (hasFetchableUrl(arg.slice(x + 1, e))) return true;
+            x = e;
+            continue;
+          }
+          if (ch === "(") {
+            let s = x;
+            while (s > 0 && /[a-zA-Z0-9_.\\%-]/.test(arg[s - 1]!)) s -= 1;
+            const fname = arg.slice(s, x).toLowerCase();
+            let dp = 0;
+            let e = x;
+            for (; e < arg.length; e++) {
+              const c = arg[e]!;
+              if (c === "(") dp += 1;
+              else if (c === ")") {
+                dp -= 1;
+                if (dp === 0) break;
+              }
+              tick();
+            }
+            const inner = arg.slice(x + 1, Math.min(e, arg.length));
+            if (fname === "url") {
+              if (hasFetchableUrl(unq(inner))) return true;
+            } else if (argHostile(inner)) return true;
+            x = e;
+            continue;
+          }
+          rest += ch;
+        }
+        return hasFetchableUrl(unq(rest));
+      };
+      const fnBody = css.slice(css.indexOf("(", at) + 1, fnClose);
+      const hostile = splitArgs(fnBody).some(argHostile);
       if (hostile) out += css.slice(i, ps);
       else out += css.slice(i, pe);
       i = pe;

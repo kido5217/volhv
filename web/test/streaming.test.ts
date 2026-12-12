@@ -443,4 +443,39 @@ describe("round-7 repair container rules (parser-pinned)", () => {
     expect(repairOpenFence("```mermaid\ngraph TD;\n      ```\n").openOffset).toBe(0); // content
     expect(repairOpenFence("```mermaid\ngraph TD;\n    ```\n").openOffset).toBe(0); // content
   });
+
+  test("round-12: blockquote marker-space both ways, quote exit by marker, list-only prefix", () => {
+    // 7861: the marker space is OPTIONAL AFTER EACH `>` RUN, in both
+    // directions — a `>``` (spaceless) opener still reads the first
+    // space of `>    ``` as the marker's, leaving relative indent 3:
+    // CLOSED (old code made the space optional only when the opener had
+    // one, counting all four spaces as indent → stranded streaming).
+    expect(repairOpenFence(">```mermaid\n> graph TD;\n>    ```\n").openOffset).toBe(null);
+    // round-7 control, unchanged: `>``` closes a `> ` quote.
+    expect(repairOpenFence("> ```mermaid\n> graph TD;\n>```\n").openOffset).toBe(null);
+    // 7868: a list item's continuation REPLACES the empty prefix — `^`
+    // matched every line, so a column-0 opener never terminated the
+    // item's fence. Parser (remark-parse 11.0.0, probed): two code nodes
+    // at 10 and 33 — the scanner must land on 33, and the appended
+    // closer must use the item continuation (a column-0 suffix would
+    // land back inside the open item as a second code block).
+    const p6 = "- item\n\n  ```mermaid\n  graph TD;\n```mermaid\ngraph LR;";
+    const r6 = repairOpenFence(p6);
+    expect(r6.openOffset).toBe(33);
+    // the appended closer belongs to the SECOND fence (the first closed at
+    // the column-0 dedent): column-0 opener, column-0 closer — no suffix
+    // can land back inside the closed item as an empty code block.
+    expect(r6.text.endsWith("\n```")).toBe(true);
+    // 7870: a BLOCKQUOTE is continued ONLY by `>` — spaces cannot hold a
+    // quote at any column. `  ``` after a `> ` fence is an OUTER opener
+    // (parser: nodes at 2 and 27), not a continuation the numeric column
+    // test could satisfy.
+    const p7 = "> ```mermaid\n> graph TD;\n  ```mermaid\n  graph LR;";
+    const r7 = repairOpenFence(p7);
+    expect(r7.openOffset).toBe(27);
+    // the reopened fence lives in the OUTER container (empty flex): a
+    // column-0 closer is relative-indent 0 — a valid close for the
+    // column-2 opener; no quote marker can be fabricated onto it.
+    expect(r7.text.endsWith("\n```")).toBe(true);
+  });
 });

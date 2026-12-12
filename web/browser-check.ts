@@ -104,6 +104,16 @@ const FIXTURES: Fixture[] = [
     markdown:
       "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@font-face{font-family:volhv-evil;src:local(\"Arial\")}text{font-family:volhv-evil}</style><text x=\"0\" y=\"14\">in</text></svg>\n```",
   },
+  {
+    // Round-12 7853: unwrapping @layer must keep the INNER rule live.
+    // Computed fill rgb(255,165,0) proves the rule survived scoping —
+    // absence of the wrapper text alone would also pass when the whole
+    // layer (rule included) were dropped.
+    id: "scope-layer",
+    title: "round-12 — @layer inner rule still paints its own rect",
+    markdown:
+      "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><style>@layer theme{rect{fill:orange}}</style><rect width=\"40\" height=\"20\"/></svg>\n```",
+  },
 ];
 
 declare global {
@@ -177,6 +187,11 @@ async function run(): Promise<unknown> {
       katexSvgs: card.querySelectorAll(".katex svg").length,
       // scope isolation (round-10): real computed paint per graphic
       rectFill: rect ? getComputedStyle(rect).fill : null,
+      // round-12 7853: for scope-layer, the emitted sheet must carry the
+      // UNWRAPPED scoped rule and no @layer wrapper — pair with
+      // rectFill (orange = the inner rule is computed-live).
+      layerSheetText:
+        f.id === "scope-layer" ? (card.querySelector("style")?.textContent ?? null) : undefined,
       scopeToken: card.querySelector("[data-scoped-render]")?.getAttribute("data-scoped-render") ?? null,
       outsideFill,
       // round-11: document-wide font squatting. document.fonts.check()

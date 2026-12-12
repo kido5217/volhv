@@ -956,12 +956,13 @@ describe("round-7/10 graphic stylesheet scoping (no document or cross-graphic le
     // CSSOM): every emitted rule must bind a real selector.
     expect(styleText).not.toMatch(/\]\s*\{/);
     const token = el.firstElementChild!.getAttribute("data-scoped-render")!;
-    // conditional groups survive with their condition (in engines whose
-    // CSSOM parses the construct: @layer unwrapping is Chromium-verable,
-    // jsdom's parser drops @layer at parse time — fail-closed, asserted
-    // only as global-absence above)
+    // conditional groups survive with their condition; @layer is now
+    // RECOGNIZED by its CSSOM interface (type reports 0 — round-12 7853)
+    // and unwrapped: the inner rule survives scoped, the global layer
+    // slot is gone.
     expect(styleText).toContain("@media screen");
     expect(styleText).toContain(`[data-scoped-render="${token}"] text`);
+    expect(styleText).toContain(`[data-scoped-render="${token}"] tspan`);
     // the font name never reaches the document's font registry (jsdom
     // has no FontFaceSet — the registry leg + its control run in the
     // browser harness, scope-font fixture in browser-check.ts;
@@ -1031,5 +1032,83 @@ describe("round-7/10 graphic stylesheet scoping (no document or cross-graphic le
     // Structural equality once the token is normalized: the restore lane
     // carries the identical render, re-keyed.
     expect(b.innerHTML.replace(/gs\d+/g, "gs#")).toBe(a.innerHTML.replace(/gs\d+/g, "gs#"));
+  });
+
+  test("round-12: re-token renames ONLY the scope plumbing, never payload content", async () => {
+    // 7848: the old global string-replace renamed a payload label whose
+    // text equalled a token literal — the node stayed "rendered" but the
+    // diagram's visible text changed. DOM-precise re-tokenization leaves
+    // payload text and attributes verbatim.
+    const { insertGraphic, retokenScopedHtml } = await import("../src/render/graphic");
+    const el = document.createElement("div");
+    insertGraphic(
+      el,
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{fill:red}</style>' +
+        '<text>gs1</text><rect width="9" height="9" data-tag="gs1"/></svg>',
+    );
+    const restored = retokenScopedHtml(el.innerHTML, "gs777");
+    const probe = document.createElement("div");
+    probe.innerHTML = restored;
+    expect(probe.querySelector("text")!.textContent).toBe("gs1"); // label survives
+    expect(probe.querySelector("rect")!.getAttribute("data-tag")).toBe("gs1"); // attrs survive
+    // the plumbing DID move to the new token:
+    expect(probe.querySelector("[data-scoped-render]")!.getAttribute("data-scoped-render")).toBe("gs777");
+    expect(probe.querySelector("style")!.textContent).toContain(`[data-scoped-render="gs777"] rect`);
+    expect(restored).not.toContain(`data-scoped-render="gs1"`);
+  });
+
+  test("round-12: @container scoped by interface, selector commas inside quotes survive", async () => {
+    // 7853: CSSOM reports type 0 for post-CSS2.1 grouping rules — the
+    // numeric constants stopped being updated. Recognition by interface
+    // keeps the container condition and its (scoped) inner rules; the
+    // old numeric test silently DROPPED them.
+    // 7858: selector lists split only at TOP-LEVEL commas — a comma
+    // inside a quoted attribute value must not splice the prefix in.
+    const { insertGraphic } = await import("../src/render/graphic");
+    const el = document.createElement("div");
+    insertGraphic(
+      el,
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>' +
+        '@container (min-width:1px){ circle{fill:blue} } rect[data-label="A,B"]{fill:green}</style>' +
+        "<circle r=\"4\"/><rect width=\"9\" height=\"9\"/></svg>",
+    );
+    const token = el.firstElementChild!.getAttribute("data-scoped-render")!;
+    const styleText = el.querySelector("style")!.textContent ?? "";
+    expect(styleText).toContain("@container");
+    expect(styleText).toContain(`[data-scoped-render="${token}"] circle`);
+    // the attribute value keeps its comma: ONE scoped selector carrying
+    // the full `rect[data-label="A,B"]` (a split would have emitted two
+    // fragments, neither containing the closing quote)
+    expect(styleText).toContain(`[data-scoped-render="${token}"] rect[data-label="A,B"]`);
+  });
+
+  test("round-12: image-set keeps nested url(data:) layers, rejects any external layer", async () => {
+    // 7875: whole-declaration scanning read the ENCODED xmlns inside a
+    // data:image/svg+xml PAYLOAD as an external target and dropped the
+    // benign layer image-set() is allowed to carry — while the same data
+    // URI in a plain url() survived. Per-argument judgement: every target
+    // gets the same exemption analysis; ANY external layer still drops
+    // the whole declaration (fail-closed posture unchanged).
+    const dataLayer =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{background-image:' +
+      'image-set(url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27%3E%3C/svg%3E") 1x)}</style>' +
+      "<rect width=\"9\" height=\"9\"/></svg>";
+    const kept = sanitizeSvg(dataLayer);
+    expect(kept).toContain("image-set");
+    expect(kept).toContain("data:image/svg+xml");
+    // external layer beside a data layer: the WHOLE declaration goes
+    const mixed =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{background-image:' +
+      'image-set(url("data:image/png;base64,AAA") 1x, url("http://evil.invalid/x.png") 2x)}</style><rect width="9" height="9"/></svg>';
+    const dropped = sanitizeSvg(mixed);
+    expect(dropped).not.toContain("evil.invalid");
+    expect(dropped).not.toContain("data:image/png");
+    // image() space-separated form: string URL + color stop (the exact
+    // shape a comma-only arg splitter missed)
+    const imgForm = sanitizeSvg(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{background-image:' +
+      "image('https://evil.invalid/x.png' rgb(0 0 0 / 0.5))}</style><rect width=\"9\" height=\"9\"/></svg>",
+    );
+    expect(imgForm).not.toContain("evil.invalid");
   });
 });

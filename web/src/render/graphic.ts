@@ -24,12 +24,28 @@ export function newScopeToken(): string {
 }
 
 /** Re-key a cached graphic's scoped markup to `token` before insertion.
- *  String-level replaceAll over the cached HTML: a payload that carries a
- *  token literal gets OVER-scoped by the rename (its rule merely binds to
- *  this graphic) — the substitution can never un-scope anything. */
+ *  DOM-precise (round-12 7848): ONLY the scope attribute values and the
+ *  generated selector prefixes inside <style> text are renamed — a
+ *  payload label or data value that happens to equal the old token
+ *  ("gs1" as visible SVG text) survives verbatim. Renaming inside
+ *  <style> text is the selector surface itself; visible content never
+ *  lives there. */
 export function retokenScopedHtml(html: string, token: string): string {
-  const m = new RegExp(`${SCOPE_ATTR}="([^"]+)"`).exec(html);
-  return m && m[1] !== token ? html.split(m[1]).join(token) : html;
+  const probe = document.createElement("div");
+  probe.innerHTML = html;
+  let changed = false;
+  for (const el of Array.from(probe.querySelectorAll(`[${SCOPE_ATTR}]`))) {
+    const old = el.getAttribute(SCOPE_ATTR);
+    if (old === null || old === token) continue;
+    el.setAttribute(SCOPE_ATTR, token);
+    const needle = `[${SCOPE_ATTR}="${old}"]`;
+    for (const st of Array.from(el.matches("style") ? [] : el.querySelectorAll("style"))) {
+      const t = st.textContent ?? "";
+      if (t.includes(needle)) st.textContent = t.split(needle).join(`[${SCOPE_ATTR}="${token}"]`);
+    }
+    changed = true;
+  }
+  return changed ? probe.innerHTML : html;
 }
 
 /** Rewrite a parsed rule set so every selector is descendant-prefixed
@@ -49,8 +65,43 @@ const TYPE_MEDIA = 4;
 const TYPE_FONT_FACE = 5;
 const TYPE_KEYFRAMES = 7;
 const TYPE_SUPPORTS = 12;
-const TYPE_CONTAINER = 26;
-const TYPE_LAYER = 23;
+
+/** Split a selector list at TOP-LEVEL commas only (round-12 7858):
+ *  `rect[data-label="A,B"]` carries a comma inside a quoted attribute
+ *  value; a naive split would splice the prefix into the attribute and
+ *  break the match. Quotes (with backslash escapes) and bracket/paren
+ *  nesting are respected. */
+function splitSelectors(sel: string): string[] {
+  const parts: string[] = [];
+  let cur = "";
+  let depth = 0;
+  let q = "";
+  for (let i = 0; i < sel.length; i++) {
+    const ch = sel[i];
+    if (q !== "") {
+      cur += ch;
+      if (ch === "\\" && i + 1 < sel.length) cur += sel[++i];
+      else if (ch === q) q = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[") depth++;
+    else if (ch === ")" || ch === "]") depth--;
+    if (ch === "," && depth === 0) {
+      parts.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  parts.push(cur);
+  return parts;
+}
+
 function scopeRules(rules: CSSRuleList, token: string): string {
   const prefix = `[${SCOPE_ATTR}="${token}"]`;
   let out = "";
@@ -60,23 +111,32 @@ function scopeRules(rules: CSSRuleList, token: string): string {
     // the selector branch, and an empty selector is never an element rule.
     const group = rule as CSSGroupingRule;
     if (group.type === TYPE_FONT_FACE || group.type === TYPE_KEYFRAMES) continue; // name squatters
+    // Modern grouping rules report type 0 (the numeric constants were
+    // dropped for post-CSS2.1 rules, round-12 7853) — identify them by
+    // their CSSOM interfaces, guarded for engines lacking them.
+    if (typeof CSSLayerBlockRule !== "undefined" && rule instanceof CSSLayerBlockRule) {
+      if (group.cssRules) out += scopeRules(group.cssRules, token); // unwrap: keep rules, drop global slot
+      continue;
+    }
+    if (typeof CSSContainerRule !== "undefined" && rule instanceof CSSContainerRule && group.cssRules) {
+      const inner = scopeRules(group.cssRules, token);
+      if (inner.trim() === "") continue;
+      const text = group.cssText;
+      out += `${text.slice(0, text.indexOf("{") + 1)}\n${inner}}\n`;
+      continue;
+    }
     const style = rule as CSSStyleRule;
     if (typeof style.selectorText === "string") {
       if (style.selectorText.trim() === "") continue; // @page in CSSOM shape
-      const sel = style.selectorText
-        .split(",")
+      const sel = splitSelectors(style.selectorText)
         .map((s) => `${prefix} ${s.trim()}`)
         .join(", ");
       out += `${sel} { ${style.style.cssText} }\n`;
       continue;
     }
-    if (group.type === TYPE_LAYER && group.cssRules !== undefined) {
-      out += scopeRules(group.cssRules, token); // unwrap: keep rules, drop global slot
-      continue;
-    }
     if (
       group.cssRules !== undefined &&
-      (group.type === TYPE_MEDIA || group.type === TYPE_SUPPORTS || group.type === TYPE_CONTAINER)
+      (group.type === TYPE_MEDIA || group.type === TYPE_SUPPORTS)
     ) {
       const inner = scopeRules(group.cssRules, token);
       if (inner.trim() === "") continue;
@@ -84,7 +144,8 @@ function scopeRules(rules: CSSRuleList, token: string): string {
       out += `${text.slice(0, text.indexOf("{") + 1)}\n${inner}}\n`;
       continue;
     }
-    // @import, unknown or exotic at-rules: dropped rather than trusted.
+    // @import, @page/@namespace shapes, unknown or exotic at-rules:
+    // dropped rather than trusted.
   }
   return out;
 }
