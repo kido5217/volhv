@@ -478,4 +478,31 @@ describe("round-7 repair container rules (parser-pinned)", () => {
     // column-2 opener; no quote marker can be fabricated onto it.
     expect(r7.text.endsWith("\n```")).toBe(true);
   });
+  test("round-16: up to 3 spaces of marker INDENT before each `>` continues (and closes) the quote", () => {
+    // 7875-thread: the continuation matcher pinned the quote marker to
+    // column 0, so a legally indented `  > graph TD;` was read as a
+    // container exit and the pipeline hydrated the partial fence instead
+    // of streaming it. Parser (remark-parse 11.0.0, probed): the fence
+    // stays OPEN to EOF — code node 2-26, value "graph TD;" (marker
+    // stripped). CommonMark admits 0-3 spaces before EACH blockquote
+    // marker; the numeric `indentOf < containerCol` test cannot express
+    // that a marker at column 0..3 continues a quote OPENED at column 2.
+    const p1 = "> ```mermaid\n  > graph TD;";
+    expect(repairOpenFence(p1).openOffset).toBe(2);
+    // reverse shape: opener's marker at column 2, continuation's at 0 —
+    // the OPENED side is equally flexible (parser: code 4-26, same value).
+    expect(repairOpenFence("  > ```mermaid\n> graph TD;").openOffset).toBe(4);
+    // closer side (parser-probed the other way): `   > ``` at marker
+    // indent 3 CLOSES the quote's fence — value ends before the line,
+    // node 2-33 — so nothing may be appended, and the line must NOT be
+    // re-read as a fresh outer opener (pre-fix made it one).
+    expect(repairOpenFence("> ```mermaid\n> graph TD;\n   > ```").openOffset).toBe(null);
+    // nested quote: indent applies before EVERY marker (parser: 4-19,
+    // value "x").
+    expect(repairOpenFence("> > ```m\n   >   > x").openOffset).toBe(4);
+    // 7870 control, unchanged: a non-blank line WITHOUT a marker still
+    // ends the quote at any indentation — `  ```mermaid` reopens OUTER
+    // (parser: second code node at 27).
+    expect(repairOpenFence("> ```mermaid\n> graph TD;\n  ```mermaid\n  graph LR;").openOffset).toBe(27);
+  });
 });

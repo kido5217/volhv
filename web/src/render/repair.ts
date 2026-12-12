@@ -146,12 +146,33 @@ export function repairOpenFence(text: string): RepairResult {
   // BOTH directions (round-7 149-probe: `>``` closes a `> ` quote;
   // round-12 7861: `>    ``` closes a `>```-opened quote — the first
   // space after a spaceless marker is the marker's optional space, the
-  // ≤3 fence indent is counted AFTER it). The regex escape happens
-  // BEFORE relaxing the space.
-  const flexOf = (prefixText: string): RegExp =>
-    new RegExp(
-      "^" + prefixText.replace(/[.*?^${}()|[\]\\]/g, "\\$&").replaceAll(/> ?/g, "> ?"),
-    );
+  // ≤3 fence indent is counted AFTER it). Round-16 7875-thread: EVERY
+  // `>` run also admits 0-3 spaces of marker indent BEFORE it — a
+  // blockquote continuation line may start with up to 3 spaces before
+  // each marker (parser-pinned: `  > graph TD;` keeps a `> ``` fence
+  // open, `   > ``` closes it, and a col-0 marker continues a quote
+  // opened at `  > `). Space runs NOT followed by a marker are
+  // blank-filled LIST columns and stay exact (round-12 7868: the item
+  // column is a fixed indentation, not a flexible one).
+  const flexOf = (prefixText: string): RegExp => {
+    let src = "^";
+    let i = 0;
+    while (i < prefixText.length) {
+      const sp = /^ +/.exec(prefixText.slice(i))?.[0].length ?? 0;
+      if (prefixText[i + sp] === ">") {
+        src += " {0,3}> ?"; // permitted marker indent, marker, optional space
+        i += sp + 1;
+        if (prefixText[i] === " ") i += 1; // the marker's own space is consumed
+      } else if (sp > 0) {
+        src += ` {${sp}}`; // list content column: exact, not flexible
+        i += sp;
+      } else {
+        src += prefixText[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        i += 1;
+      }
+    }
+    return new RegExp(src);
+  };
   const indentOf = (s: string): number => /^ */.exec(s)![0].length;
   // Closer test at one column: continuation prefix, then ≤3 spaces, then
   // 3+ fence chars of the opener's char and length, then nothing. The
