@@ -170,4 +170,11 @@ ONLY external attempts belong to the control (DNS-failed
 `ERR_NAME_NOT_RESOLVED` on the reserved `.invalid` TLD); the denied
 fixtures show visible fallback notes, never silent blanks. If the
 control shows no attempts, the browser is not observing network — the
-run proves nothing.
+run proves nothing. The current evidence shot of the KaTeX battery (16
+notations incl. `\overrightarrow{AB}` / `\widehat{ABC}`, Chromium 156,
+element capture) is checked in at
+`docs/browser-check/katex-705.png` — regenerate and commit it whenever
+the notation surface or the sanitizer changes. The `mermaid-ok` fixture
+is the text-only flowchart that checklist item 1 asks for; its
+`state:"rendered"` result and the zero-external network census belong
+in the PR record alongside the shot.

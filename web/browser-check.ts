@@ -11,9 +11,10 @@ type Fixture = { id: string; title: string; markdown: string };
 const FIXTURES: Fixture[] = [
   {
     id: "katex",
-    title: "705 — KaTeX notation battery (14 notations)",
+    title: "705 — KaTeX notation battery (16 notations)",
     markdown: [
-      "$$\\sqrt{x}$$", "$$\\sqrt[3]{x}$$", "$$x \\rightarrow y$$",
+      "$\\sqrt{x}$", "$\\overrightarrow{AB}$", "$\\widehat{ABC}$",
+      "$\\sqrt[3]{x}$", "$x \\rightarrow y$",
       "$$x \\xrightarrow{f} y$$", "$$\\hat{a}$$", "$$\\vec{v}$$",
       "$$\\overline{b}$$", "$$\\overbrace{a+b}^{c}$$", "$$\\underbrace{a}_{b}$$",
       "$$\\frac{a}{b}$$", "$$\\sum_{i=1}^{n} i$$",

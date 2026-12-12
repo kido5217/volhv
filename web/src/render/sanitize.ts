@@ -247,7 +247,20 @@ function decodeMap(css: string): { low: string; map: number[]; diAt: Int32Array 
     map.push(i);
     i = j;
   }
-  const low = text.join("").toLowerCase();
+  // Length-preserving ASCII case fold, NOT toLowerCase(): the needles are
+  // pure ASCII (`url(`, `@import`, `image-set(`, `cross-fade(`, `image(`),
+  // while full Unicode folding EXPANDS some code units (`İ` → `i`+U+0307),
+  // desynchronizing `low` from the code-unit-parallel `map` and sliding
+  // every construct offset past an İ — the URL then survived the scrub
+  // (round-6 probe, both style surfaces). Folding only A–Z keeps
+  // low.length === map.length by construction; non-ASCII case pairs cannot
+  // appear inside an ASCII needle anyway.
+  const folded: string[] = new Array<string>(text.length);
+  for (let k = 0; k < text.length; k += 1) {
+    const ch = text[k]!;
+    folded[k] = ch >= "A" && ch <= "Z" ? String.fromCharCode(ch.charCodeAt(0) + 32) : ch;
+  }
+  const low = folded.join("");
   const diAt = new Int32Array(n + 1);
   let di = 0;
   for (let o = 0; o <= n; o++) {

@@ -402,30 +402,37 @@ describe("CodeRabbit round fixes: URL normalization, escapes, KaTeX notation", (
     expect(clean).toContain('d="M95 63');
   });
 
-  test("KaTeX notation inventory survives whole — 14 notations, zero silent drops (7705 round-5)", () => {
+  test("KaTeX notation inventory survives whole — 16 notations, zero silent drops (7705 round-5/6)", () => {
     // The thread's verification ask is WHOLENESS, not one formula: for a
-    // battery of radical/arrow/hat/brace/matrix notations, EVERY svg tag
-    // and attribute the pinned KaTeX emits must still be present after
-    // the html profile, and the text content must be unchanged. Probe
-    // round-5: zero drops across the battery; this makes it a pin.
+    // battery of radical/arrow/hat/brace/matrix notations, EVERY svg tag,
+    // attribute NAME AND VALUE, element COUNT, and the text content must
+    // survive the html profile (round-6 correction: the round-5 pin
+    // compared NAME sets only - a value drop or a dropped duplicate
+    // element was invisible to it). Includes the two formulas named in
+    // the thread (overrightarrow, widehat) verbatim.
     const FORMULAS = [
-      "\\sqrt{x}", "\\sqrt[3]{x}", "x \\rightarrow y", "x \\xrightarrow{f} y",
+      "\\sqrt{x}", "\\overrightarrow{AB}", "\\widehat{ABC}", "\\sqrt[3]{x}", "x \\rightarrow y", "x \\xrightarrow{f} y",
       "\\hat{a}", "\\vec{v}", "\\overline{b}", "\\overbrace{a+b}^{c}",
       "\\underbrace{a}_{b}", "\\frac{a}{b}", "\\sum_{i=1}^{n} i",
       "\\begin{matrix}a&b\\\\c&d\\end{matrix}", "a \\ne b \\le c \\in D",
       "\\left( \\frac{x}{y} \\right)",
     ];
-    const inventory = (html: string): Set<string> => {
+    const inventory = (html: string): string[] => {
       const host = document.createElement("div");
       host.innerHTML = html;
-      const inv = new Set<string>();
+      const inv: string[] = [];
       for (const el of Array.from(host.querySelectorAll("svg, svg *"))) {
-        inv.add(`tag:${el.tagName.toLowerCase()}`);
-        for (const a of Array.from(el.attributes)) {
-          inv.add(`${el.tagName.toLowerCase()}@${a.name}`);
+        inv.push(`tag:${el.tagName.toLowerCase()}`);
+        for (const a2 of Array.from(el.attributes)) {
+          inv.push(`${el.tagName.toLowerCase()}@${a2.name}=${a2.value}`);
         }
       }
-      return inv;
+      return inv.sort();
+    };
+    const text = (html: string) => {
+      const host = document.createElement("div");
+      host.innerHTML = html;
+      return (host.textContent ?? "").replace(/\s+/g, " ").trim();
     };
     for (const f of FORMULAS) {
       const raw = katex.renderToString(f, {
@@ -434,8 +441,15 @@ describe("CodeRabbit round fixes: URL normalization, escapes, KaTeX notation", (
         strict: false,
       });
       const clean = sanitizeHtml(raw);
-      const lost = [...inventory(raw)].filter((k) => !inventory(clean).has(k));
-      expect(lost, f).toEqual([]);
+      const rawInv = inventory(raw);
+      const cleanInv = inventory(clean);
+      // Multiset equality both directions: no dropped or ADDED entry,
+      // and equal totals (a dropped duplicate element shifts counts).
+      expect({ f, lost: rawInv.filter((e) => !cleanInv.includes(e)) }, f).toEqual({ f, lost: [] });
+      expect({ f, added: cleanInv.filter((e) => !rawInv.includes(e)) }, f).toEqual({ f, added: [] });
+      expect(cleanInv.length, f).toBe(rawInv.length);
+      // Text parity (whitespace-collapsed: sanitization re-serializes).
+      expect(text(clean), f).toBe(text(raw));
     }
   });
 
@@ -756,5 +770,55 @@ describe("CodeRabbit round-4: astral map alignment, search caching, CSS-escape f
     expect(pathy).toBe('<img src="😀//evil.invalid/x">');
     // …while the bare protocol-relative src is stripped as before.
     expect(sanitizeHtml('<img src="//evil.invalid/x">')).toBe("<img>");
+  });
+});
+
+describe("round 6 — length-preserving ASCII fold: İ cannot desync the offset map", () => {
+  // `İ`.toLowerCase() yields `i` + COMBINING DOT ABOVE (2 UTF-16 units).
+  // decodeMap previously built `low` with toLowerCase() over a map aligned
+  // to the pre-fold text, so every construct offset past an İ slid one
+  // unit per expansion — the escaped resource declaration escaped the
+  // scrub with its external URL intact (round-6 probe: both surfaces,
+  // before the ASCII-fold fix).
+  const I = "\u0130";
+  const pad = "--pad:" + "a".repeat(200);
+
+  test("svg <style>: escaped-scheme url() behind İ padding is scrubbed", () => {
+    const css =
+      `body{--x:${I.repeat(60)};background-image:url(\\68 ttp://evil.invalid/x);color:red;${pad}}`;
+    const out = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><style>${css}</style><rect width="9" height="9"/></svg>`,
+    );
+    expect(out).not.toContain("evil.invalid");
+    expect(out).toContain("http://www.w3.org/2000/svg");
+    expect(out).toContain("color:red");
+  });
+
+  test("inline style attribute: escaped image-set() behind İ padding is scrubbed", () => {
+    // `&quot;` because the fixture lives in an HTML attribute (rawtext
+    // rules: style ELEMENT text takes raw quotes, attributes take entities).
+    const out = sanitizeHtml(
+      `<span style="--x:${I.repeat(60)};background-image:image-\\73 et(&quot;https://evil.invalid/p.png&quot; 1x);color:red;${pad}">x</span>`,
+    );
+    expect(out).not.toContain("evil.invalid");
+    expect(out).toContain("color:red");
+  });
+
+  test("reviewer 575 literal: image-set https fixture on the style-element surface", () => {
+    const css =
+      "body{--x:" + I.repeat(60) +
+      ';background-image:image-\\73 et("https://evil.invalid/p.png" 1x)' +
+      `;color:red;${pad}}`;
+    const out = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><style>${css}</style><rect width="9" height="9"/></svg>`,
+    );
+    expect(out).not.toContain("evil.invalid");
+  });
+
+  test("a local image survives the same İ-padded scan (fold changes case, not content)", () => {
+    const out = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><style>body{--x:${I.repeat(60)};background-image:url("/local.png");color:red}</style><rect width="9" height="9"/></svg>`,
+    );
+    expect(out).toContain("/local.png");
   });
 });
