@@ -27,7 +27,13 @@ const FIXTURES: Fixture[] = [
     title: "575/F7 — svg fence with image()/image-set()/url() external strings",
     markdown:
       "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\">" +
-      '<style>rect{background-image:image("http://evil.invalid/raster.png");background-image2:image-set("http://evil.invalid/raster2.png" 1x);fill:url(http://evil.invalid/ext.svg#p)}</style>' +
+      // `background-image` on BOTH declarations (round-7 30): an unknown
+      // property (`background-image2`) makes its declaration invalid at
+      // parse time, so the fixture's image-set() leg would never have
+      // fetched even WITHOUT the sanitizer — a dead channel proves
+      // nothing. The control() page holds the same valid declarations
+      // unsanitized and MUST produce requests; this fixture must not.
+      '<style>rect{background-image:image("http://evil.invalid/raster.png");background-image:image-set("http://evil.invalid/raster2.png" 1x);fill:url(http://evil.invalid/ext.svg#p)}</style>' +
       '<rect width="40" height="40" style="fill:#0a0"/><circle cx="20" cy="20" r="10" style="fill:url(#g)"/><defs><linearGradient id="g"><stop offset="1" stop-color="#00f"/></linearGradient></defs></svg>\n```',
   },
   {
@@ -81,6 +87,13 @@ declare global {
 
 async function run(): Promise<unknown> {
   const suite = document.getElementById("suite")!;
+  // Round-7 92: a second __run() must not read the FIRST run's cards —
+  // duplicate ids made querySelector return stale sections, so a
+  // transient chunk failure recovered on run two still reported run
+  // one's fallback. Start from a clean suite and keep THIS run's
+  // references.
+  suite.replaceChildren();
+  const cards = new Map<string, HTMLElement>();
   for (const f of FIXTURES) {
     const sec = document.createElement("section");
     sec.id = `fx-${f.id}`;
@@ -90,23 +103,31 @@ async function run(): Promise<unknown> {
     card.className = "card";
     sec.append(h, card);
     suite.append(sec);
+    cards.set(f.id, card);
     renderMessage(card, f.markdown);
   }
   // Wait for every lazy engine chunk + hydration to settle (30 s cap).
   const t0 = Date.now();
   for (;;) {
-    const pending = document.querySelectorAll('[data-render-state="hydrating"]').length;
+    let pending = 0;
+    for (const card of cards.values()) pending += card.querySelectorAll('[data-render-state="hydrating"]').length;
     if (pending === 0) break;
     if (Date.now() - t0 > 30000) break;
     await new Promise((s) => setTimeout(s, 250));
   }
   await new Promise((s) => setTimeout(s, 500));
   return FIXTURES.map((f) => {
-    const card = document.querySelector(`#fx-${f.id} .card`)!;
+    const card = cards.get(f.id)!;
     const svgs = card.querySelectorAll("svg").length;
     const imgs = card.querySelectorAll("img").length;
     const state = (card.firstElementChild as HTMLElement)?.dataset?.renderState ?? "?";
-    const fallback = /fallback|error|denied/i.test(card.textContent ?? "");
+    // Fallback is DOM STATE, not prose (round-7 109): hydrate marks the
+    // block data-render-state="fallback" and appends a .render-note for
+    // EVERY refusal, whatever the reason text says — reason-word regexes
+    // go stale as fast as wording changes.
+    const fallback =
+      card.querySelector(".render-note") !== null ||
+      card.querySelector('[data-render-state="fallback"]') !== null;
     return {
       id: f.id,
       state,

@@ -20,24 +20,35 @@
 //     holds and the worst outcome is a transient raw-text display,
 //     self-healing on the next token — repair never persists.
 //
-// Container rules implemented (verified against the pinned remark-parse
-// 11.0.0 AST): closer lines carry the open fence's container prefix with
-// LIST markers converted to same-length continuation indentation (a line
-// repeating the `- ` marker starts a NEW list item — probed: two items,
-// the closer becomes an empty code block in item two); blockquote `>`
-// markers are NOT convertible (spaces cannot continue a blockquote).
-// Inside an open fence, container-like text (`> `) is LITERAL fence
-// content — a closer only counts when the line's container prefix is the
-// open fence's own closer-prefix (688). A BACKTICK fence's info string may
-// not contain backticks; a tilde fence's info may contain anything, tilde
-// included (CommonMark restricts only backticks; round-4 680 re-probed
-// against the pinned parser, which accepts `~~~mermaid foo~bar`).
+// Container rules implemented (all verified against the pinned
+// remark-parse 11.0.0 AST, round-7 probe suite):
+//   • A closer is read at the open fence's container column: its
+//     continuation prefix, then ≤3 spaces, then ≥ the opener's fence
+//     run, then nothing. The ≤3 cap is RELATIVE to that column (a
+//     relative-4 outdent is content, probed both directions).
+//   • A list item's content column is a container column: a fence
+//     opened at it reads closers there too, and a line below it ENDS
+//     the item — closing the fence — while the line itself is
+//     re-processed in the outer container, where it may open the NEXT
+//     fence (two `- ` items each opening a fence = two code nodes).
+//   • Blockquote `>` markers continue with an OPTIONAL trailing space
+//     (`>``` closes a `> ` fence); a line without `>` ends the
+//     blockquote, closing its fence.
+//   • A line repeating the LIST marker (`- \`\`\``) is never an explicit
+//     closer (it starts a new item — probed: two items, the closer
+//     becomes an empty code block in item two); inside an open fence,
+//     container-like text (`> `) at the wrong column is LITERAL fence
+//     content (688).
+//   • A BACKTICK fence's info string may not contain backticks; a tilde
+//     fence's info may contain anything, tilde included (CommonMark
+//     restricts only backticks; round-4 680 re-probed against the
+//     pinned parser, which accepts `~~~mermaid foo~bar`).
 //
-// Acknowledged settled edge: a fence opened inside a container deeper than
-// the single marker run this scanner tracks can be DETECTED but not
-// REPAIRED (the closer's exact container prefix is unknowable without a
-// full CommonMark stack); streaming still applies, so no engine ever
-// renders partial source.
+// Acknowledged settled edge: a fence opened inside a container deeper
+// than the single marker run this scanner tracks can be DETECTED but
+// not REPAIRED (the closer's exact container prefix is unknowable
+// without a full CommonMark stack); streaming still applies, so no
+// engine ever renders partial source.
 
 export interface RepairResult {
   /** Text to parse: `text`, or `text` plus an appended closing fence. */
@@ -53,8 +64,9 @@ export interface RepairResult {
 
 // A fence opener line: up to 3 spaces, 3+ fence chars, info string.
 const OPEN_FENCE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
-// A fence closer candidate: up to 3 spaces, 3+ fence chars, nothing after.
-const CLOSE_FENCE = /^( {0,3})(`{3,}|~{3,})[ \t]*$/;
+// Closer tails are matched dynamically (round-7): the ≤3 indent cap is
+// relative to the fence's container column, so no flat `{0,3}` constant
+// can express it.
 // One CommonMark container-marker run: blockquote markers and simple
 // (unordered or ordered) list-item markers, with their canonical spacing.
 const MARKER = /(?: {0,3}> ?| {0,3}[-+*] | {0,3}\d{1,3}[.)] )/;
@@ -81,12 +93,34 @@ function splitContainerPrefix(line: string): Prefix {
   return { text, continuation };
 }
 
+interface OpenFence {
+  fence: string;
+  /** Column interpretations a closer may be read at: the opener's own
+   * continuation prefix (blockquote space-flex), plus the active list
+   * item's content column when the opener sits inside that item
+   * (round-7 115: `- item\n\n  \`\`\`mermaid` opens at item column 2 —
+   * its `    \`\`\`` closer is column-relative 2, while a relative-4
+   * line is CONTENT: remark keeps it streaming, probed both ways). */
+  closerCols: RegExp[];
+  /** Width of the container column hosting the fence. A non-blank line
+   * matching none of closerCols and indented BELOW it ENDS the
+   * container (and the fence): the line is re-processed in the outer
+   * container, where it may open a NEW fence (round-7 149: two `- `
+   * items each opening a fence produce two code nodes; the marker line
+   * itself is never an explicit closer — 695 pin). */
+  containerCol: number;
+  /** Prefix TEXT for the appended closer: the opener's continuation
+   * prefix (list runs blank-filled, blockquote runs verbatim). */
+  closerText: string;
+  offset: number;
+}
+
 export function repairOpenFence(text: string): RepairResult {
-  let open: { fence: string; closerPrefix: string; offset: number } | null = null;
+  let open: OpenFence | null = null;
   // Content column of the innermost list item currently open (lines after
   // an item marker, blank lines included, until a non-blank line dedents
   // below it). A fence opener inside the item may be indented up to
-  // itemCol+3 and the container-prefix scan above sees no marker on its
+  // itemCol+3 and the container-prefix scan sees no marker on its
   // line — round-4 645 rebut: `- item\n\n    ```mermaid` is an OPEN fence
   // at the item's content column (parser-pinned: code node at offset 12,
   // end = end-of-input = unterminated). Tracked only while no fence is
@@ -100,60 +134,98 @@ export function repairOpenFence(text: string): RepairResult {
   // rejected it and let partial source hydrate).
   const infoAllowed = (m: RegExpExecArray): boolean =>
     m[2][0] !== "`" || !m[3].includes("`");
-  let offset = 0; // start index of the current line within `text`
-  for (const line of text.split("\n")) {
-    const { text: prefix, continuation } = splitContainerPrefix(line);
-    const body = line.slice(prefix.length);
-    if (open === null) {
-      // maintain the list-continuation state on parser-visible lines
-      if (/[-+*]|\d[.)]/.test(prefix)) itemCol = prefix.length;
-      else if (itemCol !== null && line.trim() !== "" && line.length - line.trimStart().length < itemCol)
-        itemCol = null;
-      const m = OPEN_FENCE.exec(body);
-      if (m !== null && !infoAllowed(m)) {
-        // opener-shaped but info-banned: content line (backtick-in-info)
-      } else if (m !== null) {
-        open = {
-          fence: m[2],
-          closerPrefix: continuation,
-          // offset of the fence characters = line start + container
-          // prefix + the opener's own up-to-3-space indent (m[1]);
-          // matches the mdast code node's position.start.offset.
-          offset: offset + prefix.length + m[1].length,
-        };
-      } else if (itemCol !== null && line.startsWith(" ".repeat(itemCol))) {
-        // No line-start opener: retry at the open item's content column.
-        const m2 = OPEN_FENCE.exec(line.slice(itemCol));
-        if (m2 !== null && infoAllowed(m2)) {
-          open = {
-            fence: m2[2],
-            closerPrefix: " ".repeat(itemCol),
-            offset: offset + itemCol + m2[1].length,
-          };
-        }
+  // A continuation-prefix matcher from literal prefix text; `> ` runs
+  // get an optional trailing space (`>``` continues a `> ` blockquote —
+  // the parser closes the fence there, round-7 149-probe), so the regex
+  // escape happens BEFORE relaxing the space.
+  const flexOf = (prefixText: string): RegExp =>
+    new RegExp(
+      "^" + prefixText.replace(/[.*?^${}()|[\]\\]/g, "\\$&").replaceAll("> ", "> ?"),
+    );
+  const indentOf = (s: string): number => /^ */.exec(s)![0].length;
+  // Closer test at one column: continuation prefix, then ≤3 spaces, then
+  // 3+ fence chars of the opener's char and length, then nothing. The
+  // ≤3 cap is CommonMark's, measured RELATIVE to the container column
+  // the fence lives at (round-7 104/115 probes).
+  const isCloserAt = (line: string, col: RegExp, fence: string): boolean => {
+    const fm = col.exec(line);
+    if (fm === null) return false;
+    const rest = line.slice(fm[0].length);
+    const lead = indentOf(rest);
+    if (lead > 3) return false;
+    const tail = /^(`{3,}|~{3,})[ \t]*$/.exec(rest.slice(lead));
+    return tail !== null && tail[1][0] === fence[0] && tail[1].length >= fence.length;
+  };
+  // Process a line with NO fence open: maintain the item-column state,
+  // then look for an opener at the container prefix or at the open
+  // item's content column. RETURNS the newly opened fence (all `open`
+  // assignments stay visible to control-flow analysis in the loop).
+  const closedLine = (line: string, prefix: string, continuation: string, at: number): OpenFence | null => {
+    if (/[-+*]|\d[.)]/.test(prefix)) itemCol = prefix.length;
+    else if (itemCol !== null && line.trim() !== "" && indentOf(line) < itemCol) itemCol = null;
+    const m = OPEN_FENCE.exec(line.slice(prefix.length));
+    if (m !== null && !infoAllowed(m)) return null; // opener-shaped, info-banned
+    if (m !== null) {
+      let containerCol = prefix.length; // 0 when the line carries no marker
+      const closerCols = [flexOf(continuation)];
+      if (containerCol === 0 && itemCol !== null && m[1].length >= itemCol) {
+        // The opener sits inside the open item at its content column:
+        // closers read there too, and that column bounds the container
+        // for dedent-termination (E10-probe: `  \`\`\`m` under `- x`
+        // closes when a later line dedents below column 2).
+        closerCols.push(flexOf(" ".repeat(itemCol)));
+        containerCol = itemCol;
       }
-    } else {
-      // A closer counts only in the open fence's own continuation context.
-      // A remark-parse 11.0.0 probe (CodeRabbit F4, second round) found
-      // the real list-item closer: a `  \`\`\`` line — its leading spaces
-      // are LINE TEXT, not a container prefix, so the old rule comparing
-      // `prefix === closerPrefix` rejected it (prefix came out ""),
-      // fabricating a phantom empty code block and pinning `streaming` on
-      // a completed node. The line must equal the blank-filled
-      // continuation plus a plain closer tail. The marker form `- \`\`\``
-      // is NOT a closer (695 round pinned: it opens a new list item), and
-      // `> \`\`\`` inside a plain fence stays literal content (688) —
-      // neither passes this test.
-      const rest = line.startsWith(open.closerPrefix) ? line.slice(open.closerPrefix.length) : null;
-      const m = rest === null ? null : CLOSE_FENCE.exec(rest);
-      if (m !== null && m[2][0] === open.fence[0] && m[2].length >= open.fence.length) {
-        open = null;
+      return {
+        fence: m[2],
+        closerCols,
+        containerCol,
+        closerText: continuation,
+        offset: at + prefix.length + m[1].length,
+      };
+    }
+    if (itemCol !== null && line.startsWith(" ".repeat(itemCol))) {
+      // No line-start opener: retry at the open item's content column
+      // (round-4 645: `- item\n\n    ```mermaid` opens at itemCol+3).
+      const m2 = OPEN_FENCE.exec(line.slice(itemCol));
+      if (m2 !== null && infoAllowed(m2)) {
+        return {
+          fence: m2[2],
+          closerCols: [flexOf(" ".repeat(itemCol))],
+          containerCol: itemCol,
+          closerText: " ".repeat(itemCol),
+          offset: at + itemCol + m2[1].length,
+        };
       }
     }
-    offset += line.length + 1;
+    return null;
+  };
+  let offset = 0; // start index of the current line within `text`
+  for (const rawLine of text.split("\n")) {
+    // CRLF streams (CodeRabbit round-7 104): the pinned parser accepts a
+    // fence opener on `\r\n` input; matching runs on the line body (a
+    // `\r` tail breaks dot-matches-no-\r patterns), while offsets keep
+    // the RAW width — mdast position offsets count both bytes.
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const { text: prefix, continuation } = splitContainerPrefix(line);
+    if (open !== null) {
+      const o = open;
+      const continues = o.closerCols.some((c) => c.exec(line) !== null);
+      if (!continues && line.trim() !== "" && indentOf(line) < o.containerCol) {
+        // The container holding the fence ends HERE: the fence closes
+        // and this line belongs to the outer container (where it may
+        // itself open the next fence).
+        open = closedLine(line, prefix, continuation, offset);
+      } else if (o.closerCols.some((c) => isCloserAt(line, c, o.fence))) {
+        open = null;
+      }
+    } else {
+      open = closedLine(line, prefix, continuation, offset);
+    }
+    offset += rawLine.length + 1;
   }
   if (open === null) return { text, opened: false, openOffset: null };
-  const closer = open.closerPrefix + open.fence;
+  const closer = open.closerText + open.fence;
   return {
     text: text.endsWith("\n") ? text + closer : `${text}\n${closer}`,
     opened: true,

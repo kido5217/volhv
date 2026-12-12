@@ -210,3 +210,72 @@ describe("image-mark egress (CodeRabbit 7659)", () => {
     expect(el.querySelector("svg")).not.toBeNull();
   });
 });
+
+// CodeRabbit round-7 101: the pre-View scan is position-aware. A bar
+// chart's DATA ROWS may legitimately carry fields named `type`/`url` —
+// only schema positions that actually load resources (mark types,
+// href/url channels, data[].url) refuse. Rejections stay coexisting in
+// this same tree: the benign-rows test proves the gate is not simply
+// widened or narrowed as a side effect.
+describe("round-7 schema-position scan (data is data, not directives)", () => {
+  test("benign bar chart whose rows contain type:\"image\" and url fields RENDERS", async () => {
+    const spec = JSON.stringify({
+      data: {
+        values: [
+          { category: "A", amount: 4, type: "image", url: "https://example.com/img.png" },
+          { category: "B", amount: 6, type: "bar", url: "https://cdn.example.net/b.png" },
+        ],
+      },
+      mark: "bar",
+      encoding: {
+        x: { field: "category", type: "nominal" },
+        y: { field: "amount", type: "quantitative" },
+      },
+    });
+    const el = document.createElement("div");
+    await render(spec, el);
+    expect(el.querySelector("svg")).not.toBeNull(); // compile + View succeed
+    expect(el.innerHTML).not.toMatch(/example\.(com|net)/); // row text never serializes
+    expect(fetchCalls).toEqual([]);
+  });
+
+  test("the same rows with an actual image mark STILL refuse", async () => {
+    const spec = JSON.stringify({
+      data: { values: [{ type: "image", url: "https://example.com/img.png" }] },
+      mark: { type: "image", url: { value: "https://evil.invalid/p.png" }, width: 20, height: 20 },
+      encoding: {},
+    });
+    await expect(render(spec, document.createElement("div"))).rejects.toThrow(/image mark is not supported/);
+  });
+
+  test("the same rows with an actual remote data.url STILL refuse", async () => {
+    const spec = JSON.stringify({
+      data: { values: [{ type: "image", url: "x.png" }] },
+      datasets: { other: [{ a: 1 }] },
+      mark: "bar",
+      encoding: { x: { field: "a", type: "quantitative" } },
+    });
+    // sanity: the benign sibling of the fixture above
+    await render(spec, document.createElement("div"));
+    const remote = JSON.stringify({
+      data: { url: "https://evil.invalid/rows.json" },
+      mark: "bar",
+      encoding: { x: { field: "a", type: "quantitative" } },
+    });
+    await expect(render(remote, document.createElement("div"))).rejects.toThrow(
+      /data URLs are not allowed: https:\/\/evil\.invalid\/rows\.json/,
+    );
+  });
+
+  test("bare-string image mark (`mark: \"image\"`) is caught via the compiled type", async () => {
+    // The old key sweep only matched object-shaped marks ({type:"image"});
+    // vega-lite compiles the string form to the same type, and the
+    // position walker reads the COMPILED spec — both forms now refuse.
+    const spec = JSON.stringify({
+      data: { values: [{}] },
+      mark: "image",
+      encoding: { url: { value: "https://evil.invalid/str.png" } },
+    });
+    await expect(render(spec, document.createElement("div"))).rejects.toThrow(/image mark is not supported/);
+  });
+});

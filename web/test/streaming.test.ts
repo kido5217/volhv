@@ -93,14 +93,15 @@ describe("repair pre-pass (unit)", () => {
     expect(r.text.endsWith("\n> ```")).toBe(true);
   });
 
-  test("list-item open fence: the closer uses continuation indent, not the marker", () => {
-    // CodeRabbit 695: a line repeating `- ` OPENS A NEW LIST ITEM
-    // (pinned-parser probe: the marker closer produced item two holding an
-    // empty code block, leaving the fence open for hydration). Spaces
-    // continue the item, so the closer must be marker-blanked.
+  test("list-item open fence: a second marker line ENDS the container (round-7)", () => {
+    // CodeRabbit 695 pinned the parser fact (marker line = new item, not
+    // a closer); round-7 149 completed the mechanism: the new item also
+    // ENDS the previous item's fence — the pinned parser closes the
+    // fence at the marker line (probe: closed code node, remaining text
+    // belongs to item two). Nothing is open at EOF, so nothing streams.
     const r = repairOpenFence("- ```mermaid\n- graph TD;");
-    expect(r.opened).toBe(true);
-    expect(r.text.endsWith("\n  ```")).toBe(true);
+    expect(r.opened).toBe(false);
+    expect(r.openOffset).toBe(null);
   });
 
   test("container-like lines inside an open fence are literal content (688)", () => {
@@ -360,9 +361,14 @@ describe("CodeRabbit round-2 F4: closed list-item fence recognizes the continuat
   });
 
   test("the marker form `- \`\`\`` still opens a NEW item, not a closer (695 pin intact)", () => {
+    // Round-7 refinement, parser-pinned: the marker line is not a closer
+    // — it ENDS item one (closing its fence as a completed node) and
+    // OPENS item two, whose own fence is the open one. openOffset moves
+    // to the SECOND fence's backticks, so the finished first diagram
+    // hydrates while the partial second streams.
     const r = repairOpenFence("- ```mermaid\n  graph TD;\n- ```");
     expect(r.opened).toBe(true);
-    expect(r.openOffset).toBe(2);
+    expect(r.openOffset).toBe(27);
     expect(r.text.endsWith("\n  ```")).toBe(true);
   });
 
@@ -378,5 +384,63 @@ describe("CodeRabbit round-2 F4: closed list-item fence recognizes the continuat
     const r = repairOpenFence("> ```mermaid\n> graph TD;\n> ```");
     expect(r.opened).toBe(false);
     expect(r.text).toBe("> ```mermaid\n> graph TD;\n> ```");
+  });
+});
+
+// CodeRabbit round-7: the scanner's container rules re-derived from the
+// pinned parser (11.0.0). Every expectation here is AST ground truth
+// (probe suite: closed code node + surviving paragraph, or unterminated
+// node at the exact offset): closed fences report NO open fence;
+// container-relative closer depths close; content-depth lines stay open.
+describe("round-7 repair container rules (parser-pinned)", () => {
+  test("CRLF opener is detected; CRLF-closed text is not", () => {
+    // The pinned parser accepts ```mermaid + \r\n as an open fence; the
+    // old dot-matches-no-\r patterns saw nothing and let raw fence text
+    // paint while the stream ran.
+    const open = repairOpenFence("```mermaid\r\ngraph TD;");
+    expect(open.opened).toBe(true);
+    expect(open.openOffset).toBe(0);
+    const closed = repairOpenFence("```mermaid\r\ngraph TD;\r\n```\r\n");
+    expect(closed.opened).toBe(false);
+    expect(closed.openOffset).toBe(null);
+  });
+
+  test("closers deeper than 3 absolute spaces close when container-relative ≤3", () => {
+    // `- item` + blank + `  \`\`\`mermaid` opener: its `    \`\`\``
+    // closer is relative-2 (closes — parser-pinned), while relative-6 is
+    // CONTENT (stays open — parser-pinned the other way).
+    expect(repairOpenFence("- item\n\n  ```mermaid\n  graph TD;\n    ```\n").openOffset).toBe(null);
+    const content = repairOpenFence("- item\n\n  ```mermaid\n  graph TD;\n      ```\n");
+    expect(content.openOffset).toBe(10); // fence still open: deeper line is content
+  });
+
+  test("blockquote closer without the marker space closes; `>`-less lines end the fence", () => {
+    expect(repairOpenFence("> ```mermaid\n> graph TD;\n>```\n").openOffset).toBe(null);
+    expect(repairOpenFence("> > ```mermaid\n> > x\n> >```\n").openOffset).toBe(null);
+    // A line without `>` ends the blockquote — closing the fence — and
+    // only OPENS a new one if that line itself carries a fence.
+    expect(repairOpenFence("> ```mermaid\n> graph TD;\nfoo\n").openOffset).toBe(null);
+    expect(repairOpenFence("> ```mermaid\n> graph TD;\n```mermaid\n").openOffset).toBe(25);
+  });
+
+  test("two `- ` items each opening a fence: the SECOND fence is the open one", () => {
+    // The marker line ends item one (closing its completed diagram — it
+    // may hydrate) and opens item two; streaming pins to the partial one.
+    const r = repairOpenFence("- ```mermaid\n  graph TD;\n- ```mermaid\n  graph LR;\n");
+    expect(r.opened).toBe(true);
+    expect(r.openOffset).toBe(27);
+    expect(r.text.endsWith("  ```")).toBe(true);
+  });
+
+  test("closer indent is capped at 3 RELATIVE to the fence's container column", () => {
+    // CommonMark's closer cap is block-relative, not opener-relative
+    // (probe: `   ` opener + `      ` closer stays OPEN — the 6-space
+    // line is content; `   ` + `   ` closes). At column 0 that reads as
+    // the classic absolute ≤3; inside a column-2 item it is relative ≤3
+    // (the two-item pins above cover that face).
+    expect(repairOpenFence("   ```mermaid\ngraph TD;\n   ```\n").openOffset).toBe(null); // relative 3 closes
+    expect(repairOpenFence("   ```mermaid\ngraph TD;\n      ```\n").openOffset).toBe(3); // relative 6: content
+    expect(repairOpenFence("```mermaid\ngraph TD;\n      ```\n").openOffset).toBe(0); // content
+    expect(repairOpenFence("```mermaid\ngraph TD;\n    ```\n").openOffset).toBe(0); // content
   });
 });

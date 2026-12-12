@@ -6,7 +6,7 @@
 
 // @vitest-environment jsdom
 import katex from "katex";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { sanitizeHtml, sanitizeSvg } from "../src/render/sanitize";
 import { isContentEmpty } from "../src/render/emptiness";
 import { pipelineToHtml } from "../src/render/pipeline";
@@ -721,7 +721,11 @@ describe("CodeRabbit round-4: astral map alignment, search caching, CSS-escape f
     // target — so the fixture ends with a FETCHABLE one and asserts its
     // removal too.)
     const css =
-      "background-image:" + "url(#x)".repeat(32_768) + ';@import "https://evil.invalid/x.css";';
+      "background-image:" + "url(#x)".repeat(32_768) + ';@import &quot;https://evil.invalid/x.css&quot;;';
+    // &quot; not raw quotes (round-7 724): a raw `"` closes the style
+    // ATTRIBUTE at `@import `, so the URL never reaches the CSS scrubber
+    // and the absence assertion would only prove DOMPurify dropped the
+    // malformed residue attribute.
     const t0 = performance.now();
     const out = sanitizeHtml(`<span style="${css}">x</span>`);
     const ms = performance.now() - t0;
@@ -820,5 +824,95 @@ describe("round 6 — length-preserving ASCII fold: İ cannot desync the offset 
       `<svg xmlns="http://www.w3.org/2000/svg"><style>body{--x:${I.repeat(60)};background-image:url("/local.png");color:red}</style><rect width="9" height="9"/></svg>`,
     );
     expect(out).toContain("/local.png");
+  });
+});
+
+// CodeRabbit round-7 178: percent-encoded host shapes inside a data-URI
+// payload must not make a benign embedded image look fetchable, while
+// genuinely external targets (encoded included) keep dying.
+describe("round-7 data-URI payloads are data, not URLs", () => {
+  const svgImage = (href: string) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><image href="${href}" width="9" height="9"/></svg>`;
+  const inlineImg = "data:image/svg+xml," +
+    "%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='2'%3E%3Crect width='2' height='2'/%3E%3C/svg%3E";
+
+  test("percent-encoded xmlns inside a data:image/svg+xml payload survives", () => {
+    // The payload holds `http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg`: after the
+    // percent-fold that is host-shaped text, but it sits AFTER the raw
+    // comma — payload bytes, never a fetch target. Pre-fix the fold fed
+    // it to the detector and the whole href was removed.
+    const out = sanitizeSvg(svgImage(inlineImg));
+    expect(out).toContain("data:image/svg+xml");
+    expect(out).toContain("%3Csvg");
+  });
+
+  test("base64 data:image/png with host-shaped bytes after commas survives", () => {
+    const out = sanitizeSvg(svgImage("data:image/png;base64,iVBORw0KGgo="));
+    expect(out).toContain("data:image/png;base64,iVBORw0KGgo=");
+  });
+
+  test("percent-encoded EXTERNAL authorities are still refused (controls)", () => {
+    for (const href of [
+      "//%65vil.invalid/x.png",
+      "http://%65vil.invalid/x.png",
+    ]) {
+      expect(sanitizeSvg(svgImage(href))).not.toContain("vil.invalid");
+    }
+    // A data: payload's script-looking text stays: SVG loaded as an
+    // IMAGE runs in image mode (no scripts, no external resources); the
+    // bytes never fetch and never execute — inert data, per the same
+    // payload-is-not-a-URL judgement.
+    expect(sanitizeSvg(svgImage("data:image/svg+xml,%3Csvg onload=fetch('//evil.invalid')%3E"))).toContain(
+      "onload",
+    );
+  });
+
+  test("a data: TARGET spelling evasion still runs the detector", () => {
+    // `\64 ata:` decodes to `data:` — a real data URI, kept; `d6ata:`
+    // does not name data and its external body must die.
+    expect(sanitizeSvg(svgImage("d\\61ta:image/png;base64,AAA"))).toContain("image/png");
+    expect(sanitizeSvg(svgImage("//evil.invalid/x, y"))).not.toContain("evil.invalid");
+  });
+});
+
+// CodeRabbit round-7 159: an SVG document's <style> applies to the whole
+// app once the graphic is inserted — every selector must be rewritten to
+// require the graphic's scope attribute, and that scoping must survive
+// the hydration cache (insertion lane and restore lane agree).
+describe("round-7 graphic stylesheet scoping (no document leak)", () => {
+  test("insertGraphic rewrites selectors to the scope attribute", async () => {
+    const { insertGraphic } = await import("../src/render/graphic");
+    const el = document.createElement("div");
+    insertGraphic(
+      el,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{fill:red} @keyframes k{from{opacity:0}} @media screen{circle{fill:blue}}</style><rect width="9" height="9"/></svg>`,
+    );
+    const styleText = el.querySelector("style")?.textContent ?? "";
+    expect(styleText).toContain("[data-scoped-render] rect");
+    expect(styleText).toContain("[data-scoped-render] circle");
+    // No selector may lack the scope prefix: a bare `rect {` / `circle {`
+    // (not preceded by the scope attribute) anywhere would leak.
+    expect(styleText).not.toMatch(/(?<!\[data-scoped-render\] )\brect\s*\{/);
+    expect(styleText).not.toMatch(/(?<!\[data-scoped-render\] )\bcircle\s*\{/);
+    expect(styleText).not.toContain("@keyframes"); // unscopeable by selector: dropped
+    expect(el.firstElementChild!.getAttribute("data-scoped-render")).toBe(""); // scope root wraps the style
+  });
+
+  test("scoped text rides the hydration cache verbatim (insertion == restore)", async () => {
+    const { renderMessage } = await import("../src/render/index");
+    const fence = '```svg\n<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{fill:red}</style><rect width="9" height="9"/></svg>\n```';
+    const a = document.createElement("div");
+    renderMessage(a, fence);
+    const first = a.querySelector<HTMLElement>("[data-render-class='svg']");
+    expect(first).not.toBeNull();
+    await vi.waitFor(() => expect(first!.dataset.renderState).toBe("rendered"));
+    const scopedHtml = a.innerHTML;
+    expect(scopedHtml).toContain("[data-scoped-render] rect");
+    const b = document.createElement("div");
+    renderMessage(b, fence);
+    const second = b.querySelector<HTMLElement>("[data-render-class='svg']");
+    expect(second).not.toBeNull();
+    await vi.waitFor(() => expect(second!.dataset.renderState).toBe("rendered"));
+    expect(b.innerHTML).toBe(scopedHtml); // cache lane: identical scoping
   });
 });

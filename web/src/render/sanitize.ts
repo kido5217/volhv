@@ -160,6 +160,20 @@ function percentFold(s: string): string {
 function hasFetchableUrl(value: string): boolean {
   const bare = stripUrlWhitespace(value);
   const decoded = decodeCssEscapes(bare);
+  // A `data:` target carries NO network fetch: its payload (which may be
+  // percent- or base64-encoded — an inline SVG's xmlns declaration is
+  // `http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg`, host-shaped after the folds
+  // below) is data, not a URL. Judgement runs on the TARGET — the bytes
+  // before the first raw comma — never on payload bytes (CodeRabbit
+  // round-7 178: the fold exposed the encoded namespace inside a
+  // data:image/svg+xml payload and the detector removed a benign
+  // embedded image the design keeps, openspec design.md:226). A comma
+  // manufactured by percent-decoding is not a data-URL separator, so
+  // the cut is taken on the RAW value's comma.
+  const rawTarget = (bare.includes(",") ? bare.slice(0, bare.indexOf(",")) : bare).trim();
+  const decComma = decoded.indexOf(",");
+  const decTarget = decComma === -1 ? decoded : decoded.slice(0, decComma);
+  if (/^["']?data:/i.test(rawTarget) || /^["']?data:/i.test(decTarget)) return false;
   // WHATWG: special-scheme URL parsing treats BACKSLASH like `/` —
   // `/\evil.invalid/x` resolves to https://evil.invalid/x.png (probed on
   // Node's URL, which implements the same parser family browsers ship).

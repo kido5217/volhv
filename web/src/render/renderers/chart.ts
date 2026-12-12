@@ -64,21 +64,33 @@ function isLocalRef(href: string): boolean {
   );
 }
 
-// Recursively locate an egress surface in a compiled vega spec:
-//  - any mark `"type": "image"` — the SVG renderer's ONLY fetching mark
-//    (Image.src, per vega-loader's ImageLoader); refused outright, since
-//    even a refused image load wedges toSVG (its load events never
-//    arrive — pinned by probe on vega 6.4.1/jsdom);
-//  - any `url` property carrying an ABSOLUTE string (directly or as
-//    `{value: "…"}`) — named in the message, mirroring the loader-side
-//    wording so the fallback note is unchanged for data URLs.
-// Local-ref data URLs stay on the loader path (the rejecting loader
-// refuses them there with the same wording). Bounded node budget: a
-// scan overflow refuses, never proceeds unchecked.
+// Locate an egress surface in a compiled vega spec — at SCHEMA POSITIONS
+// that can actually load resources, never as a blind key sweep (CodeRabbit
+// round-7 101: a bar chart's DATA ROWS may legitimately carry fields named
+// `type: "image"` or `url` — compile preserves values verbatim, and the
+// old whole-tree key walk refused such a chart as "image mark").
+// The loader-facing surfaces, per the pinned vega 6.4 renderer/loader:
+//  - `marks[].type === "image"` (any nesting under group marks) — the
+//    SVG renderer's ONLY fetching mark (Image.src, per vega-loader's
+//    ImageLoader); refused outright, since even a refused image load
+//    wedges toSVG (its load events never arrive — pinned by probe on
+//    vega 6.4.1/jsdom). A bare string `mark: "image"` compiles to the
+//    same type and is caught here too (the old key-sweep missed it).
+//  - `marks[].encode.{enter,update}.href` / `properties.href` and
+//    `title[].href` — the SVG renderer wraps a mark or title carrying
+//    an href in an <a>, whose target fetches on activation.
+//  - `data[].url` — eagerly fetched the moment the view runs (memory
+//    #495); named in the message, mirroring the loader-side wording so
+//    the fallback note is unchanged for data URLs.
+// `data[].values` rows are NEVER scanned: a row field is data, not a
+// directive. Local-ref data URLs stay on the loader path (the rejecting
+// loader refuses them there with the same wording). Bounded node budget:
+// a scan overflow refuses, never proceeds unchecked.
+type SpecCtx = "spec" | "mark" | "data" | "title";
+
 function findImageSurface(root: unknown): string | undefined {
-  const stack: unknown[] = [root];
   let budget = 20_000;
-  const absoluteIn = (v: unknown): string | undefined => {
+  const checkHref = (v: unknown): string | undefined => {
     if (typeof v === "string") return isLocalRef(v) ? undefined : v;
     if (v !== null && typeof v === "object" && "value" in (v as { value: unknown })) {
       const inner = (v as { value: unknown }).value;
@@ -86,24 +98,40 @@ function findImageSurface(root: unknown): string | undefined {
     }
     return undefined;
   };
-  while (stack.length > 0) {
+  const walk = (node: unknown, ctx: SpecCtx): string | undefined => {
     if (--budget < 0) return "data URLs are not allowed: spec exceeds the scan budget";
-    const node = stack.pop();
     if (Array.isArray(node)) {
-      for (const child of node) stack.push(child);
-      continue;
-    }
-    if (node === null || typeof node !== "object") continue;
-    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-      if (key === "type" && value === "image") return "image mark is not supported";
-      if (key === "url") {
-        const abs = absoluteIn(value);
-        if (abs !== undefined) return `data URLs are not allowed: ${abs}`;
+      for (const el of node) {
+        const r = walk(el, ctx);
+        if (r !== undefined) return r;
       }
-      stack.push(value);
+      return undefined;
     }
-  }
-  return undefined;
+    if (node === null || typeof node !== "object") return undefined;
+    const obj = node as Record<string, unknown>;
+    if (ctx === "spec") {
+      return walk(obj.marks, "mark") ?? walk(obj.data, "data") ?? walk(obj.title, "title");
+    }
+    if (ctx === "mark") {
+      if (obj.type === "image") return "image mark is not supported";
+      const encode = obj.encode as Record<string, unknown> | undefined;
+      const props = obj.properties as Record<string, unknown> | undefined;
+      const bad =
+        checkHref((encode?.enter as Record<string, unknown> | undefined)?.href) ??
+        checkHref((encode?.update as Record<string, unknown> | undefined)?.href) ??
+        checkHref(props?.href);
+      if (bad !== undefined) return `data URLs are not allowed: ${bad}`;
+      return walk(obj.marks, "mark"); // group marks nest children
+    }
+    if (ctx === "data") {
+      const u = obj.url;
+      if (typeof u === "string" && !isLocalRef(u)) return `data URLs are not allowed: ${u}`;
+      return undefined; // `values` rows are data, not directives (101)
+    }
+    const th = checkHref(obj.href);
+    return th === undefined ? undefined : `data URLs are not allowed: ${th}`;
+  };
+  return walk(root, "spec");
 }
 
 // Engine watchdog: a wedged run/toSVG must reject, not spin the render

@@ -306,6 +306,18 @@ function stripJsComments(src) {
   return out;
 }
 
+/** WHATWG host parsing percent-decodes (and lowercases): `//%31%32%37.0.0.1`
+ *  IS `//127.0.0.1` to the resolver, so host/port VALIDATION must run on
+ *  the decoded authority (CodeRabbit round-7 346: the literal-only host
+ *  regex rejected the encoded form and the URL vanished unflagged). The
+ *  exact-string ALLOWED check keeps running on the ORIGINAL text: an
+ *  encoded look-alike never slips onto the allowlist by inheritance. */
+function decodeAuthChars(auth) {
+  return auth
+    .replace(/%([0-9a-fA-F]{2})/g, (_w, h) => String.fromCharCode(parseInt(h, 16)))
+    .toLowerCase();
+}
+
 /** Protocol-relative AUTHORITY per WHATWG: run to the first `/ ? #`,
  *  userinfo ends at the LAST `@`, port after the first `:` (CodeRabbit
  *  F2: `//assets.example#icon` is host `assets.example` — a fragment
@@ -318,11 +330,12 @@ function relHost(url) {
   const at = auth.lastIndexOf("@");
   if (at !== -1) auth = auth.slice(at + 1);
   const port = auth.indexOf(":");
-  return port === -1 ? auth : auth.slice(0, port);
+  return decodeAuthChars(port === -1 ? auth : auth.slice(0, port));
 }
 
 /** Text after the first `:` of the authority (userinfo-aware), i.e. the
- *  candidate port. Empty string when the authority carries no colon. */
+ *  candidate port. Empty string when the authority carries no colon.
+ *  Percent-decoded like the host: `%38383` is port 8080 to the resolver. */
 function relPort(url) {
   const rest = url.slice(2);
   const cut = rest.search(/[/?#]/);
@@ -330,7 +343,7 @@ function relPort(url) {
   const at = auth.lastIndexOf("@");
   if (at !== -1) auth = auth.slice(at + 1);
   const colon = auth.indexOf(":");
-  return colon === -1 ? "" : auth.slice(colon + 1);
+  return colon === -1 ? "" : decodeAuthChars(auth.slice(colon + 1));
 }
 
 /** Fetchable iff the authority has a NUMERIC port, or the host parses as
@@ -390,13 +403,54 @@ function stripCssComments(src) {
  *  <script> bodies through the JS stripper and <style> bodies through the
  *  CSS stripper; tag text (attribute URLs!) is kept whole (CodeRabbit F3:
  *  `<img src=https://evil>` must stay visible; the JS line-comment rule
- *  applied to HTML deleted it). */
+ *  applied to HTML deleted it). Comment detection is TAG-AWARE (round-7
+ *  399): `<!--` inside a quoted attribute value is attribute text, not a
+ *  comment opener — a regex strip let `<div title="<!--"><img
+ *  src="//live.invalid/x">` erase the image URL. Real comments (in data
+ *  state, between tags) still drop. */
 function stripHtmlComments(src) {
   let out = "";
   let i = 0;
   const re = /<(script|style)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi;
   let m;
-  const clean = (seg) => seg.replace(/<!--[\s\S]*?(?:-->|$)/g, " ");
+  const clean = (seg) => {
+    let s = "";
+    let k = 0;
+    const n = seg.length;
+    while (k < n) {
+      const lt = seg.indexOf("<", k);
+      if (lt === -1) {
+        s += seg.slice(k);
+        break;
+      }
+      s += seg.slice(k, lt); // data text before the marker
+      if (seg.startsWith("<!--", lt)) {
+        const end = seg.indexOf("-->", lt + 4);
+        k = end === -1 ? n : end + 3;
+        s += " ";
+        continue;
+      }
+      if (seg.startsWith("<!", lt)) {
+        const end = seg.indexOf(">", lt); // doctype-ish: drop to '>'
+        k = end === -1 ? n : end + 1;
+        s += " ";
+        continue;
+      }
+      let j = lt + 1; // inside a tag: run to the first UNQUOTED '>'
+      let q = "";
+      while (j < n) {
+        const c = seg[j];
+        if (q !== "") {
+          if (c === q) q = "";
+        } else if (c === '"' || c === "'") q = c;
+        else if (c === ">") break;
+        j += 1;
+      }
+      s += seg.slice(lt, Math.min(j, n)); // tag kept whole, URLs visible
+      k = j + 1;
+    }
+    return s;
+  };
   while ((m = re.exec(src)) !== null) {
     out += clean(src.slice(i, m.index));
     out += clean(m[0].slice(0, m[0].indexOf(">") + 1));
@@ -472,6 +526,10 @@ for (const f of textFiles) {
     // quote-aware pass claims division + string — the string claim wins,
     // the URL must stay visible.
     ['(1)/[fetch("//evil.invalid/x")]/2;', "//evil.invalid/x"],
+    // Round-7 346: the resolver percent-decodes the authority; host
+    // validation must see what the resolver sees.
+    ['fetch("//%31%32%37.0.0.1/probe:x")', "//%31%32%37.0.0.1/probe:x"],
+    ['fetch("//%65vil.invalid/x")', "//%65vil.invalid/x"],
   ];
   for (const [src, want] of mustHit) {
     if (!scan(src).includes(want)) {
@@ -599,6 +657,17 @@ for (const f of textFiles) {
   }
   if (scanAs("a.html", '<script>if(a)/\\/\\//.test(s);fetch("//js-in-html.invalid")</script>').length === 0) {
     console.error("scan-dist self-test: inline <script> must get JS handling inside HTML");
+    failed = true;
+  }
+  // Round-7 399: `<!--` INSIDE a quoted attribute is attribute text, not
+  // a comment opener — it must not erase a later real URL. A real
+  // comment still drops.
+  if (scanAs("a.html", '<div title="<!--"><img src="//live.invalid/x"></div>').length === 0) {
+    console.error("scan-dist self-test: comment-like attribute text must not hide a live URL");
+    failed = true;
+  }
+  if (scanAs("a.html", '<div><!-- <img src="//commented.invalid"> --><p>x</p></div>').length !== 0) {
+    console.error("scan-dist self-test: real HTML comments must still be removable");
     failed = true;
   }
   // Backslash forms (`/\\evil`) are deliberately NOT added to the file
