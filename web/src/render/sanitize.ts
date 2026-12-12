@@ -258,8 +258,8 @@ function decodeMap(css: string): { low: string; map: number[]; diAt: Int32Array 
 }
 
 /** One forward scan over a CSS-bearing string handling `@import`,
- *  `url()` tokens, and the string-taking image functions `image-set()`
- *  and `cross-fade()` (with any vendor prefix): all three can name a
+ *  `url()` tokens, and the string-taking image functions `image-set()`,
+ *  `cross-fade()` and `image()` (with any vendor prefix): all can name a
  *  fetch target, the last ones taking QUOTED strings, which no url()-only
  *  scrub ever saw (CodeRabbit F7: `image-set("https://evil/p.png" 1x)`
  *  survived — and `background-image` FETCHES on elements with a box,
@@ -309,7 +309,17 @@ function scrubCss(css: string): string {
     const di = diAt[i]!;
     const jImport = nextFrom("@import", di);
     const jUrl = nextFrom("url(", di);
-    const jImg = Math.min(nextFrom("image-set(", di), nextFrom("cross-fade(", di));
+    const jImg = Math.min(
+      nextFrom("image-set(", di),
+      nextFrom("cross-fade(", di),
+      // Round-5 (thread 575 carryover): CSS Images 4 `image()` also takes
+      // a QUOTED string url — `image("http://evil/x")` survived the
+      // construct set. `image-set(`/`cross-fade(` never contain `image(`
+      // (there is always a `-` between), so no cross-matching; a
+      // look-alike like `mask-image(` only forces an arg INSPECTION,
+      // which is inert when the args hold no fetchable string.
+      nextFrom("image(", di),
+    );
     const jNext = Math.min(jImport, jUrl, jImg);
     if (jNext === Infinity) {
       out += css.slice(i);

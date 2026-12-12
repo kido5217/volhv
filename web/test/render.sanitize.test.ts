@@ -5,9 +5,11 @@
 // positive controls that must survive untouched.
 
 // @vitest-environment jsdom
+import katex from "katex";
 import { describe, expect, test } from "vitest";
 import { sanitizeHtml, sanitizeSvg } from "../src/render/sanitize";
 import { isContentEmpty } from "../src/render/emptiness";
+import { pipelineToHtml } from "../src/render/pipeline";
 
 function parse(html: string): Element {
   const host = document.createElement("div");
@@ -400,6 +402,60 @@ describe("CodeRabbit round fixes: URL normalization, escapes, KaTeX notation", (
     expect(clean).toContain('d="M95 63');
   });
 
+  test("KaTeX notation inventory survives whole — 14 notations, zero silent drops (7705 round-5)", () => {
+    // The thread's verification ask is WHOLENESS, not one formula: for a
+    // battery of radical/arrow/hat/brace/matrix notations, EVERY svg tag
+    // and attribute the pinned KaTeX emits must still be present after
+    // the html profile, and the text content must be unchanged. Probe
+    // round-5: zero drops across the battery; this makes it a pin.
+    const FORMULAS = [
+      "\\sqrt{x}", "\\sqrt[3]{x}", "x \\rightarrow y", "x \\xrightarrow{f} y",
+      "\\hat{a}", "\\vec{v}", "\\overline{b}", "\\overbrace{a+b}^{c}",
+      "\\underbrace{a}_{b}", "\\frac{a}{b}", "\\sum_{i=1}^{n} i",
+      "\\begin{matrix}a&b\\\\c&d\\end{matrix}", "a \\ne b \\le c \\in D",
+      "\\left( \\frac{x}{y} \\right)",
+    ];
+    const inventory = (html: string): Set<string> => {
+      const host = document.createElement("div");
+      host.innerHTML = html;
+      const inv = new Set<string>();
+      for (const el of Array.from(host.querySelectorAll("svg, svg *"))) {
+        inv.add(`tag:${el.tagName.toLowerCase()}`);
+        for (const a of Array.from(el.attributes)) {
+          inv.add(`${el.tagName.toLowerCase()}@${a.name}`);
+        }
+      }
+      return inv;
+    };
+    for (const f of FORMULAS) {
+      const raw = katex.renderToString(f, {
+        output: "html",
+        throwOnError: false,
+        strict: false,
+      });
+      const clean = sanitizeHtml(raw);
+      const lost = [...inventory(raw)].filter((k) => !inventory(clean).has(k));
+      expect(lost, f).toEqual([]);
+    }
+  });
+
+  test("\\includegraphics mints no img: trust stays off at both layers (669 round-5)", () => {
+    // The engine bundles build KaTeX's Img atom via
+    // document.createElement("img") — the ONLY way that atom is reachable
+    // is \\includegraphics, which KaTeX refuses unless trust:true. The
+    // shipped config never sets trust, at the direct call AND through the
+    // pipeline; the output is the red error text, no img, no egress.
+    const raw = katex.renderToString("\\includegraphics{http://evil.invalid/x}", {
+      output: "html",
+      throwOnError: false,
+      strict: false,
+    });
+    expect(raw).not.toContain("<img");
+    const through = pipelineToHtml("$$\\includegraphics{http://evil.invalid/x}$$");
+    expect(through).not.toContain("<img");
+    expect(through).not.toContain("evil.invalid");
+  });
+
   test("the widened html profile still strips every svg egress vector", () => {
     // raw <svg> in MODEL text is inert anyway (block html is dropped by
     // the bridge); at the profile level the forbidden vectors die:
@@ -490,6 +546,52 @@ describe("CodeRabbit round-2: backslash authorities, string-form CSS images, bou
     // data: and fragment layers stay legal (positive controls).
     const frag = sanitizeHtml(`<span style="background-image:image-set(url(#mask) 1x)">x</span>`);
     expect(frag).toContain("#mask");
+  });
+
+  test("image() string egress is the same construct (575 round-5)", () => {
+    // CSS Images 4 image() takes a QUOTED string url; the round-2 construct
+    // set covered image-set()/cross-fade() and missed it (probe on the
+    // fixed tree: `image("http://evil.invalid/x.png")` survives only
+    // because this scrub now names the function).
+    const evil = sanitizeHtml(
+      `<span style="background-image:image(&quot;http://evil.invalid/x.png&quot;)">x</span>`,
+    );
+    expect(evil).not.toContain("evil.invalid");
+    const sib = sanitizeHtml(
+      `<span style="color:red;background-image:image('https://evil.invalid/x.png' rgb(0 0 0 / 0.5));font-weight:bold">x</span>`,
+    );
+    expect(sib).not.toContain("evil.invalid");
+    expect(sib).toContain("color:red");
+    expect(sib).toContain("font-weight:bold");
+    const styleEl = sanitizeSvg(
+      `<svg xmlns="http://www.w3.org/2000/svg"><style>body{background:image("https://evil.invalid/y.png")}</style><rect width="9" height="9"/></svg>`,
+    );
+    expect(styleEl).not.toContain("evil.invalid");
+    // Positive controls: local strings and fragment layers survive, and
+    // property-name look-alikes are not collateral of the new needle.
+    const local = sanitizeHtml(
+      `<span style="background-image:image(&quot;/local.png&quot; red)">x</span>`,
+    );
+    expect(local).toContain("/local.png");
+    const masky = sanitizeHtml(`<span style="mask-image:url(#m)">x</span>`);
+    expect(masky).toContain("#m");
+  });
+
+  test("escaped @import and escaped-paren url( are the same constructs (722 round-5)", () => {
+    // `\40 ` decodes to `@` and `\28 `/`\29 ` to the parens: to the CSS
+    // parser these are plain @import/url — discovery runs on the decoded
+    // text, so the external urls die while the decoded-name claim of the
+    // thread holds for the LOCAL forms too.
+    const imp = sanitizeHtml(
+      '<p style="background:\\40 import(&quot;http://evil.invalid/a.css&quot;)">t</p>',
+    );
+    expect(imp).not.toContain("evil.invalid");
+    const up = sanitizeHtml(
+      '<p style="background:url\\28 &quot;http://evil.invalid/b.png&quot;\\29 ">t</p>',
+    );
+    expect(up).not.toContain("evil.invalid");
+    const upLocal = sanitizeHtml('<p style="background:url\\28 &quot;/local.png&quot;\\29 ">t</p>');
+    expect(upLocal).toContain("/local.png");
   });
 
   test("unterminated url( repetition stays linear; over-budget CSS fail-closes (7662/F6)", () => {

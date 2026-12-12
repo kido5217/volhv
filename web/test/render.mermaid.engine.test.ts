@@ -40,11 +40,21 @@ test("netdeny mechanism: Image/fetch/XHR all denied inside, restored after", asy
   await withNetworkDenial(async () => {
     expect(() => new Image()).toThrow(/denied/);
     expect(() => new XMLHttpRequest()).toThrow(/denied/);
+    // Round-5: `new Image` is not the only img channel — the KaTeX bundle
+    // inside mermaid constructs its Img atom via createElement("img")
+    // (mermaid.js:10932). Construction is denied there too, case-blind,
+    // while every other tag passes through untouched.
+    expect(() => document.createElement("img")).toThrow(/denied/);
+    expect(() => document.createElement("IMG")).toThrow(/denied/);
+    expect(document.createElement("div").tagName).toBe("DIV");
+    expect(document.createElement("span").tagName).toBe("SPAN");
     await expect((globalThis.fetch as unknown as (u: string) => Promise<Response>)("http://evil.invalid/x")).rejects.toThrow(/denied/);
   });
   expect(window.Image).toBe(RealImage);
   expect(window.XMLHttpRequest).toBe(RealXhr);
   expect(globalThis.fetch).toBe(RealFetch);
+  expect(document.createElement("img")).toBeInstanceOf(HTMLImageElement);
+  expect(document.createElement("div").tagName).toBe("DIV");
   // restored Image really constructs (no leaked patch)
   expect(new Image()).toBeInstanceOf(RealImage);
 });
