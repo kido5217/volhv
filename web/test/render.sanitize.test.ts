@@ -529,6 +529,11 @@ describe("CodeRabbit round-3: percent authorities, escaped function names, close
       `<svg xmlns="http://www.w3.org/2000/svg"><image href="local/%2F%2Fnot-a-host" width="9" height="9"/><rect width="9" height="9"/></svg>`,
     );
     expect(keep2).toContain("%2F%2F");
+    // Their explicit ask: the html-anchor exception PRESERVED — an anchor
+    // keeps its href (activation is a user gesture; accepted posture,
+    // module header). Only javascript: is cut on anchors.
+    expect(sanitizeHtml(`<a href="/\\%65vil.invalid/x">x</a>`)).toContain("href=");
+    expect(sanitizeHtml(`<a href="javascript:alert(1)">x</a>`)).not.toContain("href=");
   });
 
   test("escaped function name image-\\73 et( is the same construct (7657)", () => {
