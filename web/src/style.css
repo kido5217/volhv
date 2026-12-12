@@ -293,3 +293,21 @@ body {
   opacity: 0.6;
   margin-top: 0.35rem;
 }
+
+/* Rich render (change rich-render): the one-line reason under a fallback
+   fence, and graphic placeholders sizing within the card. Deliberately
+   minimal on the stub page; the change-7 shell restyles these. */
+.render-note {
+  display: block;
+  margin: 0.25rem 0 0.35rem;
+  font-size: 0.72rem;
+  opacity: 0.65;
+  font-family: ui-monospace, monospace;
+}
+[data-render-class="mermaid"] svg,
+[data-render-class="chart"] svg,
+[data-render-class="svg"] svg,
+[data-render-class="dot"] svg {
+  max-width: 100%;
+  height: auto;
+}

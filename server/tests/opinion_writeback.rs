@@ -2443,8 +2443,8 @@ mod ws {
                 .insert("01SESSIONCTRLSPAREDAAAAAA", session_body("CtrlSpared"))
                 .unwrap();
         });
-        let mut b_sent = false;
         let mut acked_mid_flood = false;
+        let mut b_pushes = 0u32;
         let mut err: Option<(u8, String)> = None;
         let mut saw_close = false;
         // Starvation detector (same 3 s pump discipline as the flood
@@ -2503,8 +2503,19 @@ mod ws {
                     }
                 }
             }
-            if sent == 10 && !b_sent {
-                b_sent = true;
+            // Frame 10 of 26, then RE-PUSH until the ack lands, capped
+            // at 8 attempts. The single shot at frame 10 raced A's close
+            // on starved CI runners (three flakes, same assert: a 2-core
+            // machine can drain A's whole burst before B's gate is
+            // serviced once — scheduling, not policy). A re-sent known
+            // update is inert at the lane (an all-known frame imports
+            // zero ops and drops, #475 posture), so re-pushing IS a
+            // client retry. The cap keeps B inside its own frozen-clock
+            // 20-token burst (join already spent a few). The DEMAND is
+            // unchanged: the ack must still land MID-FLOOD, before A's
+            // close is read (thread 4843202440).
+            if sent >= 10 && !acked_mid_flood && b_pushes < 8 {
+                b_pushes += 1;
                 let mut bf = vec![TAG_UPDATE];
                 bf.extend_from_slice(&b_frame);
                 b.send(Message::Binary(bf.into())).await.unwrap();
