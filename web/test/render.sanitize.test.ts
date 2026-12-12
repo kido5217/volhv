@@ -915,10 +915,11 @@ describe("round-7 data-URI payloads are data, not URLs", () => {
 
 // CodeRabbit round-7 159: an SVG document's <style> applies to the whole
 // app once the graphic is inserted — every selector must be rewritten to
-// require the graphic's scope attribute, and that scoping must survive
-// the hydration cache (insertion lane and restore lane agree).
-describe("round-7 graphic stylesheet scoping (no document leak)", () => {
-  test("insertGraphic rewrites selectors to the scope attribute", async () => {
+// require a per-insertion scope token, that two graphics NEVER share a
+// scope (including cache restores), and that no rule can match outside
+// its own graphic.
+describe("round-7/10 graphic stylesheet scoping (no document or cross-graphic leak)", () => {
+  test("insertGraphic rewrites selectors to a per-insertion scope token", async () => {
     const { insertGraphic } = await import("../src/render/graphic");
     const el = document.createElement("div");
     insertGraphic(
@@ -926,17 +927,57 @@ describe("round-7 graphic stylesheet scoping (no document leak)", () => {
       `<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{fill:red} @keyframes k{from{opacity:0}} @media screen{circle{fill:blue}}</style><rect width="9" height="9"/></svg>`,
     );
     const styleText = el.querySelector("style")?.textContent ?? "";
-    expect(styleText).toContain("[data-scoped-render] rect");
-    expect(styleText).toContain("[data-scoped-render] circle");
-    // No selector may lack the scope prefix: a bare `rect {` / `circle {`
-    // (not preceded by the scope attribute) anywhere would leak.
-    expect(styleText).not.toMatch(/(?<!\[data-scoped-render\] )\brect\s*\{/);
-    expect(styleText).not.toMatch(/(?<!\[data-scoped-render\] )\bcircle\s*\{/);
+    const token = el.firstElementChild!.getAttribute("data-scoped-render");
+    expect(token).toMatch(/^gs\d+$/); // a fresh non-empty token
+    expect(styleText).toContain(`[data-scoped-render="${token}"] rect`);
+    expect(styleText).toContain(`[data-scoped-render="${token}"] circle`);
+    // No selector may lack the token-bearing scope prefix: a bare
+    // `rect {` / `circle {` anywhere would leak.
+    expect(styleText).not.toMatch(/(?<!\] )\brect\s*\{/);
+    expect(styleText).not.toMatch(/(?<!\] )\bcircle\s*\{/);
     expect(styleText).not.toContain("@keyframes"); // unscopeable by selector: dropped
-    expect(el.firstElementChild!.getAttribute("data-scoped-render")).toBe(""); // scope root wraps the style
   });
 
-  test("scoped text rides the hydration cache verbatim (insertion == restore)", async () => {
+  test("two graphics get DIFFERENT tokens; neither's rules carry the other's", async () => {
+    const { insertGraphic } = await import("../src/render/graphic");
+    const a = document.createElement("div");
+    const b = document.createElement("div");
+    insertGraphic(
+      a,
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{fill:blue}</style><rect width="9" height="9"/></svg>',
+    );
+    insertGraphic(
+      b,
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{fill:green}</style><rect width="9" height="9"/></svg>',
+    );
+    const tokA = a.firstElementChild!.getAttribute("data-scoped-render")!;
+    const tokB = b.firstElementChild!.getAttribute("data-scoped-render")!;
+    expect(tokA).toMatch(/^gs\d+$/);
+    expect(tokB).toMatch(/^gs\d+$/);
+    expect(tokA).not.toBe(tokB);
+    const cssA = a.querySelector("style")!.textContent!;
+    const cssB = b.querySelector("style")!.textContent!;
+    expect(cssA).toContain(`[data-scoped-render="${tokA}"] rect`);
+    expect(cssA).not.toContain(tokB); // A's sheet cannot bind to B's wrapper
+    expect(cssB).toContain(`[data-scoped-render="${tokB}"] rect`);
+    expect(cssB).not.toContain(tokA);
+  });
+
+  test("payload-owned scope attributes are stripped, never trusted", async () => {
+    const { insertGraphic } = await import("../src/render/graphic");
+    const el = document.createElement("div");
+    insertGraphic(
+      el,
+      '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9" data-scoped-render="gs1"><style>rect{fill:red}</style><g data-scoped-render="gs1"><rect width="9" height="9"/></g></svg>',
+    );
+    const root = el.firstElementChild!;
+    const token = root.getAttribute("data-scoped-render")!;
+    expect(token).toMatch(/^gs\d+$/);
+    expect(token).not.toBe("gs1"); // spoofed value replaced by a fresh mint
+    expect(el.querySelectorAll('[data-scoped-render="gs1"]').length).toBe(0);
+  });
+
+  test("cache restore re-tokenizes: distinct token, same structure", async () => {
     const { renderMessage } = await import("../src/render/index");
     const fence = '```svg\n<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>rect{fill:red}</style><rect width="9" height="9"/></svg>\n```';
     const a = document.createElement("div");
@@ -944,13 +985,19 @@ describe("round-7 graphic stylesheet scoping (no document leak)", () => {
     const first = a.querySelector<HTMLElement>("[data-render-class='svg']");
     expect(first).not.toBeNull();
     await vi.waitFor(() => expect(first!.dataset.renderState).toBe("rendered"));
-    const scopedHtml = a.innerHTML;
-    expect(scopedHtml).toContain("[data-scoped-render] rect");
+    const tokA = a.querySelector("[data-scoped-render]")!.getAttribute("data-scoped-render")!;
+    expect(a.innerHTML).toContain(`[data-scoped-render="${tokA}"] rect`);
     const b = document.createElement("div");
     renderMessage(b, fence);
     const second = b.querySelector<HTMLElement>("[data-render-class='svg']");
     expect(second).not.toBeNull();
     await vi.waitFor(() => expect(second!.dataset.renderState).toBe("rendered"));
-    expect(b.innerHTML).toBe(scopedHtml); // cache lane: identical scoping
+    const tokB = b.querySelector("[data-scoped-render]")!.getAttribute("data-scoped-render")!;
+    expect(tokB).toMatch(/^gs\d+$/);
+    expect(tokB).not.toBe(tokA); // the cached graphic gets its OWN scope
+    expect(b.querySelector("style")!.textContent).toContain(`[data-scoped-render="${tokB}"] rect`);
+    // Structural equality once the token is normalized: the restore lane
+    // carries the identical render, re-keyed.
+    expect(b.innerHTML.replace(/gs\d+/g, "gs#")).toBe(a.innerHTML.replace(/gs\d+/g, "gs#"));
   });
 });

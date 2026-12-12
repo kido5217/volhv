@@ -75,6 +75,23 @@ const FIXTURES: Fixture[] = [
     title: "round-2 — protocol-relative markdown image",
     markdown: "![x](//evil.invalid/rel.png)",
   },
+  {
+    // Round-10 (4899004363): two graphics whose stylesheets carry the
+    // SAME bare selector with CONFLICTING values. Computed fills must
+    // stay per-graphic (A blue, B green) and a bare <rect> outside any
+    // graphic must keep the UA default — proves per-insertion token
+    // scoping with real computed styles, not rewritten text.
+    id: "scope-a",
+    title: "round-10 — graphic A: rect{fill:blue} must not paint B or the outside",
+    markdown:
+      "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\"><style>rect{fill:blue}</style><rect width=\"40\" height=\"40\"/></svg>\n```",
+  },
+  {
+    id: "scope-b",
+    title: "round-10 — graphic B: rect{fill:green} wins its own rect only",
+    markdown:
+      "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\"><style>rect{fill:green}</style><rect width=\"40\" height=\"40\"/></svg>\n```",
+  },
 ];
 
 declare global {
@@ -116,6 +133,13 @@ async function run(): Promise<unknown> {
     await new Promise((s) => setTimeout(s, 250));
   }
   await new Promise((s) => setTimeout(s, 500));
+  // Round-10: a bare <rect> OUTSIDE any graphic must feel none of the
+  // fixture rules (UA default fill) — computed-style control for the
+  // scope-isolation pair.
+  const out = document.createElement("div");
+  out.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>';
+  suite.append(out);
+  const outsideFill = getComputedStyle(out.querySelector("rect")!).fill;
   return FIXTURES.map((f) => {
     const card = cards.get(f.id)!;
     const svgs = card.querySelectorAll("svg").length;
@@ -128,6 +152,7 @@ async function run(): Promise<unknown> {
     const fallback =
       card.querySelector(".render-note") !== null ||
       card.querySelector('[data-render-state="fallback"]') !== null;
+    const rect = card.querySelector("rect");
     return {
       id: f.id,
       state,
@@ -138,6 +163,10 @@ async function run(): Promise<unknown> {
       // notation-bearing structure for the katex battery
       katexSpans: card.querySelectorAll(".katex").length,
       katexSvgs: card.querySelectorAll(".katex svg").length,
+      // scope isolation (round-10): real computed paint per graphic
+      rectFill: rect ? getComputedStyle(rect).fill : null,
+      scopeToken: card.querySelector("[data-scoped-render]")?.getAttribute("data-scoped-render") ?? null,
+      outsideFill,
     };
   });
 }

@@ -13,20 +13,41 @@ import { RenderFallback } from "./types";
 const SCOPE_ATTR = "data-scoped-render";
 const KEYFRAMES_RULE = 7; // CSSRule.KEYFRAMES_RULE (+namespaced variants)
 
+/** Per-insertion scope tokens: EVERY graphic (first insert, cache restore,
+ *  in-flight follower) gets its own token, so scoped rules cannot reach
+ *  even other rendered graphics. Tokens are alphanumeric (no CSS/HTML
+ *  escaping in attribute values or selectors) and payload-owned instances
+ *  of the attribute are stripped before minting, so the token namespace
+ *  belongs to us alone. */
+let scopeSeq = 0;
+export function newScopeToken(): string {
+  return `gs${++scopeSeq}`;
+}
+
+/** Re-key a cached graphic's scoped markup to `token` before insertion.
+ *  String-level replaceAll over the cached HTML: a payload that carries a
+ *  token literal gets OVER-scoped by the rename (its rule merely binds to
+ *  this graphic) — the substitution can never un-scope anything. */
+export function retokenScopedHtml(html: string, token: string): string {
+  const m = new RegExp(`${SCOPE_ATTR}="([^"]+)"`).exec(html);
+  return m && m[1] !== token ? html.split(m[1]).join(token) : html;
+}
+
 /** Rewrite a parsed rule set so every selector is descendant-prefixed
  *  with the scope attribute; @media/@supports keep their condition and
  *  scope their nested rules; @keyframes cannot be scoped by selector and
  *  are dropped (animations are visual-only; leaking a name into the
  *  document is not). The rules arrive URL-free: the sanitizer's CSS
  *  scrub already ran on this element's text (afterSanitizeElements). */
-function scopeRules(rules: CSSRuleList): string {
+function scopeRules(rules: CSSRuleList, token: string): string {
+  const prefix = `[${SCOPE_ATTR}="${token}"]`;
   let out = "";
   for (const rule of Array.from(rules)) {
     const style = rule as CSSStyleRule;
     if (typeof style.selectorText === "string") {
       const sel = style.selectorText
         .split(",")
-        .map((s) => `[${SCOPE_ATTR}] ${s.trim()}`)
+        .map((s) => `${prefix} ${s.trim()}`)
         .join(", ");
       out += `${sel} { ${style.style.cssText} }\n`;
       continue;
@@ -34,7 +55,7 @@ function scopeRules(rules: CSSRuleList): string {
     const group = rule as CSSGroupingRule;
     if (group.type === KEYFRAMES_RULE || rule.constructor.name.startsWith("CSSKeyframes")) continue;
     if (group.cssRules !== undefined) {
-      const inner = scopeRules(group.cssRules);
+      const inner = scopeRules(group.cssRules, token);
       if (inner.trim() === "") continue;
       const text = group.cssText;
       out += `${text.slice(0, text.indexOf("{") + 1)}\n${inner}}\n`;
@@ -50,10 +71,13 @@ function scopeRules(rules: CSSRuleList): string {
  *  rule like `rect{...}` would restyle every other message. Parsing via
  *  a constructable stylesheet and re-emitting with the scope attribute
  *  prefixed onto each selector confines the rules to this graphic's
- *  wrapper. The attribute + rewritten text ride the hydration cache
- *  verbatim, so restored graphics are scoped identically. An engine
- *  without constructable stylesheets loses the sheet (fail-closed). */
-function scopeGraphicStyles(root: Element): void {
+ *  wrapper — and the per-insertion token value confines them to THIS
+ *  graphic: two graphics never share a scope, cached restores are
+ *  re-tokenized by applyResult (hydrate.ts). An engine without
+ *  constructable stylesheets loses the sheet (fail-closed). */
+function scopeGraphicStyles(root: Element, token: string): void {
+  root.removeAttribute(SCOPE_ATTR); // payload-owned scope attr is ours now
+  for (const stale of Array.from(root.querySelectorAll(`[${SCOPE_ATTR}]`))) stale.removeAttribute(SCOPE_ATTR);
   for (const st of Array.from(root.querySelectorAll("style"))) {
     const css = st.textContent ?? "";
     st.textContent = "";
@@ -61,13 +85,13 @@ function scopeGraphicStyles(root: Element): void {
     try {
       const sheet = new CSSStyleSheet();
       sheet.replaceSync(css);
-      scoped = scopeRules(sheet.cssRules);
+      scoped = scopeRules(sheet.cssRules, token);
     } catch {
       scoped = ""; // no CSSOM: sheet dropped rather than leaked
     }
     if (scoped.trim() !== "") {
       st.textContent = scoped;
-      root.setAttribute(SCOPE_ATTR, "");
+      root.setAttribute(SCOPE_ATTR, token);
     }
   }
 }
@@ -90,6 +114,6 @@ export function insertGraphic(el: HTMLElement, rawSvg: string): void {
   if (empty) {
     throw new RenderFallback("graphic content removed by the sanitizer");
   }
-  scopeGraphicStyles(probe);
+  scopeGraphicStyles(probe, newScopeToken());
   el.replaceChildren(probe);
 }

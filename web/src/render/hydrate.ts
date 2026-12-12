@@ -17,6 +17,7 @@
 // would die each batch and re-run every finished diagram ~100 ms.
 
 import { BoundedMap } from "./bounded";
+import { newScopeToken, retokenScopedHtml } from "./graphic";
 import { loadRenderer } from "./registry";
 import { reasonOf } from "./types";
 
@@ -55,9 +56,12 @@ export async function hydrateGraphics(root: HTMLElement): Promise<void> {
   await Promise.all(nodes.map((node) => hydrateOne(node)));
 }
 
-/** Clear a node's placeholder and land `html` + rendered state. */
+/** Clear a node's placeholder and land `html` + rendered state. A cached
+ *  or followed graphic's scoped markup is re-keyed to a FRESH per-
+ *  insertion token: graphics never share a style scope, restores
+ *  included (CodeRabbit 4899004363). */
 function applyResult(node: HTMLElement, html: string): void {
-  node.innerHTML = html; // sanitized bytes captured at first success
+  node.innerHTML = retokenScopedHtml(html, newScopeToken());
   node.dataset.renderState = "rendered";
 }
 
